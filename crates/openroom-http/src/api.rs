@@ -990,7 +990,7 @@ async fn offer(
             app.media.drop_role(&label, MediaRole::Pub);
             match app
                 .media
-                .accept_kinds(offer, MediaRole::Pub, label, vec![], video_kinds)
+                .accept_kinds(offer, MediaRole::Pub, label, vec![], video_kinds, &room_id)
                 .await
             {
                 Ok(answer) => Json(answer).into_response(),
@@ -1051,7 +1051,7 @@ async fn offer(
             app.media.drop_role(&label, MediaRole::Sub);
             match app
                 .media
-                .accept_kinds(offer, MediaRole::Sub, label, wanted, video_kinds)
+                .accept_kinds(offer, MediaRole::Sub, label, wanted, video_kinds, &room_id)
                 .await
             {
                 Ok(answer) => Json(answer).into_response(),

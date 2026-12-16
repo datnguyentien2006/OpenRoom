@@ -197,6 +197,7 @@ test.describe.serial("enabled room controls", () => {
       "b-screen",
       "b-share",
       "b-hand",
+      "b-reaction",
       "b-chat",
       "b-people",
       "b-more",
@@ -235,7 +236,7 @@ test.describe.serial("enabled room controls", () => {
 
     const rows = alice.locator("#more-list .more-item");
     const count = await rows.count();
-    expect(count, "the five controls the room does not implement").toBe(5);
+    expect(count, "the four controls the room does not implement").toBe(4);
     for (let i = 0; i < count; i += 1) {
       const row = rows.nth(i);
       // Inert in the DOM, not merely greyed: a disabled button cannot take focus
@@ -246,22 +247,21 @@ test.describe.serial("enabled room controls", () => {
       expect(((await row.getAttribute("title")) ?? "").trim()).not.toBe("");
     }
 
-    // Chat and Raise hand graduated out of this list: each now has a real dock
-    // control, so neither is a "not wired" shell any more. Reactions still is.
-    for (const label of ["Chat", "Raise hand"]) {
+    // Chat, Raise hand and now Reactions graduated out of this list: each has
+    // a real dock control, so none is a "not wired" shell any more.
+    for (const label of ["Chat", "Raise hand", "Reactions"]) {
       await expect(
         alice.locator("#more-list .more-item", { hasText: label }),
         `${label} is no longer in the overflow`,
       ).toHaveCount(0);
     }
-    await expect(alice.locator("#more-list .more-item", { hasText: "Reactions" })).toHaveCount(1);
 
     // The one row that does act is enabled, in the same list.
     await expect(alice.locator("#more-list .btn")).toBeEnabled();
     await alice.click("#b-more-close");
 
-    // The dock now carries the two wired controls, enabled and named.
-    for (const id of ["b-hand", "b-chat"]) {
+    // The dock now carries the three wired controls, enabled and named.
+    for (const id of ["b-hand", "b-chat", "b-reaction"]) {
       const el = alice.locator(`#${id}`);
       await expect(el).toBeVisible();
       await expect(el).toBeEnabled();
@@ -269,6 +269,7 @@ test.describe.serial("enabled room controls", () => {
     }
     await expect(alice.locator("#b-hand")).toHaveAttribute("aria-label", "Raise hand");
     await expect(alice.locator("#b-chat")).toHaveAttribute("aria-label", "Chat");
+    await expect(alice.locator("#b-reaction")).toHaveAttribute("aria-label", "Reactions");
   });
 
   test("leave asks, then returns both to the lobby", async () => {

@@ -73,6 +73,18 @@ let handRaised = false;
 /// This participant's microphone is producing speech, from the local analyser
 /// (media.ts). Drives this seat's own tile ring.
 let localSpeaking = false;
+/// The reaction picker pill is open. One overlay at a time: opening it closes
+/// the side panel and the overflow dialog, and Esc/the dock button close it.
+let reactionPickerOpen = false;
+/// The badges' removal timers, so a leave clears them with the room instead of
+/// letting a timeout fire into the next meeting.
+const reactionTimers = new Set<number>();
+/// How long a reaction badge lives: the overlay's TTL in the Rust clients
+/// (`ReactionOverlayState::TTL_MS`), and the CSS animation's duration.
+const REACTION_MS = 2500;
+/// The overflow lane shows at most this many reactions at once (the desktop
+/// lane's cap; the overlay itself caps at 32).
+const REACTION_LANE_MAX = 4;
 
 export const getRoster = (): signal.RosterEntry[] => roster;
 
@@ -97,6 +109,19 @@ export function initRoom(): void {
   byId("tab-chat").addEventListener("click", () => setPanelTab("chat"));
   byId("b-chat").addEventListener("click", () => toggleChat());
   byId("b-hand").addEventListener("click", () => toggleHand());
+  byId("b-reaction").addEventListener("click", () => toggleReactionPicker());
+  // Esc closes the pill first, like every other overlay in the room; dialogs
+  // keep their own native Esc handling.
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && reactionPickerOpen) closeReactionPicker();
+  });
+  for (const btn of document.querySelectorAll<HTMLButtonElement>("#reaction-picker [data-reaction]")) {
+    btn.addEventListener("click", () => {
+      const kind = Number(btn.dataset.reaction);
+      if (kind >= 1 && kind <= 4) media.sendReaction(kind as 1 | 2 | 3 | 4);
+      closeReactionPicker();
+    });
+  }
   byId("chat-form").addEventListener("submit", (event) => {
     // A form submit is what the Enter key in the composer does: one path.
     event.preventDefault();
@@ -155,6 +180,9 @@ export function initRoom(): void {
           ? t("room.screenOf", { name: member?.name ?? "remote" })
           : (member?.name ?? "remote");
       const wrap = addTile(byId("tiles"), { key, label, stream, muted: false });
+      // The participant id on the wrapper: reactions anchor by id (a track id
+      // is re-keyed by every rebuild, an id is stable for the seat).
+      wrap.dataset.participant = member?.participant_id ?? "";
       wrap.classList.toggle("screen", kind === "screen");
       tileIndex.set(key, { index, kind });
       paintFlags();
@@ -170,6 +198,7 @@ export function initRoom(): void {
     },
     onAudioBlocked: (error) => setError("room-error", t("room.playbackBlocked", { error })),
     onScreenEnded: () => void endLocalShare(true),
+    onReaction: (event) => onReaction(event),
   });
 
   // Dynamic control labels follow the language.
@@ -181,6 +210,7 @@ export function initRoom(): void {
     paintFlags();
     renderRoster();
     paintHand();
+    paintReactionPicker();
     renderChatBadge();
     renderChat();
     renderSharePanel();
@@ -189,6 +219,7 @@ export function initRoom(): void {
   paintShareControls();
   paintLayout();
   paintHand();
+  paintReactionPicker();
   renderChatBadge();
   setPanelTab("people");
   renderChat();
@@ -237,6 +268,8 @@ export async function enterRoom(id: string): Promise<void> {
   stoppingShare = false;
   screenZoom = "fit";
   removeTarget = null;
+  closeReactionPicker();
+  clearReactionSurfaces();
   byId("tiles").replaceChildren();
   byId("stage-empty").hidden = true;
   byId("stage-head").hidden = true;
@@ -283,7 +316,13 @@ export async function enterRoom(id: string): Promise<void> {
   if (stream) {
     micOn = media.micTrack()?.enabled ?? true;
     camOn = media.camTrack()?.enabled ?? true;
-    addTile(byId("tiles"), { key: "local", label: getMe()?.display_name ?? "", stream, muted: true });
+    const localTile = addTile(byId("tiles"), {
+      key: "local",
+      label: getMe()?.display_name ?? "",
+      stream,
+      muted: true,
+    });
+    localTile.dataset.participant = getMe()?.participant_id ?? "";
   } else {
     // The receiver case: capture failed before joining. Say why, keep the room.
     micOn = false;
@@ -1239,6 +1278,113 @@ function paintHand(): void {
   btn.title = label;
 }
 
+/* -- reactions (Wave 4) ----------------------------------------------------- */
+
+/**
+ * FNV-1a-64 of a participant id: the id a reaction broadcast carries for its
+ * sender (`openroom_proto::datachannel::sender_id_for_participant`). BigInt
+ * because the wire field is the full u64, which a Number cannot hold exactly.
+ */
+export function fnv1a64(text: string): bigint {
+  let hash = 14695981039346656037n;
+  for (const byte of new TextEncoder().encode(text)) {
+    hash ^= BigInt(byte);
+    hash = (hash * 1099511628211n) & 0xffffffffffffffffn;
+  }
+  return hash;
+}
+
+/** A gesture's icon, in the filled reaction set. */
+function reactionIconName(kind: number): IconName {
+  return kind === 1
+    ? "reactionThumbsUp"
+    : kind === 2
+      ? "reactionClap"
+      : kind === 3
+        ? "reactionHeart"
+        : "reactionLaugh";
+}
+
+/** A gesture's colour-class suffix (the palette lives in CSS). */
+function reactionClass(kind: number): string {
+  return kind === 1 ? "thumbsUp" : kind === 2 ? "clap" : kind === 3 ? "heart" : "laugh";
+}
+
+/**
+ * One accepted broadcast: attribute it by its sender id and draw it on that
+ * participant's tile, or in the overflow lane when they have none (camera off,
+ * no picture yet, or already gone). Nothing is drawn optimistically on send -
+ * the SFU's broadcast, which reaches the sender too, is the only source.
+ */
+function onReaction(event: media.ReactionEvent): void {
+  const entry = roster.find((p) => fnv1a64(p.participant_id) === event.senderId);
+  if (!entry) return;
+  const tile = tileFor(entry.participant_id);
+  if (tile) showTileReaction(tile, event.kind);
+  else showLaneReaction(entry.name || entry.participant_id, event.kind);
+}
+
+/** A floating badge on a tile, removed when its animation ends. */
+function showTileReaction(tile: HTMLElement, kind: number): void {
+  const badge = h("span", { class: "tile-reaction" });
+  const glyph = icon(reactionIconName(kind));
+  glyph.classList.add(`reaction-${reactionClass(kind)}`);
+  badge.append(glyph);
+  tile.append(badge);
+  const timer = window.setTimeout(() => {
+    badge.remove();
+    reactionTimers.delete(timer);
+  }, REACTION_MS);
+  reactionTimers.add(timer);
+}
+
+/** A lane row for a sender with no tile, capped to the latest few. */
+function showLaneReaction(name: string, kind: number): void {
+  const lane = byId("reaction-lane");
+  const entry = h("div", { class: "lane-reaction" });
+  const glyph = icon(reactionIconName(kind));
+  glyph.classList.add(`reaction-${reactionClass(kind)}`);
+  entry.append(glyph, h("span", { class: "lane-name", text: name }));
+  lane.append(entry);
+  while (lane.children.length > REACTION_LANE_MAX) lane.firstElementChild?.remove();
+  const timer = window.setTimeout(() => {
+    entry.remove();
+    reactionTimers.delete(timer);
+  }, REACTION_MS);
+  reactionTimers.add(timer);
+}
+
+/** Drop every reaction surface: pending badge timers, drawn badges, the lane. */
+function clearReactionSurfaces(): void {
+  for (const timer of reactionTimers) window.clearTimeout(timer);
+  reactionTimers.clear();
+  for (const badge of document.querySelectorAll(".tile-reaction")) badge.remove();
+  byId("reaction-lane").replaceChildren();
+}
+
+/** Open the reaction pill, or close it when it is already up. One overlay at
+ * a time: opening it closes the side panel and the overflow dialog. */
+function toggleReactionPicker(): void {
+  if (reactionPickerOpen) {
+    closeReactionPicker();
+    return;
+  }
+  openDrawer(false);
+  closeDialog(byId<HTMLDialogElement>("dlg-more"));
+  reactionPickerOpen = true;
+  paintReactionPicker();
+}
+
+function closeReactionPicker(): void {
+  reactionPickerOpen = false;
+  paintReactionPicker();
+}
+
+/** The picker's own state: shown or not, and the dock button pressed while up. */
+function paintReactionPicker(): void {
+  byId("reaction-picker").hidden = !reactionPickerOpen;
+  byId("b-reaction").setAttribute("aria-pressed", String(reactionPickerOpen));
+}
 /** Send the composer's text, trimming first; empty or whitespace is ignored. */
 function submitChat(): void {
   const input = byId<HTMLInputElement>("chat-input");
@@ -1420,8 +1566,9 @@ function buildMoreMenu(): void {
   // the DOM as well as on screen — the dock holds only controls that act, and a
   // tool that does nothing never sits in the meeting's primary surface looking
   // available.
+  // Reactions graduated to the dock (a real control, #b-reaction): the
+  // overflow lists only tools this build does not implement.
   const shells: Array<{ key: string; icon: IconName }> = [
-    { key: "room.reactions", icon: "reaction" },
     { key: "room.polls", icon: "poll" },
     { key: "room.whiteboard", icon: "whiteboard" },
     { key: "room.hostTools", icon: "shield" },
@@ -1471,6 +1618,8 @@ function leaveRoom(notice?: string): void {
   stoppingShare = false;
   screenZoom = "fit";
   removeTarget = null;
+  closeReactionPicker();
+  clearReactionSurfaces();
   // No chat, no unread, no raised hand, no speaking. The speaking poll is
   // stopped inside `media.teardown()` above, with the rest of the capture.
   chatLines = [];

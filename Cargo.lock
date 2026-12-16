@@ -3044,6 +3044,7 @@ dependencies = [
 name = "openroom-media"
 version = "0.1.0"
 dependencies = [
+ "openroom-proto",
  "serde",
  "socket2 0.5.10",
  "str0m",

@@ -90,6 +90,8 @@ export type Zr = {
   speaking: (on: boolean) => void;
   share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
   capture: () => { error: string | null; video: boolean; audio: boolean };
+  channels: () => { pub: ChanState[]; sub: ChanState[] };
+  reactions: () => Array<{ kind: number; senderId: string; seq: number; at: number }>;
   screenSend: () => ScreenSend | null;
   screenTier: () => TierInfo;
   screenTierSample: (sample: TierSample) => ScreenTierName;
@@ -273,6 +275,41 @@ export async function audioStats(page: Page): Promise<AudioStats> {
       receivers: [],
     }
   );
+}
+
+export type ChanState = {
+  label: string;
+  readyState: RTCDataChannelState | "absent";
+  bufferedAmount: number;
+};
+
+/** The data channels' live state on this page's publisher and subscriber legs. */
+export async function chanState(
+  page: Page,
+): Promise<{ pub: ChanState[]; sub: ChanState[] }> {
+  return page.evaluate(() => window.__or.channels());
+}
+
+/** The reaction broadcasts this page accepted, newest last. */
+export async function reactions(
+  page: Page,
+): Promise<Array<{ kind: number; senderId: string; seq: number; at: number }>> {
+  return page.evaluate(() => window.__or.reactions());
+}
+
+/**
+ * FNV-1a-64 of a participant id, the id a reaction broadcast carries for its
+ * sender (`openroom_proto::datachannel::sender_id_for_participant`). Written
+ * here independently of the app's own copy, so the E2E test cross-checks the
+ * two ends against a third implementation rather than against themselves.
+ */
+export function fnv1a64(text: string): bigint {
+  let hash = 14695981039346656037n;
+  for (const byte of new TextEncoder().encode(text)) {
+    hash ^= BigInt(byte);
+    hash = (hash * 1099511628211n) & 0xffffffffffffffffn;
+  }
+  return hash;
 }
 
 /** What this window's own capture did: the error string is the diagnostic. */

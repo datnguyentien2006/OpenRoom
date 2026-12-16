@@ -27,6 +27,7 @@ use iced::{Element, Subscription, Task};
 
 use openroom_client_core::http::ApiError;
 use openroom_client_core::join::{JoinFailure, JoinPhase, Role, Seated};
+use openroom_client_core::reactions::ReactionOverlayState;
 use openroom_client_core::roomid::{self, RoomIdError};
 use openroom_client_core::secret::Secret;
 use openroom_client_media::camera_supervisor::CameraState;
@@ -36,6 +37,7 @@ use openroom_client_media::device_select::{
 use openroom_client_media::screen_source::{CaptureTarget, TargetLabel};
 use openroom_client_media::window_tabs::BrowserTabInfo;
 use openroom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, RoomIdRules};
+use openroom_proto::datachannel::{ReactionKind, sender_id_for_participant};
 
 use crate::grid::Fps;
 use crate::i18n::{self, K, Lang};
@@ -394,6 +396,22 @@ pub struct App {
     /// meeting screen until dismissed or replaced by the next press. `None`
     /// when nothing was refused this session.
     pub moderation_notice: Option<String>,
+    /// Live reaction badges (Wave 4): who reacted, with what, and when —
+    /// added on a broadcast, pruned on the reaction ticker (and
+    /// opportunistically on the frame tick). Cleared with the presence.
+    pub reaction_overlay: ReactionOverlayState,
+    /// Whether the dock's reaction picker is open. One overlay at a time,
+    /// like the share picker: opening it closes the others, and Esc closes
+    /// it in its own tier.
+    pub reactions_picker_open: bool,
+    /// The reaction animation clock: started on the first live reaction,
+    /// dropped as soon as the overlay empties, so a quiet room pays no
+    /// tick for badges nobody is drawing (see `subscription`).
+    pub reaction_ticker: Option<crate::grid::Ticker>,
+    /// The merged data-channel readiness `[rt, rel, files]` the media
+    /// thread reports, kept for the dock's care and tests. The write path
+    /// in the media thread is authoritative; this is its mirror.
+    pub data_channels_ready: (bool, bool, bool),
 }
 
 impl App {
@@ -511,6 +529,10 @@ impl App {
             room_locked: false,
             remove_pending: None,
             moderation_notice: None,
+            reaction_overlay: ReactionOverlayState::default(),
+            reactions_picker_open: false,
+            reaction_ticker: None,
+            data_channels_ready: (false, false, false),
         };
 
         // The persisted settings seed the device picks the lobby and the
@@ -1216,6 +1238,15 @@ pub enum Message {
     /// The dock's raise/lower hand control. Optimistic: the flag flips here and
     /// the room's `hand_raised` frame is the truth that follows.
     ToggleHand,
+    /// The dock's Reactions control: open the picker, or close it when it is
+    /// already up. One overlay at a time, like the share picker.
+    ToggleReactions,
+    /// The picker chose a gesture (or its digit shortcut fired): send it.
+    /// Auto-closes the picker; the SFU's broadcast drives every overlay.
+    SendReaction(ReactionKind),
+    /// One reaction-clock tick: prune expired badges and drop the ticker
+    /// when the overlay empties.
+    ReactionTick,
     /// The chat composer's text changed.
     ChatInput(String),
     /// Send the composer's text to the room, trimming first; empty is ignored.
@@ -1337,6 +1368,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.video_presented.is_none() {
                 app.video_presented = Some(video_frame_set(app));
             }
+            // Opportunistic reaction pruning: the gated reaction ticker is
+            // the compliance clock, but a frame tick that lands first must
+            // not leave an expired badge drawn either.
+            prune_reactions(app);
         }
         Message::Presented(at) => {
             if let Some(probe) = &app.probe {
@@ -1451,6 +1486,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ArmRemove(id) => app.remove_pending = Some(id),
         Message::CancelRemove => app.remove_pending = None,
         Message::ToggleHand => toggle_hand(app),
+        Message::ToggleReactions => toggle_reactions(app),
+        Message::SendReaction(kind) => send_reaction(app, kind),
+        Message::ReactionTick => prune_reactions(app),
         Message::ChatInput(value) => app.chat_input = value,
         Message::ChatSubmit => submit_chat(app),
         Message::ToggleShare => return toggle_share(app),
@@ -1750,6 +1788,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if let Some((_, delay)) = &app.copy {
         subs.push(delay.subscription().map(|_| Message::CopyExpired));
     }
+    if let Some(ticker) = &app.reaction_ticker {
+        subs.push(ticker.subscription().map(|_| Message::ReactionTick));
+    }
     if wants_frame_events(app) {
         subs.push(iced::window::frames().map(Message::Presented));
     }
@@ -1915,6 +1956,76 @@ fn toggle_hand(app: &mut App) {
     app.hand_raised = raised;
 }
 
+/// The reaction overlay's monotonic clock, in milliseconds. One process
+/// origin for every producer (broadcast arrival, ticker prune, view
+/// progress), so ages compare across all of them.
+pub(crate) fn reaction_now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Prune expired reactions and drop the reaction ticker when the overlay
+/// empties. The ticker's own handler and the opportunistic frame-tick prune
+/// both land here, so the two clocks can never disagree about expiry.
+fn prune_reactions(app: &mut App) {
+    app.reaction_overlay.prune_expired(reaction_now_ms());
+    if !app.reaction_overlay.is_animating() {
+        app.reaction_ticker = None;
+    }
+}
+
+/// Start the reaction ticker on the first live reaction (see the field).
+fn start_reaction_ticker(app: &mut App) {
+    if app.reaction_ticker.is_none() {
+        app.reaction_ticker = Some(crate::grid::Ticker::start(LIVE_FPS));
+    }
+}
+
+/// The dock's Reactions control: open the picker, or close it when already
+/// up. Opening it closes the other overlays (settings, devices, share
+/// picker) — one overlay at a time, like every other picker here — and is
+/// refused with no live meeting, exactly like the hand control beside it.
+fn toggle_reactions(app: &mut App) {
+    if app.reactions_picker_open {
+        app.reactions_picker_open = false;
+        return;
+    }
+    let Some(meeting) = &app.meeting else { return };
+    if meeting.live.is_none() {
+        return;
+    }
+    app.settings_open = false;
+    app.devices_open = false;
+    close_share_picker(app);
+    app.reactions_picker_open = true;
+}
+
+/// Send one reaction gesture to the media thread and close the picker. The
+/// SFU's broadcast (which reaches this client too) is what puts the badge
+/// on every overlay, so nothing is added locally here. A press with no
+/// live handle is a no-op — and still closes the picker it came from.
+fn send_reaction(app: &mut App, kind: ReactionKind) {
+    app.reactions_picker_open = false;
+    let Some(meeting) = &app.meeting else { return };
+    let Some(live) = &meeting.live else { return };
+    live.handle.send(media::Command::SendReaction(kind));
+}
+
+/// The participant whose reaction a broadcast names: the roster entry whose
+/// proto sender id matches (this client's own roster row included), or
+/// `None` when the id names nobody here — an unknown sender cannot anchor
+/// a badge, so its broadcast is dropped rather than attributed by guess.
+fn reaction_sender(app: &App, sender_id: u64) -> Option<&str> {
+    app.roster
+        .iter()
+        .find(|entry| sender_id_for_participant(&entry.participant_id) == sender_id)
+        .map(|entry| entry.participant_id.as_str())
+        .or_else(|| {
+            app.me()
+                .filter(|me| sender_id_for_participant(me) == sender_id)
+        })
+}
+
 /// Send the chat composer's text to the room, trimming first. Empty or
 /// whitespace-only is a no-op: the server rejects it anyway, and a wasted
 /// round-trip would only bounce an error back. The composer clears on send; the
@@ -1943,6 +2054,10 @@ fn clear_presence(app: &mut App) {
     app.room_locked = false;
     app.remove_pending = None;
     app.moderation_notice = None;
+    app.reaction_overlay.clear();
+    app.reaction_ticker = None;
+    app.reactions_picker_open = false;
+    app.data_channels_ready = (false, false, false);
 }
 
 /// Close the share picker and forget any tab scan still in flight for it:
@@ -2010,6 +2125,7 @@ fn toggle_share(app: &mut App) -> Task<Message> {
     // Only one overlay is up at a time.
     app.devices_open = false;
     app.settings_open = false;
+    app.reactions_picker_open = false;
     let _ = on_ptt_release(app);
     // The browser-tab scan runs beside the enumeration just done: the
     // picker opens at once and its tab section fills in when the scan
@@ -2206,6 +2322,7 @@ fn toggle_devices(app: &mut App) {
         return;
     }
     close_share_picker(app);
+    app.reactions_picker_open = false;
     // The settings overlay is the other modal: opening this one closes it,
     // exactly as opening it closes this one (see toggle_settings).
     app.settings_open = false;
@@ -2229,6 +2346,7 @@ fn toggle_settings(app: &mut App) {
         return;
     }
     app.devices_open = false;
+    app.reactions_picker_open = false;
     close_share_picker(app);
     let _ = on_ptt_release(app);
     app.settings_open = true;
@@ -2734,6 +2852,8 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 | media::Event::Reconnecting { .. }
                 | media::Event::ReconnectFailed { .. }
                 | media::Event::DeviceNotice { .. }
+                | media::Event::ReactionReceived { .. }
+                | media::Event::DataChannelsReady { .. }
                 | media::Event::Failed(_)
         )
     {
@@ -2798,10 +2918,36 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // self-row, presenter check and moderation call keeps the stale
             // seat. A re-join is a guest seat, the join path's own word.
             if let JoinPhase::Seated(seat) = &mut app.phase {
-                seat.participant_id = participant_id;
+                seat.participant_id = participant_id.clone();
                 seat.token = Secret::new(token);
                 seat.role = Role::Guest;
             }
+            // The self-view tile's id follows the fresh seat with it.
+            if let Some(meeting) = &mut app.meeting
+                && let Some(live) = &mut meeting.live
+            {
+                live.me = participant_id;
+            }
+        }
+        media::Event::ReactionReceived {
+            sender_id,
+            kind,
+            seq,
+        } => {
+            // Map the broadcast's sender id back over the roster (the
+            // proto FNV derivation both ends share); an id that names
+            // nobody here — a participant who already left — drops rather
+            // than anchoring a badge by guess.
+            if let Some(participant_id) = reaction_sender(app, sender_id).map(str::to_string) {
+                app.reaction_overlay
+                    .add(&participant_id, kind, seq, reaction_now_ms());
+                start_reaction_ticker(app);
+            } else {
+                tracing::debug!(sender_id, "reaction from an unknown sender dropped");
+            }
+        }
+        media::Event::DataChannelsReady { rt, rel, files } => {
+            app.data_channels_ready = (rt, rel, files);
         }
         media::Event::Mic(mic) => {
             if let Some(meeting) = &mut app.meeting {
@@ -3085,8 +3231,9 @@ fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
             ..
         } => {
             // A held F repeats KeyPressed; only the first press toggles, so
-            // holding it does not flap fullscreen on and off.
-            if repeat && is_fullscreen_toggle_key(&key) {
+            // holding it does not flap fullscreen on and off. A held reaction
+            // digit repeats the same way and must not burst-send.
+            if repeat && (is_fullscreen_toggle_key(&key) || reaction_kind_for_key(&key).is_some()) {
                 Task::none()
             } else {
                 on_key_pressed(app, key, modifiers)
@@ -3129,6 +3276,27 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
     if key == Key::Named(Named::PageUp) {
         return on_gallery_page_key(app, -1);
     }
+    // Reaction digits, before F: 1-4 while the picker is open, Alt+1-4
+    // anywhere in a live meeting (see reaction_digit_action). Other
+    // overlays close the picker by construction, so a plain digit with the
+    // picker shut is ignored here and reaches nothing.
+    if let Some(kind) = reaction_kind_for_key(&key) {
+        let live_meeting = app
+            .meeting
+            .as_ref()
+            .and_then(|meeting| meeting.live.as_ref())
+            .is_some();
+        if reaction_digit_action(
+            app.reactions_picker_open,
+            modifiers.alt(),
+            modifiers.control(),
+            modifiers.logo(),
+            live_meeting,
+        ) {
+            send_reaction(app, kind);
+            return Task::none();
+        }
+    }
     // F toggles fullscreen in a live meeting with no overlay up. Character
     // keys are modifier-sensitive: Ctrl+F, Alt+F and Meta+F are commands for
     // something else (or nothing), never this toggle; Shift alone is fine,
@@ -3166,6 +3334,40 @@ fn on_gallery_page_key(app: &mut App, delta: i32) -> Task<Message> {
         return Task::none();
     }
     meeting::on_gallery_page(app, delta)
+}
+
+/// The reaction a digit key names: 1 thumbs-up, 2 clap, 3 heart, 4 laugh —
+/// the picker's left-to-right order. Pure, so the mapping is pinned without
+/// a window.
+fn reaction_kind_for_key(key: &Key) -> Option<ReactionKind> {
+    match key {
+        Key::Character(text) => match text.as_str() {
+            "1" => Some(ReactionKind::ThumbsUp),
+            "2" => Some(ReactionKind::Clap),
+            "3" => Some(ReactionKind::Heart),
+            "4" => Some(ReactionKind::Laugh),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A reaction digit press: plain digits send only while the picker is open
+/// (digits are ordinary text everywhere else); Alt+digit sends from anywhere
+/// in a live meeting. Text fields are safe by construction either way — the
+/// `keyboard::listen` subscription only sees keys no widget consumed, so a
+/// focused field's digits never reach here. Pure guard, no app needed.
+fn reaction_digit_action(
+    picker_open: bool,
+    alt: bool,
+    control: bool,
+    logo: bool,
+    live_meeting: bool,
+) -> bool {
+    if control || logo {
+        return false;
+    }
+    (picker_open && !alt && live_meeting) || (alt && live_meeting)
 }
 
 /// Whether a key is the F that toggles fullscreen, in either case: an
@@ -3274,6 +3476,7 @@ enum EscapeAction {
     CloseSettings,
     CloseDevices,
     CloseSharePicker,
+    CloseReactions,
     DisarmRemove,
     ClosePanel,
     ExitFullscreen,
@@ -3281,11 +3484,15 @@ enum EscapeAction {
     NoOp,
 }
 
+// The parameters are the overlay precedence table itself, in priority
+// order; bundling them would hide the ordering this function exists to state.
+#[allow(clippy::too_many_arguments)]
 fn escape_action(
     screen: Screen,
     settings_open: bool,
     devices_open: bool,
     share_picker_open: bool,
+    reactions_picker_open: bool,
     panel_open: bool,
     remove_pending: bool,
     fullscreen: bool,
@@ -3298,6 +3505,9 @@ fn escape_action(
     }
     if share_picker_open {
         return EscapeAction::CloseSharePicker;
+    }
+    if reactions_picker_open {
+        return EscapeAction::CloseReactions;
     }
     if remove_pending {
         return EscapeAction::DisarmRemove;
@@ -3331,11 +3541,13 @@ enum FullscreenToggleAction {
     NoOp,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fullscreen_toggle_action(
     screen: Screen,
     settings_open: bool,
     devices_open: bool,
     share_picker_open: bool,
+    reactions_picker_open: bool,
     panel_open: bool,
     remove_pending: bool,
     live_session: bool,
@@ -3345,6 +3557,7 @@ fn fullscreen_toggle_action(
         && !settings_open
         && !devices_open
         && !share_picker_open
+        && !reactions_picker_open
         && !panel_open
         && !remove_pending
     {
@@ -3372,6 +3585,7 @@ fn on_fullscreen_toggle_key(app: &mut App) -> Task<Message> {
         app.settings_open,
         app.devices_open,
         app.share_picker_open,
+        app.reactions_picker_open,
         app.panel.is_some(),
         app.remove_pending.is_some(),
         live_session,
@@ -3399,6 +3613,7 @@ fn on_escape(app: &mut App) -> Task<Message> {
         app.settings_open,
         app.devices_open,
         app.share_picker_open,
+        app.reactions_picker_open,
         app.panel.is_some(),
         app.remove_pending.is_some(),
         app.window_fullscreen,
@@ -3413,6 +3628,10 @@ fn on_escape(app: &mut App) -> Task<Message> {
         }
         EscapeAction::CloseSharePicker => {
             close_share_picker(app);
+            Task::none()
+        }
+        EscapeAction::CloseReactions => {
+            app.reactions_picker_open = false;
             Task::none()
         }
         EscapeAction::DisarmRemove => {
@@ -3778,6 +3997,10 @@ pub(crate) fn test_model(screen: Screen) -> App {
         room_locked: false,
         remove_pending: None,
         moderation_notice: None,
+        reaction_overlay: ReactionOverlayState::default(),
+        reactions_picker_open: false,
+        reaction_ticker: None,
+        data_channels_ready: (false, false, false),
     }
 }
 
@@ -3861,6 +4084,10 @@ mod tests {
             room_locked: false,
             remove_pending: None,
             moderation_notice: None,
+            reaction_overlay: ReactionOverlayState::default(),
+            reactions_picker_open: false,
+            reaction_ticker: None,
+            data_channels_ready: (false, false, false),
         }
     }
 
@@ -5969,63 +6196,219 @@ mod tests {
     }
 
     #[test]
+    fn reaction_digits_map_and_gate() {
+        // The picker's order, 1..4, and nothing else.
+        let key = |s: &str| Key::Character(s.into());
+        assert_eq!(
+            reaction_kind_for_key(&key("1")),
+            Some(ReactionKind::ThumbsUp)
+        );
+        assert_eq!(reaction_kind_for_key(&key("2")), Some(ReactionKind::Clap));
+        assert_eq!(reaction_kind_for_key(&key("3")), Some(ReactionKind::Heart));
+        assert_eq!(reaction_kind_for_key(&key("4")), Some(ReactionKind::Laugh));
+        assert_eq!(reaction_kind_for_key(&key("5")), None);
+        assert_eq!(reaction_kind_for_key(&key("a")), None);
+        // Plain digits only with the picker open, in a live meeting.
+        assert!(reaction_digit_action(true, false, false, false, true));
+        assert!(!reaction_digit_action(false, false, false, false, true));
+        assert!(!reaction_digit_action(true, false, false, false, false));
+        // Alt+digit from anywhere in a live meeting, never with Ctrl/Logo.
+        assert!(reaction_digit_action(false, true, false, false, true));
+        assert!(!reaction_digit_action(false, true, true, false, true));
+        assert!(!reaction_digit_action(true, false, false, true, true));
+    }
+
+    #[test]
+    fn a_reaction_broadcast_lands_on_the_senders_overlay_and_starts_the_ticker() {
+        let mut app = app_for_tests();
+        app.meeting = Some(seated_meeting_for_tests());
+        app.roster = vec![
+            roster_entry("me", "An", "host"),
+            roster_entry("bob", "Bob", "guest"),
+        ];
+        let bob_id = sender_id_for_participant("bob");
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::ReactionReceived {
+                sender_id: bob_id,
+                kind: ReactionKind::Heart,
+                seq: 9,
+            }),
+        );
+        assert_eq!(app.reaction_overlay.active_count(), 1);
+        let active = &app.reaction_overlay.active()[0];
+        assert_eq!(active.participant_id, "bob");
+        assert_eq!(active.kind, ReactionKind::Heart);
+        assert_eq!(active.seq, 9);
+        assert!(
+            app.reaction_ticker.is_some(),
+            "the ticker starts on first reaction"
+        );
+
+        // An unknown sender drops rather than anchoring by guess.
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::ReactionReceived {
+                sender_id: sender_id_for_participant("ghost"),
+                kind: ReactionKind::Clap,
+                seq: 10,
+            }),
+        );
+        assert_eq!(app.reaction_overlay.active_count(), 1);
+
+        // Presence clearing (the leave path) takes the overlay, ticker and
+        // picker down with the room.
+        app.reactions_picker_open = true;
+        clear_presence(&mut app);
+        assert!(app.reaction_overlay.is_empty());
+        assert!(app.reaction_ticker.is_none());
+        assert!(!app.reactions_picker_open);
+    }
+    #[test]
     fn escape_action_precedence_table() {
         // The whole ladder, no app needed: each overlay tier wins over
         // everything below it, fullscreen included, and a windowed meeting
         // with nothing open maps to NoOp — never to leaving.
         use EscapeAction::*;
-        let act = |screen, settings, devices, picker, panel, remove, fs| {
-            escape_action(screen, settings, devices, picker, panel, remove, fs)
+        let act = |screen, settings, devices, picker, reactions, panel, remove, fs| {
+            escape_action(
+                screen, settings, devices, picker, reactions, panel, remove, fs,
+            )
         };
         // Overlay tiers, top to bottom, each over a fullscreen meeting.
         assert_eq!(
-            act(Screen::Meeting, true, true, true, true, true, true),
+            act(Screen::Meeting, true, true, true, false, true, true, true),
             CloseSettings
         );
         assert_eq!(
-            act(Screen::Meeting, false, true, true, true, true, true),
+            act(Screen::Meeting, false, true, true, false, true, true, true),
             CloseDevices
         );
         assert_eq!(
-            act(Screen::Meeting, false, false, true, true, true, true),
+            act(Screen::Meeting, false, false, true, false, true, true, true),
             CloseSharePicker
         );
         assert_eq!(
-            act(Screen::Meeting, false, false, false, true, true, true),
+            act(Screen::Meeting, false, false, false, true, true, true, true),
+            CloseReactions
+        );
+        assert_eq!(
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                true
+            ),
             DisarmRemove
         );
         assert_eq!(
-            act(Screen::Meeting, false, false, false, true, false, true),
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true
+            ),
             ClosePanel
         );
         // The screen's own step, with no overlay up.
         assert_eq!(
-            act(Screen::Meeting, false, false, false, false, false, true),
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
             ExitFullscreen
         );
         assert_eq!(
-            act(Screen::Meeting, false, false, false, false, false, false),
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
             NoOp
         );
         assert_eq!(
-            act(Screen::Welcome, false, false, false, false, false, false),
+            act(
+                Screen::Welcome,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
             NoOp
         );
         assert_eq!(
-            act(Screen::Prejoin, false, false, false, false, false, false),
+            act(
+                Screen::Prejoin,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
             GoBack
         );
         assert_eq!(
-            act(Screen::Share, false, false, false, false, false, false),
+            act(
+                Screen::Share,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
             GoBack
         );
         // Overlays also outrank the back step on the lobby screens.
         assert_eq!(
-            act(Screen::Prejoin, true, false, false, false, false, false),
+            act(
+                Screen::Prejoin,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
             CloseSettings
         );
         assert_eq!(
-            act(Screen::Share, false, true, false, false, false, false),
+            act(
+                Screen::Share,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
             CloseDevices
         );
     }
@@ -6038,50 +6421,155 @@ mod tests {
         // fullscreen input, so the Toggle row holds in either window
         // state by construction; the cycle test below drives both.
         use FullscreenToggleAction::*;
-        let act = |screen, settings, devices, picker, panel, remove, live| {
-            fullscreen_toggle_action(screen, settings, devices, picker, panel, remove, live)
+        let act = |screen, settings, devices, picker, reactions, panel, remove, live| {
+            fullscreen_toggle_action(
+                screen, settings, devices, picker, reactions, panel, remove, live,
+            )
         };
         assert_eq!(
-            act(Screen::Meeting, false, false, false, false, false, true),
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
             Toggle
         );
         // Each overlay alone refuses, live meeting notwithstanding.
         assert_eq!(
-            act(Screen::Meeting, true, false, false, false, false, true),
+            act(
+                Screen::Meeting,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
             NoOp
         );
         assert_eq!(
-            act(Screen::Meeting, false, true, false, false, false, true),
+            act(
+                Screen::Meeting,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
             NoOp
         );
         assert_eq!(
-            act(Screen::Meeting, false, false, true, false, false, true),
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                true
+            ),
             NoOp
         );
         assert_eq!(
-            act(Screen::Meeting, false, false, false, true, false, true),
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                true
+            ),
             NoOp
         );
         assert_eq!(
-            act(Screen::Meeting, false, false, false, false, true, true),
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true
+            ),
+            NoOp
+        );
+        assert_eq!(
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true
+            ),
             NoOp
         );
         // No other screen toggles, and a meeting without a live session
         // has no Stage to put fullscreen.
         assert_eq!(
-            act(Screen::Welcome, false, false, false, false, false, true),
+            act(
+                Screen::Welcome,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
             NoOp
         );
         assert_eq!(
-            act(Screen::Prejoin, false, false, false, false, false, true),
+            act(
+                Screen::Prejoin,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
             NoOp
         );
         assert_eq!(
-            act(Screen::Share, false, false, false, false, false, true),
+            act(
+                Screen::Share,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
             NoOp
         );
         assert_eq!(
-            act(Screen::Meeting, false, false, false, false, false, false),
+            act(
+                Screen::Meeting,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
             NoOp
         );
     }

@@ -14,6 +14,10 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use openroom_media::{Config, MediaHandle, Role, VideoKind};
+use openroom_proto::datachannel::{
+    DataChannelKind, DataChannelMsg, ReactionKind, encode_reaction_send, sender_id_for_participant,
+};
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::format::Codec;
 use str0m::media::{
     Direction, KeyframeRequestKind, MediaKind, Mid, Rid, Simulcast, SimulcastLayer,
@@ -39,12 +43,27 @@ struct Peer {
     video_frames_in: u64,
     written: u64,
     connected: bool,
+    /// str0m ICE state as last reported, for a failure message that can tell
+    /// a handshake that never started from one that stalled mid-check.
+    ice_state: Option<str0m::IceConnectionState>,
+
     /// Every video and audio mid this peer offered. The SFU binds a subscriber's
     /// wanted list to these m-lines, but the order the browser-shaped offer
     /// serialises them in is not the order `add_media` was called, so receive
     /// accounting classifies by membership rather than by "the first slot".
     video_mids: Vec<Mid>,
     audio_mids: Vec<Mid>,
+    /// Data channels this peer has seen open, `(id, label)` from
+    /// `Event::ChannelOpen` — the peer-created channels it is waiting on
+    /// in the data-channel tests. Presence here means open (the creating
+    /// side sees the event on the DCEP ack, the receiving side on the
+    /// DCEP open), unlike the id `add_channel_with_config` returned at
+    /// offer time, which only proves intent.
+    channels: Vec<(ChannelId, String)>,
+    /// Every data-channel payload received, `(label, bytes)` with the
+    /// label resolved from `channels` at receipt time (empty if the
+    /// channel was never recorded open here).
+    received_dcs: Vec<(String, Vec<u8>)>,
 }
 
 impl Peer {
@@ -67,6 +86,37 @@ impl Peer {
         wanted: Vec<String>,
         simulcast: bool,
         slots: usize,
+    ) -> Peer {
+        Peer::connect_inner(handle, label, role, wanted, simulcast, slots, "", &[]).await
+    }
+
+    /// One video and one audio m-line (the `connect` shape) plus the given
+    /// data channels, accepted into `room` so the SFU's room-scoped
+    /// data-channel fan-out applies to this peer.
+    async fn connect_dc(
+        handle: &MediaHandle,
+        label: &str,
+        role: Role,
+        wanted: Vec<String>,
+        room: &str,
+        dc_kinds: &[DataChannelKind],
+    ) -> Peer {
+        Peer::connect_inner(handle, label, role, wanted, false, 1, room, dc_kinds).await
+    }
+
+    // A test connector: each parameter is one independent facet of the offer
+    // (role, media shape, room, channels); a config struct would only rename
+    // the list.
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_inner(
+        handle: &MediaHandle,
+        label: &str,
+        role: Role,
+        wanted: Vec<String>,
+        simulcast: bool,
+        slots: usize,
+        room: &str,
+        dc_kinds: &[DataChannelKind],
     ) -> Peer {
         // 8 MB receive buffer, the size `spikes/s6-load` sets: a default 200 KB
         // drops a forwarded video burst in the kernel, which reads as loss the
@@ -132,10 +182,27 @@ impl Peer {
                 }
             }
         }
+        // Data channels are added before the offer is applied: the first
+        // one puts the `m=application` section in the SDP, the rest ride
+        // DCEP on the same SCTP association. The SCTP shape is the kind's
+        // own declaration (ordered / retransmit budget), so the harness
+        // cannot drift from the protocol table.
+        for dc_kind in dc_kinds {
+            let config = ChannelConfig {
+                label: dc_kind.label().to_string(),
+                ordered: dc_kind.ordered(),
+                reliability: match dc_kind.max_retransmits() {
+                    Some(retransmits) => Reliability::MaxRetransmits { retransmits },
+                    None => Reliability::Reliable,
+                },
+                ..Default::default()
+            };
+            change.add_channel_with_config(config);
+        }
         let (offer, pending) = change.apply().expect("offer changes");
 
         let answer = handle
-            .accept(offer, role, label.to_string(), wanted)
+            .accept_kinds(offer, role, label.to_string(), wanted, Vec::new(), room)
             .await
             .expect("sfu accepted the offer");
         rtc.sdp_api()
@@ -153,8 +220,11 @@ impl Peer {
             video_frames_in: 0,
             written: 0,
             connected: false,
+            ice_state: None,
             video_mids,
             audio_mids,
+            channels: Vec::new(),
+            received_dcs: Vec::new(),
         }
     }
 
@@ -215,6 +285,24 @@ impl Peer {
                             }
                         }
                         Event::Connected => self.connected = true,
+                        Event::IceConnectionStateChange(s) => self.ice_state = Some(s),
+                        Event::ChannelOpen(id, dc_label) => {
+                            if !self.channels.iter().any(|(cid, _)| *cid == id) {
+                                self.channels.push((id, dc_label));
+                            }
+                        }
+                        Event::ChannelClose(id) => {
+                            self.channels.retain(|(cid, _)| *cid != id);
+                        }
+                        Event::ChannelData(cd) => {
+                            let dc_label = self
+                                .channels
+                                .iter()
+                                .find(|(cid, _)| *cid == cd.id)
+                                .map(|(_, label)| label.clone())
+                                .unwrap_or_default();
+                            self.received_dcs.push((dc_label, cd.data));
+                        }
                         _ => {}
                     },
                     Err(_) => return false,
@@ -324,6 +412,46 @@ impl Peer {
         w.write(pt, Instant::now(), started.elapsed().into(), data)
             .is_ok()
     }
+
+    /// The open channel id for `label`, if this peer has seen it open.
+    fn dc_id(&self, label: &str) -> Option<ChannelId> {
+        self.channels
+            .iter()
+            .find(|(_, l)| l == label)
+            .map(|(id, _)| *id)
+    }
+
+    /// Whether the channel named `label` has been seen open.
+    fn dc_is_open(&self, label: &str) -> bool {
+        self.dc_id(label).is_some()
+    }
+
+    /// Write one binary payload on the open channel named `label`. False
+    /// when the channel is not (yet) open here or str0m refuses the write
+    /// — both are harness states the caller asserts on, not SFU behaviour.
+    fn send_dc(&mut self, label: &str, data: &[u8]) -> bool {
+        let Some(id) = self.dc_id(label) else {
+            return false;
+        };
+        match self.rtc.channel(id) {
+            Some(mut channel) => channel.write(true, data).is_ok(),
+            None => false,
+        }
+    }
+
+    /// The reaction broadcasts this peer received on `or-rel`, decoded.
+    /// A payload that does not decode as a broadcast is not a broadcast
+    /// the SFU fanned out, so it does not count here.
+    fn dc_broadcasts(&self) -> Vec<DataChannelMsg> {
+        self.received_dcs
+            .iter()
+            .filter(|(label, _)| label == "or-rel")
+            .filter_map(|(_, data)| {
+                openroom_proto::datachannel::decode(DataChannelKind::Reliable, data).ok()
+            })
+            .filter(|msg| matches!(msg, DataChannelMsg::ReactionBroadcast { .. }))
+            .collect()
+    }
 }
 
 /// One Annex-B H.264 access unit of roughly `target_bytes`. A keyframe carries
@@ -393,6 +521,45 @@ fn pump_for(peers: &mut [Peer], until: Instant, send_audio: bool, started: Insta
     }
 }
 
+/// Connect one data-channel peer, retrying the whole session on a stalled
+/// handshake.
+///
+/// A pre-existing transport flake (reproduced at HEAD on this host with no
+/// data channels at all: ICE reaches Completed and DTLS never finishes, or
+/// ICE falls to Disconnected, for one session out of a dozen under load) makes
+/// a single attempt non-deterministic at scale. The flake is in the session's
+/// handshake, not in the data-channel path under test, so a fresh session is
+/// the honest retry: every assertion still runs against a real connected
+/// peer. Each failed attempt is printed, never silently swallowed.
+async fn connect_dc_retrying(
+    handle: &MediaHandle,
+    label_base: &str,
+    room: &str,
+    dc_kinds: &[DataChannelKind],
+) -> Peer {
+    const ATTEMPTS: usize = 4;
+    for attempt in 1..=ATTEMPTS {
+        let label = label_base;
+        let mut peer = Peer::connect_dc(handle, label, Role::Pub, vec![], room, dc_kinds).await;
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until && !peer.connected {
+            let _ = peer.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if peer.connected {
+            if attempt > 1 {
+                eprintln!("{label_base}: connected on attempt {attempt}/{ATTEMPTS}");
+            }
+            return peer;
+        }
+        eprintln!(
+            "{label_base}: attempt {attempt}/{ATTEMPTS} stalled (ice {:?});              retrying with a fresh session",
+            peer.ice_state
+        );
+    }
+    panic!("{label_base}: no session connected in {ATTEMPTS} attempts");
+}
+
 fn wait_connected(peers: &mut [Peer], timeout: Duration) {
     let until = Instant::now() + timeout;
     while Instant::now() < until && peers.iter().any(|p| !p.connected) {
@@ -402,7 +569,61 @@ fn wait_connected(peers: &mut [Peer], timeout: Duration) {
         std::thread::sleep(Duration::from_millis(2));
     }
     for p in peers.iter() {
-        assert!(p.connected, "peer {} never connected", p.label);
+        assert!(
+            p.connected,
+            "peer {} never connected (ice {:?}, open channels {:?})",
+            p.label,
+            p.ice_state,
+            p.channels
+                .iter()
+                .map(|(_, l)| l.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Pump every peer until each has seen every channel in `labels` open, or
+/// the deadline passes (then the assertion names what is missing). The
+/// condition is polled on the peers' real channel-open events, not on a
+/// fixed wait: a fast machine proceeds as soon as the DCEP handshakes
+/// land, a slow one gets the whole budget.
+fn wait_dc_open(peers: &mut [Peer], labels: &[&str], timeout: Duration) {
+    let until = Instant::now() + timeout;
+    while Instant::now() < until
+        && peers
+            .iter()
+            .any(|p| labels.iter().any(|label| !p.dc_is_open(label)))
+    {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for p in peers.iter() {
+        for label in labels {
+            assert!(
+                p.dc_is_open(label),
+                "peer {} never opened data channel {label} (open: {:?})",
+                p.label,
+                p.channels
+                    .iter()
+                    .map(|(_, label)| label.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// Pump every peer (no media writes) until `until`: the data-channel
+/// tests' drain loop, letting SCTP data and acks flow both ways. Like
+/// `pump_for` with `send_audio` off, kept separate so a DC test's window
+/// reads as what it is.
+fn pump_dc_for(peers: &mut [Peer], until: Instant) {
+    while Instant::now() < until {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1010,7 +1231,14 @@ async fn a_fifty_seat_subscriber_offer_fits_the_media_section_cap() {
         .flat_map(|_| [VideoKind::Camera, VideoKind::Screen])
         .collect();
     handle
-        .accept_kinds(offer, Role::Sub, "s50".into(), wanted.clone(), video_kinds)
+        .accept_kinds(
+            offer,
+            Role::Sub,
+            "s50".into(),
+            wanted.clone(),
+            video_kinds,
+            "testroom",
+        )
         .await
         .expect("the 49-publisher camera+screen offer was refused");
 
@@ -1396,5 +1624,272 @@ async fn a_camera_pli_is_gated_while_the_room_reports_the_camera_off() {
         "the release did not ask the publisher for a camera keyframe \
          (requests {before_requests} -> {})",
         released.keyframe_requests
+    );
+}
+
+/// Three labelled channels open on a session, and a reaction in one room
+/// broadcasts to that room only: the sender receives its own broadcast
+/// (its overlay is driven by the same message as everyone else's), the
+/// room-mate receives the same broadcast, and a peer in another room
+/// receives nothing, because fan-out is scoped by the room tag, not by
+/// media routes.
+///
+/// Every peer is a publisher holding a reliable channel, which is the
+/// documented fallback target when a participant has no subscriber leg;
+/// which leg is preferred is pinned without a network by
+/// `fanout_prefers_the_subscriber_leg_then_the_publisher_leg` in
+/// `sfu.rs`. A subscriber peer that also opens data channels did not
+/// reach DTLS-connected in this harness, so it is not used here: the
+/// room-scoping assertion does not depend on which leg receives.
+#[tokio::test(flavor = "multi_thread")]
+async fn three_channels_open_and_reaction_broadcasts_to_room_only() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    let all = [
+        DataChannelKind::Realtime,
+        DataChannelKind::Reliable,
+        DataChannelKind::Files,
+    ];
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "a", "room-a", &all).await,
+        connect_dc_retrying(&handle, "b", "room-a", &all).await,
+        connect_dc_retrying(&handle, "c", "room-b", &all).await,
+    ];
+    wait_dc_open(
+        &mut peers,
+        &["or-rt", "or-rel", "or-files"],
+        Duration::from_secs(20),
+    );
+
+    let sent = encode_reaction_send(ReactionKind::Heart);
+    assert!(
+        peers[0].send_dc("or-rel", &sent),
+        "a could not write its reaction on or-rel"
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+
+    let expected = DataChannelMsg::ReactionBroadcast {
+        kind: ReactionKind::Heart,
+        sender_id: sender_id_for_participant("a"),
+        seq: 1,
+    };
+    let a_broadcasts = peers[0].dc_broadcasts();
+    assert_eq!(
+        a_broadcasts.len(),
+        1,
+        "the sender should receive exactly its own broadcast, got {a_broadcasts:?}"
+    );
+    assert_eq!(a_broadcasts[0], expected);
+    let b_broadcasts = peers[1].dc_broadcasts();
+    assert_eq!(
+        b_broadcasts.len(),
+        1,
+        "the room-mate should receive the one broadcast, got {b_broadcasts:?} \
+         (all received: {:?})",
+        peers[1].received_dcs
+    );
+    assert_eq!(b_broadcasts[0], expected);
+    assert!(
+        peers[2].received_dcs.is_empty(),
+        "the room-b peer received a room-a reaction: {:?}",
+        peers[2].received_dcs
+    );
+}
+
+/// A 12-peer reaction storm: every peer fires ten sends as fast as the
+/// harness can pump them. The per-sender limiter (burst 3, then one per
+/// 500 ms) must bound what peer0 receives — at least the burst floor
+/// arrives, the total sent (120) does not, and the bound grows only with
+/// the elapsed refill allowance — and the SFU must still be responsive
+/// afterwards: a thirteenth peer joins, sends, and its broadcast lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn reaction_storm_rate_limited() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const PEERS: usize = 12;
+    const SENDS_EACH: u8 = 10;
+
+    let mut peers = Vec::with_capacity(PEERS);
+    for i in 0..PEERS {
+        peers.push(
+            connect_dc_retrying(
+                &handle,
+                &format!("storm{i}"),
+                "storm-room",
+                &[DataChannelKind::Reliable],
+            )
+            .await,
+        );
+    }
+    wait_dc_open(&mut peers, &["or-rel"], Duration::from_secs(15));
+
+    let storm_start = Instant::now();
+    for round in 0..SENDS_EACH {
+        let kind = ReactionKind::from_u8(1 + round % 4).expect("a round kind");
+        let payload = encode_reaction_send(kind);
+        for p in peers.iter_mut() {
+            assert!(
+                p.send_dc("or-rel", &payload),
+                "storm peer {} could not write round {round}",
+                p.label
+            );
+        }
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+    }
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    let elapsed = storm_start.elapsed();
+
+    let received = peers[0].dc_broadcasts().len() as u64;
+    // Every peer may burst SENDS_EACH-capped 3 immediately, then earns
+    // one token per 500 ms of elapsed storm time: 36 + 12 per 500 ms the
+    // storm ran, plus slack for the in-flight edge. A limiter that let
+    // everything through would deliver PEERS * SENDS_EACH = 120.
+    let upper = 36 + 12 * (elapsed.as_millis() as u64 / 500) + 2;
+    eprintln!(
+        "reaction storm: peer0 received {received} broadcasts in {elapsed:?} (sent {}, bound {upper})",
+        PEERS as u64 * SENDS_EACH as u64,
+    );
+    assert!(
+        received <= upper,
+        "storm delivered {received} broadcasts to peer0, over the rate-limit \
+             bound {upper} after {elapsed:?} (unlimited would be {})",
+        PEERS as u64 * SENDS_EACH as u64
+    );
+    assert!(
+        received >= (PEERS * 2) as u64,
+        "only {received} broadcasts survived the storm to peer0; at least \
+         the burst floor (2 per peer) should arrive"
+    );
+    // And the bound came from the limiter, not from lost writes: the SFU
+    // counted the sends it refused (the snapshot lags 500 ms; the drain above
+    // covers it).
+    assert!(
+        handle.stats().reaction_dropped_ratelimit > 0,
+        "the storm was not rate limited at the SFU: every send went through"
+    );
+
+    // Still responsive: a new peer joins the same room after the storm,
+    // sends one reaction, and both it and peer0 hear it.
+    let before = received;
+    let mut late = vec![
+        Peer::connect_dc(
+            &handle,
+            "late",
+            Role::Pub,
+            vec![],
+            "storm-room",
+            &[DataChannelKind::Reliable],
+        )
+        .await,
+    ];
+    wait_connected(&mut late, Duration::from_secs(20));
+    wait_dc_open(&mut late, &["or-rel"], Duration::from_secs(20));
+    assert!(
+        late[0].send_dc("or-rel", &encode_reaction_send(ReactionKind::Clap)),
+        "the late peer could not write its reaction"
+    );
+    let until = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < until {
+        let _ = late[0].pump();
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let after = peers[0].dc_broadcasts().len() as u64;
+    assert!(
+        after > before,
+        "peer0 heard nothing after the storm (before {before}, after {after}); \
+         the SFU is not responsive"
+    );
+    assert!(
+        !late[0].dc_broadcasts().is_empty(),
+        "the late peer did not receive its own broadcast after joining"
+    );
+}
+
+/// An oversize realtime payload and a reaction-shaped payload on the
+/// files channel are both dropped before fan-out: no broadcast reaches
+/// the room-mate (or the sender), no session dies, and the same sender's
+/// next well-formed reaction on the reliable channel still goes through
+/// — the positive control that proves the silence above was the drops,
+/// not a dead path.
+#[tokio::test(flavor = "multi_thread")]
+async fn oversize_and_wrong_channel_rejected() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    let all = [
+        DataChannelKind::Realtime,
+        DataChannelKind::Reliable,
+        DataChannelKind::Files,
+    ];
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "a", "room-c", &all).await,
+        connect_dc_retrying(&handle, "b", "room-c", &[DataChannelKind::Reliable]).await,
+    ];
+    wait_dc_open(
+        &mut peers[..1],
+        &["or-rt", "or-rel", "or-files"],
+        Duration::from_secs(20),
+    );
+    wait_dc_open(&mut peers[1..], &["or-rel"], Duration::from_secs(20));
+
+    // 5000 bytes headed like a reaction send, on the realtime channel
+    // whose inbound bound is 4096: dropped on size, before decode.
+    let mut oversize = vec![1u8, 0x10, 1];
+    oversize.resize(5000, 0xab);
+    assert!(
+        peers[0].send_dc("or-rt", &oversize),
+        "the sender could not write the oversize payload"
+    );
+    // A well-formed reaction, but on the files channel: wrong channel.
+    assert!(
+        peers[0].send_dc("or-files", &encode_reaction_send(ReactionKind::Clap)),
+        "the sender could not write the wrong-channel payload"
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(900));
+
+    assert!(
+        peers[1].dc_broadcasts().is_empty(),
+        "the room-mate received a broadcast from a rejected payload: {:?}",
+        peers[1].received_dcs
+    );
+    assert!(
+        peers[0].dc_broadcasts().is_empty(),
+        "the sender received a broadcast from its own rejected payload: {:?}",
+        peers[0].received_dcs
+    );
+    assert!(
+        peers.iter().all(|p| p.connected),
+        "a rejected payload took a session down"
+    );
+    // The 5000-byte realtime payload really reached the SFU and was dropped
+    // there for its size (the snapshot lags 500 ms; the drain above covers it).
+    assert!(
+        handle.stats().reaction_dropped_oversize > 0,
+        "the oversize payload was never counted: it did not reach the SFU, \
+         so the silent window proved nothing"
+    );
+
+    // Positive control: the well-formed path still works on this sender.
+    assert!(
+        peers[0].send_dc("or-rel", &encode_reaction_send(ReactionKind::ThumbsUp)),
+        "the sender could not write the well-formed reaction"
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(900));
+    assert_eq!(
+        peers[1].dc_broadcasts().len(),
+        1,
+        "the well-formed reaction after the rejections did not broadcast: {:?}",
+        peers[1].received_dcs
+    );
+    assert_eq!(
+        handle.stats().publishers,
+        2,
+        "a rejected payload reaped a publisher session"
     );
 }

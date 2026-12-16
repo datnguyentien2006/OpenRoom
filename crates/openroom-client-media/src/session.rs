@@ -30,7 +30,11 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use openroom_proto::datachannel::{
+    DataChannelKind, DataChannelMsg, ReactionKind, decode, encode_reaction_send,
+};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
@@ -39,6 +43,102 @@ use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
 // same type the trait does, and reaching it through this module is what keeps
 // the seam one type rather than two `openroom_proto` paths that could drift.
 pub use openroom_proto::api::VideoKind;
+
+/// Every data-channel kind a session offers, in offer order. The three
+/// channels ride one SCTP association (one application m-line); their labels
+/// and shapes come from the proto contract ([`DataChannelKind`]), never
+/// re-typed here, so client and SFU cannot drift into two vocabularies for
+/// one channel.
+pub const DATA_CHANNEL_KINDS: [DataChannelKind; 3] = [
+    DataChannelKind::Realtime,
+    DataChannelKind::Reliable,
+    DataChannelKind::Files,
+];
+
+/// Outbound backpressure ceilings, per kind: a write is refused (returns
+/// false) once the channel's buffered amount passes its ceiling, so a stuck
+/// peer cannot grow this process's SCTP queue without bound. The realtime
+/// channel is at-most-once state, so its ceiling is small; the reliable
+/// channel carries reactions, and files may legitimately hold bulk.
+pub const REALTIME_HIGH_WATER_BYTES: usize = 128 * 1024;
+/// See [`REALTIME_HIGH_WATER_BYTES`].
+pub const RELIABLE_HIGH_WATER_BYTES: usize = 2 * 1024 * 1024;
+/// See [`REALTIME_HIGH_WATER_BYTES`].
+pub const FILES_HIGH_WATER_BYTES: usize = 512 * 1024;
+
+/// The outbound buffered-amount ceiling for one kind (see
+/// [`REALTIME_HIGH_WATER_BYTES`]).
+pub fn channel_high_water(kind: DataChannelKind) -> usize {
+    match kind {
+        DataChannelKind::Realtime => REALTIME_HIGH_WATER_BYTES,
+        DataChannelKind::Reliable => RELIABLE_HIGH_WATER_BYTES,
+        DataChannelKind::Files => FILES_HIGH_WATER_BYTES,
+    }
+}
+
+/// The str0m config for one kind, from the proto contract: label and
+/// ordering verbatim, and the retransmit budget as MaxRetransmits when the
+/// contract sets one (Some(0) for realtime) or plain reliable otherwise.
+pub(crate) fn channel_config(kind: DataChannelKind) -> ChannelConfig {
+    ChannelConfig {
+        label: kind.label().to_string(),
+        ordered: kind.ordered(),
+        reliability: match kind.max_retransmits() {
+            Some(retransmits) => Reliability::MaxRetransmits { retransmits },
+            None => Reliability::Reliable,
+        },
+        ..Default::default()
+    }
+}
+
+/// One data-channel happening, shared by both session halves.
+///
+/// The publisher surfaces these through its pump events
+/// ([`crate::publish::Event::Channel`]); the subscriber pushes them into a
+/// shared inbox (see [`Subscriber::channel_events_handle`]) because the
+/// receive pipeline owns the subscriber and drains its media events itself —
+/// a new subscriber event variant would not reach the desktop through the
+/// pipeline, while the inbox is read by the media loop that owns the
+/// pipeline. One enum so both legs report the same facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelEvent {
+    /// A channel opened (locally created before the offer, or remote-created
+    /// under a known label): writes may now be attempted on it.
+    Open { kind: DataChannelKind },
+    /// A channel closed: its slot is cleared and writes refuse until a fresh
+    /// open (a rebuild creates a fresh session, never recycles one).
+    Close { kind: DataChannelKind },
+    /// A reaction broadcast arrived on the reliable channel.
+    ReactionReceived {
+        sender_id: u64,
+        kind: ReactionKind,
+        seq: u32,
+    },
+}
+
+/// Validate and translate one inbound payload: the size cap for its kind is
+/// checked *before* the proto decode (an oversize payload is dropped
+/// undecoded), and a valid non-broadcast message (a reaction send arriving
+/// here, a resync request) is dropped — Turn 2 hooks own those. None is
+/// every drop; there is no error to report for a peer's malformed bytes.
+pub(crate) fn channel_event_for(kind: DataChannelKind, payload: &[u8]) -> Option<ChannelEvent> {
+    if payload.len() > kind.max_inbound_payload() {
+        return None;
+    }
+    match decode(kind, payload) {
+        Ok(DataChannelMsg::ReactionBroadcast {
+            kind: reaction,
+            sender_id,
+            seq,
+        }) => Some(ChannelEvent::ReactionReceived {
+            sender_id,
+            kind: reaction,
+            seq,
+        }),
+        Ok(_) => None,
+        Err(_) => None,
+    }
+}
 
 /// How often one track may ask for a keyframe because of loss. The SFU throttles
 /// the same request per route at 250 ms; asking faster only adds upstream work.
@@ -266,6 +366,16 @@ pub struct Subscriber {
     /// cumulative packets. Aggregation state for the shared cache, not part
     /// of it: the cache holds the recomputed maximum loss and packet sum.
     ingress_media: IngressMediaMap,
+    /// Data channels: the offered id per kind, and the live id -> kind map
+    /// (an open replaces the offered id, so a remote-created channel under a
+    /// known label routes data the same way a locally created one does).
+    dc_offered: HashMap<DataChannelKind, ChannelId>,
+    dc_by_id: HashMap<ChannelId, DataChannelKind>,
+    /// Data-channel happenings waiting for the owner that pumps this
+    /// subscriber through a pipeline (see [`ChannelEvent`]). Shared so the
+    /// handle can be taken before the pipeline moves the subscriber, the
+    /// same shape as the transport-stats cache.
+    dc_inbox: Arc<Mutex<Vec<ChannelEvent>>>,
 }
 
 impl Subscriber {
@@ -363,6 +473,16 @@ impl Subscriber {
         for _ in publishers {
             audio.push(change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
         }
+        // The three data channels, offered beside the media m-lines: the
+        // first creates the one application m-line, the rest multiplex over
+        // it. A media-only peer (or an older SFU answer without the
+        // application section) simply never opens them; nothing here waits
+        // on that.
+        let mut dc_offered: HashMap<DataChannelKind, ChannelId> = HashMap::new();
+        for kind in DATA_CHANNEL_KINDS {
+            let id = change.add_channel_with_config(channel_config(kind));
+            dc_offered.insert(kind, id);
+        }
         let (offer, pending) = change.apply().ok_or(SessionError::NoChanges)?;
         // One tag per `m=video` section, in the offer's own order: a `Camera`
         // each, or `[Camera, Screen]` per participant. The SFU reads this list
@@ -423,6 +543,9 @@ impl Subscriber {
             transport: Arc::new(Mutex::new(TransportStats::default())),
             peer_ingress_loss: None,
             ingress_media: HashMap::new(),
+            dc_by_id: dc_offered.iter().map(|(&kind, &id)| (id, kind)).collect(),
+            dc_offered,
+            dc_inbox: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -445,6 +568,85 @@ impl Subscriber {
     /// stats events for as long as the session pumps.
     pub fn transport_stats_handle(&self) -> Arc<Mutex<TransportStats>> {
         Arc::clone(&self.transport)
+    }
+
+    /// A handle to the shared data-channel inbox (see [`ChannelEvent`]).
+    /// Clone it before the subscriber moves into its pipeline; the inbox
+    /// keeps filling on channel events for as long as the session pumps,
+    /// and is drained by whoever holds the handle.
+    pub fn channel_events_handle(&self) -> Arc<Mutex<Vec<ChannelEvent>>> {
+        Arc::clone(&self.dc_inbox)
+    }
+
+    /// Drain the data-channel inbox. For a subscriber pumped directly (no
+    /// pipeline): the pipeline owner reads the shared handle instead.
+    pub fn take_channel_events(&self) -> Vec<ChannelEvent> {
+        match self.dc_inbox.lock() {
+            Ok(mut inbox) => std::mem::take(&mut *inbox),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn push_channel_event(&self, event: ChannelEvent) {
+        if let Ok(mut inbox) = self.dc_inbox.lock() {
+            inbox.push(event);
+        }
+    }
+
+    /// Write one binary payload on `kind`'s channel. False when the channel
+    /// is not open, when its buffered amount is past the kind's high-water
+    /// ceiling ([`channel_high_water`]), or when str0m refuses the write —
+    /// a dropped write is reported, never pretended sent. The caller owns
+    /// the payload shape (see `openroom_proto::datachannel` encoders).
+    pub fn write_data(&mut self, kind: DataChannelKind, payload: &[u8]) -> bool {
+        let Some(&id) = self.dc_offered.get(&kind) else {
+            return false;
+        };
+        let Some(mut channel) = self.rtc.channel(id) else {
+            return false;
+        };
+        if channel.buffered_amount() > channel_high_water(kind) {
+            return false;
+        }
+        channel.write(true, payload).is_ok()
+    }
+
+    /// Send this participant's reaction: the proto send payload on the
+    /// reliable channel. False exactly when [`Self::write_data`] refuses.
+    pub fn send_reaction(&mut self, kind: ReactionKind) -> bool {
+        self.write_data(DataChannelKind::Reliable, &encode_reaction_send(kind))
+    }
+
+    /// A channel opened: map its label, remember the live id (replacing the
+    /// offered one when they differ), and report the open.
+    fn on_channel_open(&mut self, id: ChannelId, label: String) {
+        let Some(kind) = DataChannelKind::from_label(&label) else {
+            return;
+        };
+        if let Some(old) = self.dc_offered.insert(kind, id) {
+            self.dc_by_id.remove(&old);
+        }
+        self.dc_by_id.insert(id, kind);
+        self.push_channel_event(ChannelEvent::Open { kind });
+    }
+
+    fn on_channel_close(&mut self, id: ChannelId) {
+        let Some(kind) = self.dc_by_id.remove(&id) else {
+            return;
+        };
+        if self.dc_offered.get(&kind) == Some(&id) {
+            self.dc_offered.remove(&kind);
+        }
+        self.push_channel_event(ChannelEvent::Close { kind });
+    }
+
+    fn on_channel_data(&self, data: str0m::channel::ChannelData) {
+        let Some(&kind) = self.dc_by_id.get(&data.id) else {
+            return;
+        };
+        if let Some(event) = channel_event_for(kind, &data.data) {
+            self.push_channel_event(event);
+        }
     }
 
     /// Receive, advance the clock, and collect what str0m produced.
@@ -638,6 +840,18 @@ impl Subscriber {
                     cache.packets_received = packets_received;
                     cache.updated_at = Some(Instant::now());
                 }
+                true
+            }
+            RtcEvent::ChannelOpen(id, label) => {
+                self.on_channel_open(id, label);
+                true
+            }
+            RtcEvent::ChannelData(data) => {
+                self.on_channel_data(data);
+                true
+            }
+            RtcEvent::ChannelClose(id) => {
+                self.on_channel_close(id);
                 true
             }
             _ => true,
@@ -857,6 +1071,67 @@ mod tests {
                 VideoKind::Camera,
                 VideoKind::Screen,
             ]
+        );
+    }
+
+    #[test]
+    fn channel_configs_carry_the_contract_labels_and_shapes() {
+        let rt = channel_config(DataChannelKind::Realtime);
+        assert_eq!(rt.label, "or-rt");
+        assert!(!rt.ordered);
+        assert_eq!(
+            rt.reliability,
+            Reliability::MaxRetransmits { retransmits: 0 }
+        );
+        for kind in [DataChannelKind::Reliable, DataChannelKind::Files] {
+            let config = channel_config(kind);
+            assert_eq!(config.label, kind.label());
+            assert!(config.ordered);
+            assert_eq!(config.reliability, Reliability::Reliable);
+        }
+        // The ceilings the write path refuses past, per kind.
+        assert_eq!(channel_high_water(DataChannelKind::Realtime), 128 * 1024);
+        assert_eq!(
+            channel_high_water(DataChannelKind::Reliable),
+            2 * 1024 * 1024
+        );
+        assert_eq!(channel_high_water(DataChannelKind::Files), 512 * 1024);
+    }
+
+    #[test]
+    fn inbound_validation_caps_size_before_decode_and_drops_non_broadcasts() {
+        use openroom_proto::datachannel::encode_reaction_broadcast;
+        // A broadcast round-trips to its event.
+        let payload = encode_reaction_broadcast(ReactionKind::Heart, 42, 7);
+        assert_eq!(
+            channel_event_for(DataChannelKind::Reliable, &payload),
+            Some(ChannelEvent::ReactionReceived {
+                sender_id: 42,
+                kind: ReactionKind::Heart,
+                seq: 7,
+            })
+        );
+        // A send-shaped or resync payload is valid but not ours to surface.
+        assert_eq!(
+            channel_event_for(
+                DataChannelKind::Reliable,
+                &encode_reaction_send(ReactionKind::Clap)
+            ),
+            None
+        );
+        // Malformed (bad version) and wrong-channel payloads drop silently.
+        assert_eq!(
+            channel_event_for(DataChannelKind::Reliable, &[9, 0x11, 1]),
+            None
+        );
+        assert_eq!(channel_event_for(DataChannelKind::Realtime, &payload), None);
+        // Oversize for the kind drops before decode, even shaped like a
+        // broadcast: one byte past the realtime cap on the realtime kind.
+        let mut oversize = payload.to_vec();
+        oversize.resize(DataChannelKind::Realtime.max_inbound_payload() + 1, 0);
+        assert_eq!(
+            channel_event_for(DataChannelKind::Realtime, &oversize),
+            None
         );
     }
 

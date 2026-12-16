@@ -2833,3 +2833,53 @@ fn starting_a_share_tells_the_thread_the_system_audio_preference_first() {
         "the start must send SetShareAudio(false) before the screen start: {sent:?}"
     );
 }
+
+/// The reaction picker: absent while closed, and when open it draws one named
+/// button per gesture. No live session is needed - the picker is an overlay
+/// on the meeting screen - so this pins the view's wiring without a socket.
+#[test]
+fn the_reaction_picker_draws_its_four_gestures_only_when_open() {
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    });
+
+    // Closed: no picker, no gesture names anywhere on the screen.
+    {
+        let mut ui = simulator(app::view(&app));
+        for key in [
+            K::ReactionThumbsUp,
+            K::ReactionClap,
+            K::ReactionHeart,
+            K::ReactionLaugh,
+        ] {
+            assert!(
+                ui.find(i18n::t(Lang::Vi, key)).is_err(),
+                "a closed picker drew {key:?}"
+            );
+        }
+    }
+
+    // Open: every gesture is drawn and named.
+    app.reactions_picker_open = true;
+    let mut ui = simulator(app::view(&app));
+    for key in [
+        K::ReactionThumbsUp,
+        K::ReactionClap,
+        K::ReactionHeart,
+        K::ReactionLaugh,
+    ] {
+        assert!(
+            ui.find(i18n::t(Lang::Vi, key)).is_ok(),
+            "the open picker misses {key:?}"
+        );
+    }
+}

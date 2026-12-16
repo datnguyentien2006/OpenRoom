@@ -37,8 +37,12 @@ use str0m::media::{Direction, MediaKind, MediaTime, Mid, Rid, Simulcast, Simulca
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
 
+use openroom_proto::datachannel::{DataChannelKind, ReactionKind, encode_reaction_send};
+use str0m::channel::ChannelId;
+
 use crate::session::{
-    SessionError, Signaller, TransportStats, accept_answer, bind_socket, local_ip_for,
+    ChannelEvent, DATA_CHANNEL_KINDS, SessionError, Signaller, TransportStats, accept_answer,
+    bind_socket, channel_config, channel_event_for, channel_high_water, local_ip_for,
     sanitize_fraction, sanitize_rtt_ms,
 };
 use crate::simulcast::Layer;
@@ -88,6 +92,12 @@ pub enum Event {
     Connected,
     /// The session is over. The caller decides whether to re-offer.
     Disconnected,
+    /// A data channel opened, closed, or carried a reaction broadcast
+    /// (see [`crate::session::ChannelEvent`]). The same facts are also
+    /// drained through [`Sender::take_channel_events`], which is the view
+    /// the desktop send thread reads after each pump; the pump copy keeps
+    /// the existing return path complete for direct pump consumers.
+    Channel(ChannelEvent),
 }
 
 /// The result of one [`Sender::pump`].
@@ -147,6 +157,14 @@ pub struct Sender {
     /// cumulative packets, sanitised RTT ms. Aggregation state for the
     /// shared cache, not part of it.
     egress_media: EgressMediaMap,
+    /// Data channels: the offered id per kind and the live id -> kind map
+    /// (mirrors the subscriber's; an open replaces the offered id).
+    dc_offered: HashMap<DataChannelKind, ChannelId>,
+    dc_by_id: HashMap<ChannelId, DataChannelKind>,
+    /// Channel happenings since the last drain (see
+    /// [`Sender::take_channel_events`]). Kept beside `pending`, which
+    /// carries the same facts as [`Event::Channel`] for pump callers.
+    channel_events: Vec<ChannelEvent>,
 }
 
 /// The video m-line and the shared keyframe mask.
@@ -264,6 +282,14 @@ impl Sender {
             kinds.push(VideoKind::Screen);
             VideoTrack::new(mid, pli)
         });
+        // The three data channels, offered beside the media m-lines (the
+        // first creates the one application m-line). A peer or SFU answer
+        // without the application section simply never opens them.
+        let mut dc_offered: HashMap<DataChannelKind, ChannelId> = HashMap::new();
+        for kind in DATA_CHANNEL_KINDS {
+            let id = change.add_channel_with_config(channel_config(kind));
+            dc_offered.insert(kind, id);
+        }
         let (offer, pending) = change.apply().ok_or(SessionError::NoChanges)?;
         // The tags travel beside the SDP, in the offer's own m-line order: a
         // `Camera` for the camera section and a `Screen` for the screen section,
@@ -294,6 +320,9 @@ impl Sender {
             peer_egress_loss: None,
             peer_rtt_ms: None,
             egress_media: HashMap::new(),
+            dc_by_id: dc_offered.iter().map(|(&kind, &id)| (id, kind)).collect(),
+            dc_offered,
+            channel_events: Vec::new(),
         })
     }
 
@@ -486,6 +515,71 @@ impl Sender {
         self.screen.is_some()
     }
 
+    /// Drain the data-channel happenings since the last drain (opens,
+    /// closes, reaction broadcasts). The desktop send thread calls this
+    /// after every pump pass and forwards the facts to the UI; `pump`
+    /// callers get the same facts as [`Event::Channel`].
+    pub fn take_channel_events(&mut self) -> Vec<ChannelEvent> {
+        std::mem::take(&mut self.channel_events)
+    }
+
+    fn note_channel_event(&mut self, event: ChannelEvent) {
+        self.channel_events.push(event);
+        self.pending.push(Event::Channel(event));
+    }
+
+    /// Write one binary payload on `kind`'s channel. False when the channel
+    /// is not open, when its buffered amount is past the kind's high-water
+    /// ceiling ([`channel_high_water`]), or when str0m refuses the write.
+    pub fn write_data(&mut self, kind: DataChannelKind, payload: &[u8]) -> bool {
+        let Some(&id) = self.dc_offered.get(&kind) else {
+            return false;
+        };
+        let Some(mut channel) = self.rtc.channel(id) else {
+            return false;
+        };
+        if channel.buffered_amount() > channel_high_water(kind) {
+            return false;
+        }
+        channel.write(true, payload).is_ok()
+    }
+
+    /// Send this participant's reaction: the proto send payload on the
+    /// reliable channel. False exactly when [`Self::write_data`] refuses.
+    pub fn send_reaction(&mut self, kind: ReactionKind) -> bool {
+        self.write_data(DataChannelKind::Reliable, &encode_reaction_send(kind))
+    }
+
+    fn on_channel_open(&mut self, id: ChannelId, label: String) {
+        let Some(kind) = DataChannelKind::from_label(&label) else {
+            return;
+        };
+        if let Some(old) = self.dc_offered.insert(kind, id) {
+            self.dc_by_id.remove(&old);
+        }
+        self.dc_by_id.insert(id, kind);
+        self.note_channel_event(ChannelEvent::Open { kind });
+    }
+
+    fn on_channel_close(&mut self, id: ChannelId) {
+        let Some(kind) = self.dc_by_id.remove(&id) else {
+            return;
+        };
+        if self.dc_offered.get(&kind) == Some(&id) {
+            self.dc_offered.remove(&kind);
+        }
+        self.note_channel_event(ChannelEvent::Close { kind });
+    }
+
+    fn on_channel_data(&mut self, data: str0m::channel::ChannelData) {
+        let Some(&kind) = self.dc_by_id.get(&data.id) else {
+            return;
+        };
+        if let Some(event) = channel_event_for(kind, &data.data) {
+            self.note_channel_event(event);
+        }
+    }
+
     /// Poll str0m until it has nothing left to hand over, transmitting every
     /// datagram it produced and recording every event it raised.
     fn flush(&mut self) -> Result<Instant, ()> {
@@ -573,10 +667,18 @@ impl Sender {
         }
     }
 
-    /// Tear the session down. Idempotent.
+    /// Tear the session down. Idempotent. The channels die with the
+    /// session: their slots clear here (each reported closed once), so a
+    /// write after teardown refuses instead of reaching a dead stream.
+    /// A reconnect builds a fresh `Sender`, never reuses this one.
     pub fn disconnect(&mut self) {
         self.rtc.disconnect();
         self.connected = false;
+        let kinds: Vec<DataChannelKind> = self.dc_by_id.drain().map(|(_, kind)| kind).collect();
+        self.dc_offered.clear();
+        for kind in kinds {
+            self.note_channel_event(ChannelEvent::Close { kind });
+        }
     }
 
     fn ended(&mut self, mut events: Vec<Event>) -> Pump {
@@ -699,6 +801,18 @@ impl Sender {
                 }
                 true
             }
+            RtcEvent::ChannelOpen(id, label) => {
+                self.on_channel_open(id, label);
+                true
+            }
+            RtcEvent::ChannelData(data) => {
+                self.on_channel_data(data);
+                true
+            }
+            RtcEvent::ChannelClose(id) => {
+                self.on_channel_close(id);
+                true
+            }
             _ => true,
         }
     }
@@ -804,6 +918,16 @@ mod tests {
         assert_eq!(sdp.matches("a=simulcast:send q;h").count(), 1);
     }
 
+    #[test]
+    fn the_offer_carries_one_application_section_for_the_data_channels() {
+        let capture = Capture::default();
+        let pli = Arc::new(AtomicU64::new(0));
+        let _ = Sender::connect_with_video(&capture, pli);
+        let (sdp, _) = offered(&capture);
+        // Three channels multiplex over one application m-line: exactly one
+        // such section, whatever the media shape beside it.
+        assert_eq!(sdp.matches("m=application ").count(), 1, "{sdp}");
+    }
     /// The video clock is elapsed time, not a count of frames.
     ///
     /// Every write builds its timestamp through [`media_clock`]

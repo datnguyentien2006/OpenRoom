@@ -214,15 +214,18 @@ impl Meeting {
         let live = self.live.as_ref()?;
         let slot = live.camera_preview.lock().ok()?;
         let frame = slot.as_ref()?;
-        Some(crate::tile::NamedTile::new(
-            crate::tile::Tile::new(
-                LOCAL_CAMERA_ID,
-                frame.generation,
-                std::sync::Arc::clone(&frame.frame),
+        Some(
+            crate::tile::NamedTile::new(
+                crate::tile::Tile::new(
+                    LOCAL_CAMERA_ID,
+                    frame.generation,
+                    std::sync::Arc::clone(&frame.frame),
+                )
+                .with_mirror(true),
+                self.name.clone(),
             )
-            .with_mirror(true),
-            self.name.clone(),
-        ))
+            .with_participant_id(live.me.clone()),
+        )
     }
 
     /// The self-view gallery cell: the picture when a frame has arrived, the
@@ -236,6 +239,10 @@ impl Meeting {
             Some(tile) => crate::tile::GalleryTile::Picture(tile),
             None => crate::tile::GalleryTile::Placeholder(crate::tile::Placeholder {
                 name: self.name.clone(),
+                participant_id: self
+                    .live
+                    .as_ref()
+                    .map_or_else(String::new, |live| live.me.clone()),
             }),
         })
     }
@@ -427,6 +434,7 @@ fn camera_tiles_for(
                     crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone()),
                     participant_label(layout, slot),
                 )
+                .with_participant_id(participant_id_for(layout, slot))
             })
         })
         .collect()
@@ -459,22 +467,31 @@ fn gallery_tiles_for(
         .filter(|slot| grid.render_action(*slot).draw)
         .map(
             |slot| match frames.get(slot).and_then(|cell| cell.as_ref()) {
-                Some((generation, frame)) => {
-                    crate::tile::GalleryTile::Picture(crate::tile::NamedTile::new(
+                Some((generation, frame)) => crate::tile::GalleryTile::Picture(
+                    crate::tile::NamedTile::new(
                         crate::tile::Tile::new(
                             crate::media::live_id(slot),
                             *generation,
                             frame.clone(),
                         ),
                         participant_label(layout, slot),
-                    ))
-                }
+                    )
+                    .with_participant_id(participant_id_for(layout, slot)),
+                ),
                 None => crate::tile::GalleryTile::Placeholder(crate::tile::Placeholder {
                     name: participant_label(layout, slot),
+                    participant_id: participant_id_for(layout, slot),
                 }),
             },
         )
         .collect()
+}
+
+/// The participant id at `slot` in the subscriber's offer order (see
+/// [`participant_label`]): the identity a reaction broadcast names, carried
+/// on every tile so overlays anchor by id, not by display name.
+fn participant_id_for(layout: &crate::media::Layout, slot: usize) -> String {
+    layout.publishers.get(slot).cloned().unwrap_or_default()
 }
 
 /// The name the gallery draws on a publisher's card: the roster's display name
@@ -507,6 +524,10 @@ pub struct Live {
     /// loop's mute gate zeroes it. The UI reads it lock-free, once per tick, to
     /// draw the meter — it is a display, not a signal, so it takes no message.
     pub mic: crate::media::MicLevel,
+    /// This client's own participant id (from the media handle's start;
+    /// refreshed on a Tier-2 `Reseated`). The self-view tile carries it so
+    /// this participant's reactions anchor on their own tile.
+    pub me: String,
     /// The publishers, in the subscriber's offer order: cameras `0..n`, screens
     /// `n..2n`. Empty until the media thread's `Layout` event arrives.
     pub layout: crate::media::Layout,
@@ -557,12 +578,14 @@ impl Live {
         let preview = handle.preview();
         let camera_preview = handle.camera_preview();
         let mic = handle.mic_level();
+        let me = handle.me().to_string();
         Self {
             handle,
             frames,
             preview,
             camera_preview,
             mic,
+            me,
             layout: crate::media::Layout::default(),
             share: crate::media::ShareState::default(),
             fit: STAGE_FIT,

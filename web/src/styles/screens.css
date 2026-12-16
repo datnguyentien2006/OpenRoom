@@ -737,6 +737,7 @@
    prototype's own — 8 px between 44 px circles, 8/16 px of padding, a 26 px
    divider — so the dock is one measurable row rather than a composition. */
 .controlbar-wrap {
+  position: relative;
   display: flex;
   justify-content: center;
   padding: var(--sp-3) var(--sp-4) var(--sp-5);
@@ -1256,4 +1257,108 @@
   .controlbar .ctl.danger {
     margin-left: 0;
   }
+}
+
+/* -- reactions (Wave 4) ---------------------------------------------------- */
+
+/* The picker pill, floating just above the dock. */
+.reaction-picker {
+  position: fixed;
+  left: 50%;
+  bottom: 92px;
+  transform: translateX(-50%);
+  z-index: 30;
+}
+
+.reaction-pill {
+  display: flex;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--dock);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  box-shadow: var(--shadow-3);
+  backdrop-filter: blur(16px);
+}
+
+.reaction-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: #18181b;
+  cursor: pointer;
+}
+
+.reaction-btn:hover { border-color: var(--border-strong); }
+
+.reaction-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.reaction-btn svg { width: 22px; height: 22px; }
+
+/* The gesture palette: the same four colours the desktop canvas icons use. */
+.reaction-thumbsUp { color: #ffb020; }
+.reaction-clap { color: #38bdf8; }
+.reaction-heart { color: #f43f5e; }
+.reaction-laugh { color: #facc15; }
+
+/* A badge over a tile's bottom-right corner, rising and fading like the
+   desktop overlay; the JS timeout that removes the node is the same 2.5 s. */
+.tile-reaction {
+  position: absolute;
+  right: 14px;
+  bottom: 48px;
+  display: inline-flex;
+  pointer-events: none;
+  animation: reaction-float 2.5s ease-out forwards;
+}
+
+.tile-reaction svg {
+  width: 26px;
+  height: 26px;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.6));
+}
+
+@keyframes reaction-float {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(-34px) scale(1.2); }
+}
+
+/* The overflow lane: reactions from senders with no tile, stacked above the
+   dock (latest four, name + gesture). */
+.reaction-lane {
+  position: absolute;
+  left: var(--sp-4);
+  bottom: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  align-items: flex-start;
+  pointer-events: none;
+}
+
+.lane-reaction {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--dock);
+  color: var(--dock-ink);
+  font-size: 0.78rem;
+  animation: lane-in 0.18s ease-out;
+}
+
+.lane-reaction svg { width: 16px; height: 16px; }
+
+@keyframes lane-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
 }

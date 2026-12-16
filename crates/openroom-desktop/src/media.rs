@@ -59,9 +59,10 @@ use openroom_client_media::publish::Sender as AudioSender;
 use openroom_client_media::screen_source::CaptureTarget;
 use openroom_client_media::seat::{Seat, SeatError};
 use openroom_client_media::send::{PacketSink, SendPath, VideoPacket};
-use openroom_client_media::session::{Signaller, Subscriber, TransportStats};
+use openroom_client_media::session::{ChannelEvent, Signaller, Subscriber, TransportStats};
 use openroom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 use openroom_proto::api::{JoinRoom, VideoKind};
+use openroom_proto::datachannel::ReactionKind;
 use openroom_proto::ws::{ChatLine, RosterEntry};
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
@@ -72,6 +73,71 @@ use crate::settings::{HwEncodeChoice, HwPolicyAtomic};
 use crate::video::{
     CameraPreviewSlot, VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup, retire_camera_preview,
 };
+
+/// The shared data-channel readiness the two session legs report into:
+/// `[realtime, reliable, files]`, one slot per kind in
+/// `openroom_client_media::session::DATA_CHANNEL_KINDS` order. Both the send
+/// thread (publisher leg) and the media loop (subscriber leg, through the
+/// pipeline's shared inbox) update the same slots and emit the merged
+/// snapshot, so the UI never sees a leg-local lie. A close on either leg
+/// clears its slot; the write path stays authoritative (it refuses on a
+/// closed channel regardless of this snapshot).
+pub(crate) type ChannelReadyState = Arc<Mutex<[bool; 3]>>;
+
+/// Fold one channel happening (open/close) into the shared readiness and
+/// return the merged snapshot to emit, or `None` when nothing changed.
+fn note_channel_ready(
+    ready: &ChannelReadyState,
+    kind: openroom_proto::datachannel::DataChannelKind,
+    open: bool,
+) -> Option<(bool, bool, bool)> {
+    use openroom_proto::datachannel::DataChannelKind;
+    let index = match kind {
+        DataChannelKind::Realtime => 0,
+        DataChannelKind::Reliable => 1,
+        DataChannelKind::Files => 2,
+    };
+    let mut guard = ready.lock().ok()?;
+    if guard[index] == open {
+        return None;
+    }
+    guard[index] = open;
+    Some((guard[0], guard[1], guard[2]))
+}
+
+/// Forward drained channel happenings to the UI: reactions as themselves,
+/// opens/closes as one merged [`Event::DataChannelsReady`] per change.
+fn forward_channel_events(
+    events: &UnboundedSender<Event>,
+    ready: &ChannelReadyState,
+    happenings: Vec<ChannelEvent>,
+) {
+    for happening in happenings {
+        match happening {
+            ChannelEvent::ReactionReceived {
+                sender_id,
+                kind,
+                seq,
+            } => {
+                let _ = events.unbounded_send(Event::ReactionReceived {
+                    sender_id,
+                    kind,
+                    seq,
+                });
+            }
+            ChannelEvent::Open { kind } => {
+                if let Some((rt, rel, files)) = note_channel_ready(ready, kind, true) {
+                    let _ = events.unbounded_send(Event::DataChannelsReady { rt, rel, files });
+                }
+            }
+            ChannelEvent::Close { kind } => {
+                if let Some((rt, rel, files)) = note_channel_ready(ready, kind, false) {
+                    let _ = events.unbounded_send(Event::DataChannelsReady { rt, rel, files });
+                }
+            }
+        }
+    }
+}
 
 /// The mixer's rate and width on a machine with no device: what every Opus
 /// stream decodes to and what the null sink accepts. With the `audio-device`
@@ -236,6 +302,13 @@ fn report_camera_state(
         *reported = Some(off);
     }
 }
+
+/// The shared transport-statistics snapshot the media loop and the UI read
+/// through one lock (a single writer, many readers).
+type SharedTransportStats = std::sync::Arc<std::sync::Mutex<TransportStats>>;
+/// The data-channel event inbox the sub/publisher threads push into and the
+/// media loop drains.
+type SharedChannelInbox = std::sync::Arc<std::sync::Mutex<Vec<ChannelEvent>>>;
 
 /// How often the media loop re-reads the screen-control file.
 const SCREEN_CONTROL_POLL: Duration = Duration::from_millis(100);
@@ -1285,6 +1358,8 @@ enum SendCmd {
     /// The participant toggled "share system audio". The send thread starts or
     /// stops the WASAPI process-loopback capture to match a live share.
     ShareAudio(bool),
+    /// Write one reaction on the publisher's reliable data channel.
+    Reaction(ReactionKind),
 }
 
 /// The far-end reference the loop hands the send thread: a block the speaker
@@ -1353,6 +1428,9 @@ struct SendSetup {
     /// loop and shared into the send thread so stats events can write it
     /// while the loop polls it at 1 Hz (FnF-4).
     transport_stats: Arc<Mutex<TransportStats>>,
+    /// The shared data-channel readiness (see [`ChannelReadyState`]),
+    /// created by the media loop so both legs merge into one snapshot.
+    channel_ready: ChannelReadyState,
 }
 
 /// How many played blocks may wait for the send thread. Eight is 160 ms at the
@@ -1453,6 +1531,13 @@ impl AudioSend {
         }
     }
 
+    /// Ask the send thread to write one reaction on its reliable channel.
+    fn send_reaction(&self, kind: ReactionKind) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(SendCmd::Reaction(kind));
+        }
+    }
+
     /// Ask the send thread to reopen the microphone on `sel`. The device is
     /// built on that thread (cpal streams are `!Send`), and the message carries
     /// only the choice, so a device that is slow to open never blocks the loop.
@@ -1535,6 +1620,10 @@ struct SendState {
     /// build used. The send worker replaces the enabled default with the
     /// handle's shared flag; tests that never set it run with AEC on.
     aec_enabled: Arc<AtomicBool>,
+    /// The shared data-channel readiness this thread reports opens/closes
+    /// into (see [`ChannelReadyState`]); seeded from the setup so the media
+    /// loop's subscriber leg merges into the same snapshot.
+    channel_ready: ChannelReadyState,
 }
 
 impl SendState {
@@ -1552,6 +1641,7 @@ impl SendState {
             loopback_error: None,
             loopback_stop_since: None,
             aec_enabled: Arc::new(AtomicBool::new(true)),
+            channel_ready: Arc::new(Mutex::new([false; 3])),
         }
     }
 }
@@ -1576,6 +1666,15 @@ enum SendStep {
 /// `serve` closure would be two mutable borrows of one RTP session.
 trait SendSession: PacketSink {
     fn serve(&mut self, wait: Duration) -> bool;
+    /// Write one reaction on the reliable data channel. Test sinks have no
+    /// session and refuse (the default); the publisher writes for real.
+    fn send_reaction(&mut self, _kind: ReactionKind) -> bool {
+        false
+    }
+    /// Data-channel happenings since the last drain. Empty for test sinks.
+    fn drain_channel_events(&mut self) -> Vec<ChannelEvent> {
+        Vec::new()
+    }
     /// Whether ICE/DTLS is up. The send path uses it to keep the pre-connect
     /// startup burst out of the runtime capture-backlog peak.
     fn connected(&self) -> bool;
@@ -1592,6 +1691,14 @@ impl SendSession for AudioSender {
 
     fn connected(&self) -> bool {
         self.is_connected()
+    }
+
+    fn send_reaction(&mut self, kind: ReactionKind) -> bool {
+        AudioSender::send_reaction(self, kind)
+    }
+
+    fn drain_channel_events(&mut self) -> Vec<ChannelEvent> {
+        self.take_channel_events()
     }
 }
 
@@ -1691,6 +1798,9 @@ where
         }
         Ok(SendCmd::Share { on, target }) => apply_share(screen.as_deref_mut(), on, target, events),
         Ok(SendCmd::ShareAudio(on)) => state.share_audio = on,
+        Ok(SendCmd::Reaction(kind)) => {
+            let _ = session.send_reaction(kind);
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Err(mpsc::RecvTimeoutError::Disconnected) => return SendStep::Closed,
     }
@@ -1714,6 +1824,9 @@ where
             }
             SendCmd::Share { on, target } => apply_share(screen.as_deref_mut(), on, target, events),
             SendCmd::ShareAudio(on) => state.share_audio = on,
+            SendCmd::Reaction(kind) => {
+                let _ = session.send_reaction(kind);
+            }
         }
     }
     // A device the backend reported gone (an unplug, or its route moved) must
@@ -1830,6 +1943,13 @@ where
         runtime.poll(&mut notify);
         runtime.drain(&mut *session, &mut notify);
     }
+    // Data-channel happenings the pump raised (opens, closes, reaction
+    // broadcasts on the publisher leg) go to the UI now, merged into the
+    // shared readiness snapshot.
+    let happenings = session.drain_channel_events();
+    if !happenings.is_empty() {
+        forward_channel_events(events, &state.channel_ready, happenings);
+    }
     if !session.serve(SEND_TICK) {
         return SendStep::Session;
     }
@@ -1882,6 +2002,7 @@ fn send_worker(
         ns_enabled,
         hw_policy,
         transport_stats,
+        channel_ready,
     } = setup;
 
     let BuiltPublisher {
@@ -1928,6 +2049,7 @@ fn send_worker(
     }
 
     let mut state = SendState::new();
+    state.channel_ready = channel_ready;
     // The handle's shared AEC flag: a microphone switch's fresh canceller is
     // wrapped with this same flag (see switch_mic), so the UI toggle governs
     // every canceller this thread installs.
@@ -2698,6 +2820,14 @@ pub enum Command {
     /// loop asks the reconnect state machine for a manual retry and acts
     /// on the returned action in the same iteration.
     RetryReconnect,
+    /// The participant picked a reaction in the dock (or pressed its digit
+    /// shortcut). Forwarded to the send thread, which writes it on the
+    /// publisher's reliable channel; with no publisher there is no channel
+    /// and the press is a logged no-op — the subscriber pipeline owns its
+    /// session behind a seam with no command path in, so a subscribe-only
+    /// meeting cannot send. The SFU's broadcast is what puts the reaction
+    /// on everyone's overlay, sender included; nothing is echoed here.
+    SendReaction(ReactionKind),
 }
 
 /// The microphone state the UI shows, read from the send path's one policy.
@@ -2836,6 +2966,18 @@ pub enum Event {
         participant_id: String,
         token: String,
     },
+    /// A reaction broadcast arrived on a data channel. `sender_id` is the
+    /// proto FNV id of the sender's participant id
+    /// (`sender_id_for_participant`); the app maps it back over its roster.
+    ReactionReceived {
+        sender_id: u64,
+        kind: ReactionKind,
+        seq: u32,
+    },
+    /// The merged data-channel readiness across both session legs
+    /// (realtime, reliable, files), emitted whenever a leg reports an open
+    /// or a close that changes the merged snapshot.
+    DataChannelsReady { rt: bool, rel: bool, files: bool },
 }
 
 /// A cheap, shareable handle to the media thread, in the shape of
@@ -2873,6 +3015,12 @@ pub struct Handle {
     /// shutdown. The exit paths wait on it (F8) so a leave can be sure the device
     /// is closed without ever blocking past the camera's own bound.
     stopped: Arc<AtomicBool>,
+    /// This client's own participant id, from the `Start` the thread was
+    /// spawned with. The UI's self-view tile carries it so a reaction
+    /// broadcast naming this participant anchors on that tile; a Tier-2
+    /// reseat mints a fresh id, which the app writes back here through
+    /// [`Live`](crate::screens::Live) from the `Reseated` event.
+    me: String,
     /// Every command this handle dispatched, in order. Test-only: the UI tests
     /// that assert *which* command a control sends read this instead of trying
     /// to observe the media thread, which may be gone by then.
@@ -2954,6 +3102,7 @@ impl Handle {
         let thread_hw_policy = Arc::clone(&hw_policy);
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
+        let me = start.me.clone();
         std::thread::Builder::new()
             .name("zr-media".into())
             .spawn(move || {
@@ -2987,10 +3136,17 @@ impl Handle {
             ns_enabled,
             hw_policy,
             stopped,
+            me,
             #[cfg(test)]
             sent: Arc::new(Mutex::new(Vec::new())),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// This client's own participant id as the thread was started with it
+    /// (see the `me` field).
+    pub fn me(&self) -> &str {
+        &self.me
     }
 
     /// The shared newest-frame-per-slot buffer. The UI clones this, not the
@@ -3251,8 +3407,17 @@ fn purge_camera_slots(
     }
 }
 
-/// An installed receive pipeline plus its transport-stats cache handle.
-type InstalledReceive = Result<(Pipeline, Arc<Mutex<TransportStats>>), (String, Http)>;
+/// An installed receive pipeline plus its transport-stats cache handle and
+/// its data-channel inbox handle (both taken before the pipeline moves the
+/// subscriber, the same FnF-4 shape for both shared caches).
+type InstalledReceive = Result<
+    (
+        Pipeline,
+        Arc<Mutex<TransportStats>>,
+        Arc<Mutex<Vec<ChannelEvent>>>,
+    ),
+    (String, Http),
+>;
 
 /// Build the receive half: connect the subscriber to `publishers` (in roster
 /// order), wrap it in the pipeline and lay its slots out — rank the slots, size
@@ -3283,6 +3448,7 @@ fn install_receive(
     // Captured before Pipeline::new moves the subscriber: the shared
     // transport-stats handle the media loop polls at the feeder (FnF-4).
     let transport_handle = subscriber.transport_stats_handle();
+    let channel_events = subscriber.channel_events_handle();
     let slot_count = subscriber.slots().len();
     let mut pipeline = match Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores()) {
         Ok(pipeline) => pipeline,
@@ -3324,7 +3490,7 @@ fn install_receive(
     } else {
         return Err(("the frame buffer was poisoned".to_string(), signaller));
     }
-    Ok((pipeline, transport_handle))
+    Ok((pipeline, transport_handle, channel_events))
 }
 
 /// One estimator sample from two snapshots (W2-L16): the decode gaps and
@@ -3409,7 +3575,7 @@ fn rebuild_subscriber(
     frames: &Frames,
     last_stage_slot: Option<usize>,
     hidden_cameras: &[bool],
-) -> Result<(Pipeline, Arc<Mutex<TransportStats>>), String> {
+) -> Result<(Pipeline, SharedTransportStats, SharedChannelInbox), String> {
     let (token_plain, publishers, room, base) = sub_rebuild;
     if publishers.is_empty() {
         return Err("no publishers to subscribe to".to_string());
@@ -3422,7 +3588,7 @@ fn rebuild_subscriber(
         server: route(base),
         kind: OfferKind::Sub,
     };
-    let (mut pipeline, transport_handle) = install_receive(
+    let (mut pipeline, transport_handle, channel_events) = install_receive(
         signaller,
         publishers,
         names,
@@ -3442,7 +3608,7 @@ fn rebuild_subscriber(
     if let Some(slot) = last_stage_slot {
         pipeline.request_keyframe(slot);
     }
-    Ok((pipeline, transport_handle))
+    Ok((pipeline, transport_handle, channel_events))
 }
 
 /// Why a Tier-2 seat reopen stopped, kept apart so the caller can tell a
@@ -3873,6 +4039,13 @@ fn run_inner(
     // install, though the estimator itself is created further below.
     let pub_stats: Arc<Mutex<TransportStats>> = Arc::new(Mutex::new(TransportStats::default()));
     let mut sub_stats: Option<Arc<Mutex<TransportStats>>> = None;
+    // Data-channel readiness shared by both legs: the send thread reports
+    // the publisher leg into it (through its setup), this loop reports the
+    // subscriber leg, and either emits the merged snapshot.
+    let channel_ready: ChannelReadyState = Arc::new(Mutex::new([false; 3]));
+    // The live subscriber's data-channel inbox, replaced with the pipeline
+    // at every install/rebuild beside `sub_stats`.
+    let mut sub_channel_events: Option<Arc<Mutex<Vec<ChannelEvent>>>> = None;
     let mut publisher = match publish {
         None => None,
         Some(mode) => Some(AudioSend::start(
@@ -3897,6 +4070,7 @@ fn run_inner(
                 ns_enabled: Arc::clone(&ns_enabled),
                 hw_policy: Arc::clone(&hw_policy),
                 transport_stats: Arc::clone(&pub_stats),
+                channel_ready: Arc::clone(&channel_ready),
             },
             video_rx_slot.clone(),
         )?),
@@ -3946,7 +4120,8 @@ fn run_inner(
             events,
             frames,
         ) {
-            Ok((receive, handle)) => {
+            Ok((receive, handle, chan_events)) => {
+                sub_channel_events = Some(chan_events);
                 sub_stats = Some(handle);
                 Some(receive)
             }
@@ -4107,6 +4282,16 @@ fn run_inner(
             }
             Ok(Command::SetHand(raised)) => outbox.set_hand(raised),
             Ok(Command::SendChat(text)) => outbox.send_chat(text),
+            Ok(Command::SendReaction(kind)) => {
+                if let Some(p) = &publisher {
+                    p.send_reaction(kind);
+                } else {
+                    // No publisher, no channel to write on: a subscribe-only
+                    // meeting cannot send reactions (the pipeline owns the
+                    // subscriber behind a seam with no command path in).
+                    tracing::debug!(kind = ?kind, "reaction dropped: no publisher");
+                }
+            }
             Ok(Command::SetCamEnabled(on)) => {
                 // Tell the room too: the publisher is the only authority on its
                 // own camera, and the roster's `camera_off` is what stops a
@@ -4239,6 +4424,18 @@ fn run_inner(
             Err(mpsc::TryRecvError::Empty) => {}
         }
 
+        // Data-channel happenings on the subscriber leg (the pipeline pumped
+        // them into the shared inbox during its step): forward reactions and
+        // readiness the same way the send thread forwards the publisher leg.
+        if let Some(inbox) = &sub_channel_events {
+            let happenings = match inbox.lock() {
+                Ok(mut guard) => std::mem::take(&mut *guard),
+                Err(_) => Vec::new(),
+            };
+            if !happenings.is_empty() {
+                forward_channel_events(events, &channel_ready, happenings);
+            }
+        }
         // A speaker the backend reported gone (an unplug, or its route moved)
         // must not be written forever: reopen the current pick — which falls
         // back to the OS default — retarget the mixer, and tell the UI. The
@@ -4730,7 +4927,8 @@ fn run_inner(
                             events,
                             frames,
                         ) {
-                            Ok((receive, handle)) => {
+                            Ok((receive, handle, chan_events)) => {
+                                sub_channel_events = Some(chan_events);
                                 tracing::info!(
                                     publishers = pubs.len(),
                                     "a participant joined; the receive pipeline is up"
@@ -5210,7 +5408,8 @@ fn run_inner(
                         last_stage_slot,
                         &hidden_cameras,
                     ) {
-                        Ok((rebuilt, handle)) => {
+                        Ok((rebuilt, handle, chan_events)) => {
+                            sub_channel_events = Some(chan_events);
                             pipeline = Some(rebuilt);
                             // FnF-4 (additive): fresh subscriber leg.
                             sub_stats = Some(handle);
@@ -5257,6 +5456,7 @@ fn run_inner(
                         ns_enabled: Arc::clone(&ns_enabled),
                         hw_policy: Arc::clone(&hw_policy),
                         transport_stats: Arc::clone(&pub_stats),
+                        channel_ready: Arc::clone(&channel_ready),
                     };
                     match AudioSend::start(mode, setup, video_rx_slot.clone()) {
                         Ok(p) => {
@@ -5341,7 +5541,8 @@ fn run_inner(
                         _ => Err("no retained subscriber inputs".to_string()),
                     };
                     match result {
-                        Ok((rebuilt, handle)) => {
+                        Ok((rebuilt, handle, chan_events)) => {
+                            sub_channel_events = Some(chan_events);
                             pipeline = Some(rebuilt);
                             // FnF-4 (additive): fresh subscriber leg;
                             // prev_stats is already reset just below.

@@ -43,6 +43,26 @@ export type MediaEvents = {
    * already gone locally; the room must tell the server.
    */
   onScreenEnded: () => void;
+  /**
+   * A reaction broadcast arrived on a data channel (already validated: version,
+   * opcode, channel and exact length). The room attributes it to a participant
+   * by `senderId` and draws it; malformed payloads never reach here.
+   */
+  onReaction: (event: ReactionEvent) => void;
+};
+
+/**
+ * One accepted reaction broadcast, as the proto lays it out: the gesture
+ * (`1..=4`), the sender's FNV-1a-64 id of their participant id (a BigInt: the
+ * wire field is the full u64) and the SFU's sequence.
+ */
+export type ReactionEvent = { kind: number; senderId: bigint; seq: number };
+
+/** One data channel's live state, for the E2E hook. */
+export type ChannelState = {
+  label: string;
+  readyState: RTCDataChannelState | "absent";
+  bufferedAmount: number;
 };
 
 let events: MediaEvents | null = null;
@@ -68,6 +88,40 @@ let roomId: string | null = null;
 let remoteOrder: Remote[] = [];
 /** Serialises publisher rebuilds: two `buildPublisher` calls never interleave. */
 let rebuildQueue: Promise<void> = Promise.resolve();
+
+/* -- data channels (Wave 4) -------------------------------------------------
+
+The three channels the proto contract names - `or-rt` (unordered, at most
+once), `or-rel` (ordered, reliable; reactions ride here) and `or-files` -
+are created on both the publisher and the subscriber connection before the
+SDP exchange, and wired the moment they exist. Labels, ordering and the
+backpressure ceilings come from the same contract the Rust clients use
+(`openroom_proto::datachannel`); only the labels appear here because a
+browser channel is configured by dictionary, not by a shared type. */
+
+const CHANNEL_LABELS = ["or-rt", "or-rel", "or-files"] as const;
+type ChannelLabel = (typeof CHANNEL_LABELS)[number];
+
+/** Outbound buffered-amount ceilings, per label, mirroring the Rust clients:
+ * past one, a write is dropped rather than queued without bound. */
+const CHANNEL_HIGH_WATER: Record<ChannelLabel, number> = {
+  "or-rt": 128 * 1024,
+  "or-rel": 2 * 1024 * 1024,
+  "or-files": 512 * 1024,
+};
+
+/** The SCTP shape per label: unordered at-most-once for realtime state,
+ * ordered and reliable otherwise (the proto's `ordered()`/`max_retransmits()`). */
+const channelOptions = (label: ChannelLabel): RTCDataChannelInit =>
+  label === "or-rt" ? { ordered: false, maxRetransmits: 0 } : { ordered: true };
+
+let pubChannels = new Map<ChannelLabel, RTCDataChannel>();
+let subChannels = new Map<ChannelLabel, RTCDataChannel>();
+/**
+ * The broadcasts this page accepted, newest last, capped like the wire's own
+ * burst allowance. The E2E hook reads it; nothing in the app does.
+ */
+let reactionsReceived: Array<{ kind: number; senderId: string; seq: number; at: number }> = [];
 
 export function setMediaEvents(next: MediaEvents): void {
   events = next;
@@ -220,9 +274,127 @@ function queueSubRebuild<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** Create the simulcast publisher. Returns false when there is nothing to send. */
+/** Create the three channels on `pc` and wire them at once. */
+function wireDataChannels(
+  pc: RTCPeerConnection,
+  channels: Map<ChannelLabel, RTCDataChannel>,
+): void {
+  channels.clear();
+  for (const label of CHANNEL_LABELS) {
+    channels.set(label, wireChannel(pc.createDataChannel(label, channelOptions(label)), label, channels));
+  }
+  // We create the channels on both ends, so this normally never fires - but the
+  // SFU creates its own channels too, and a server-opened channel must be
+  // wired, not left deaf.
+  pc.ondatachannel = (event) => {
+    const label = event.channel.label;
+    if (!isChannelLabel(label)) return;
+    channels.set(label, wireChannel(event.channel, label, channels));
+  };
+}
+
+function isChannelLabel(label: string): label is ChannelLabel {
+  return (CHANNEL_LABELS as readonly string[]).includes(label);
+}
+
+/** Binary mode, the message handler and the close bookkeeping for one
+ * channel: a closed channel leaves the map so the write path refuses it. */
+function wireChannel(
+  channel: RTCDataChannel,
+  label: ChannelLabel,
+  channels: Map<ChannelLabel, RTCDataChannel>,
+): RTCDataChannel {
+  channel.binaryType = "arraybuffer";
+  channel.onmessage = (event: MessageEvent) => onChannelMessage(label, event.data);
+  channel.onclose = () => {
+    if (channels.get(label) === channel) channels.delete(label);
+  };
+  return channel;
+}
+
+/**
+ * Strict, validate-then-decode handling of one inbound payload, the same order
+ * the Rust clients use: version, opcode, channel, exact length, kind. Anything
+ * malformed is dropped silently - a peer's bad bytes are not this page's error
+ * to report.
+ */
+function onChannelMessage(label: ChannelLabel, data: unknown): void {
+  if (!(data instanceof ArrayBuffer)) return;
+  const bytes = new Uint8Array(data);
+  const opcode = bytes[1];
+  if (bytes[0] !== 1 || opcode === undefined) return;
+  // Transport opcode: legal on every channel, no body. There is no resendable
+  // room state on this side yet, so it is only validated.
+  if (opcode === 0x01) return;
+  // Reaction verbs are reliable-channel-only in both directions.
+  if (label !== "or-rel") return;
+  // A send is client-to-SFU only; a client never surfaces one.
+  if (opcode === 0x10) return;
+  if (opcode !== 0x11 || bytes.length !== 15) return;
+  const kind = bytes[2];
+  if (kind === undefined || kind < 1 || kind > 4) return;
+  const view = new DataView(data);
+  const senderId = view.getBigUint64(3, true);
+  const seq = view.getUint32(11, true);
+  reactionsReceived.push({ kind, senderId: senderId.toString(), seq, at: Date.now() });
+  if (reactionsReceived.length > 64) reactionsReceived.shift();
+  events?.onReaction?.({ kind, senderId, seq });
+}
+
+/** The open channel for `label`, preferring the publisher leg: this client's
+ * own sends go out on its publisher session, and the subscriber leg is only a
+ * fallback (a subscribe-only meeting has no publisher at all). */
+function openChannel(label: ChannelLabel): RTCDataChannel | null {
+  const channel = pubChannels.get(label) ?? subChannels.get(label);
+  return channel && channel.readyState === "open" ? channel : null;
+}
+
+/** Write `bytes` on `label`, honouring the backpressure ceiling. False when
+ * the channel is not open or too much is already queued. */
+function writeChannel(label: ChannelLabel, bytes: Uint8Array<ArrayBuffer>): boolean {
+  const channel = openChannel(label);
+  if (!channel || channel.bufferedAmount > CHANNEL_HIGH_WATER[label]) return false;
+  channel.send(bytes);
+  return true;
+}
+
+/**
+ * Send this participant's reaction (`1|2|3|4`, the proto's send payload).
+ * Returns whether it reached an open channel. The SFU's broadcast - not this
+ * call - is what draws the badge, so `false` is a dropped gesture, never a
+ * half-drawn one.
+ */
+export function sendReaction(kind: 1 | 2 | 3 | 4): boolean {
+  return writeChannel("or-rel", new Uint8Array([1, 0x10, kind]));
+}
+
+/** The data channels' live state per connection, for the E2E hook. */
+export function dataChannelStates(): { pub: ChannelState[]; sub: ChannelState[] } {
+  const states = (channels: Map<ChannelLabel, RTCDataChannel>): ChannelState[] =>
+    CHANNEL_LABELS.map((label) => {
+      const channel = channels.get(label);
+      return channel
+        ? { label, readyState: channel.readyState, bufferedAmount: channel.bufferedAmount }
+        : { label, readyState: "absent", bufferedAmount: 0 };
+    });
+  return { pub: states(pubChannels), sub: states(subChannels) };
+}
+
+/** The reaction broadcasts this page accepted, for the E2E hook. */
+export function receivedReactions(): Array<{
+  kind: number;
+  senderId: string;
+  seq: number;
+  at: number;
+}> {
+  return [...reactionsReceived];
+}
+/** Create the simulcast publisher. */
 export async function publish(room: string): Promise<boolean> {
-  if (!localStream) return false;
+  // No local stream is still a publisher: the data channels (reactions) want
+  // a session even when capture was denied, and a trackless media section is
+  // the ordinary camera-off/muted shape. `buildPublisher` skips the media
+  // m-lines entirely when there is nothing at all to send.
   await queueRebuild(() => buildPublisher(room, null));
   return true;
 }
@@ -282,50 +454,55 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
   // published, but each carries a track only when the capture produced one: a
   // browser whose `getUserMedia` was denied still publishes a display, and a
   // trackless camera/audio section is the ordinary "camera off / muted" state
-  // on the wire (the SFU accepts it and simply forwards no RTP). Nothing at
-  // all to send — no screen, no camera, no mic — leaves no publisher behind.
+  // on the wire (the SFU accepts it and simply forwards no RTP). With nothing
+  // at all to send the connection is still built - the data channels ride it -
+  // but it offers no media m-lines, only the application section.
   const vtrack = localStream?.getVideoTracks()[0] ?? null;
   const atrack = localStream?.getAudioTracks()[0] ?? null;
-  if (!screen && !vtrack && !atrack) return;
 
   const pc = new RTCPeerConnection({ iceServers: [] });
   pubpc = pc;
-  const encodings: RTCRtpEncodingParameters[] = [
-    // The quarter-res thumbnail layer never needs more than 15 fps: it is drawn
-    // in a small cell, and capping it halves the decode work the Stage viewer
-    // does beside the full-resolution share.
-    { rid: "q", maxBitrate: 250_000, scaleResolutionDownBy: 4, maxFramerate: 15, active: true },
-    { rid: "h", maxBitrate: 700_000, scaleResolutionDownBy: 1, active: true },
-  ];
-
-  // m-line order is the contract with the SFU: camera, then screen, then audio.
-  const video = pc.addTransceiver("video", { direction: "sendrecv", sendEncodings: encodings });
-  preferH264(video);
-  if (vtrack) await video.sender.replaceTrack(vtrack);
-
+  // Channels before the offer: their application m-line is negotiated in it.
+  wireDataChannels(pc, pubChannels);
   let screenTx: RTCRtpTransceiver | null = null;
-  if (screen) {
-    // Set the 6 Mbit/s / 30 fps ceiling at creation, not after the first offer:
-    // a transceiver that starts at the browser default and is only raised in
-    // `tuneScreenSender` ramps from a lower bitrate, the "brief dip" a healthy
-    // path still showed. The camera has always set its encodings this way.
-    screenTx = pc.addTransceiver("video", {
-      direction: "sendrecv",
-      sendEncodings: [
-        {
-          maxBitrate: TIER_BITRATE["1080p30"],
-          maxFramerate: TIER_FPS["1080p30"],
-          active: true,
-        },
-      ],
-    });
-    preferH264(screenTx);
-    await screenTx.sender.replaceTrack(screen);
+  if (screen || vtrack || atrack) {
+    const encodings: RTCRtpEncodingParameters[] = [
+      // The quarter-res thumbnail layer never needs more than 15 fps: it is
+      // drawn in a small cell, and capping it halves the decode work the Stage
+      // viewer does beside the full-resolution share.
+      { rid: "q", maxBitrate: 250_000, scaleResolutionDownBy: 4, maxFramerate: 15, active: true },
+      { rid: "h", maxBitrate: 700_000, scaleResolutionDownBy: 1, active: true },
+    ];
+
+    // m-line order is the contract with the SFU: camera, then screen, then
+    // audio.
+    const video = pc.addTransceiver("video", { direction: "sendrecv", sendEncodings: encodings });
+    preferH264(video);
+    if (vtrack) await video.sender.replaceTrack(vtrack);
+
+    if (screen) {
+      // Set the 6 Mbit/s / 30 fps ceiling at creation, not after the first
+      // offer: a transceiver that starts at the browser default and is only
+      // raised in `tuneScreenSender` ramps from a lower bitrate, the "brief
+      // dip" a healthy path still showed. The camera has always set its
+      // encodings this way.
+      screenTx = pc.addTransceiver("video", {
+        direction: "sendrecv",
+        sendEncodings: [
+          {
+            maxBitrate: TIER_BITRATE["1080p30"],
+            maxFramerate: TIER_FPS["1080p30"],
+            active: true,
+          },
+        ],
+      });
+      preferH264(screenTx);
+      await screenTx.sender.replaceTrack(screen);
+    }
+
+    const audio = pc.addTransceiver("audio", { direction: "sendrecv" });
+    if (atrack) await audio.sender.replaceTrack(atrack);
   }
-
-  const audio = pc.addTransceiver("audio", { direction: "sendrecv" });
-  if (atrack) await audio.sender.replaceTrack(atrack);
-
   // Only a screen share needs the tags; the camera-only shape omits the field.
   await exchange(pc, "pub", screen ? { videoKinds: ["camera", "screen"] } : {});
   if (screenTx) {
@@ -555,6 +732,7 @@ async function buildSubscriber(
   if (remotes.length === 0) {
     subpc?.close();
     subpc = null;
+    subChannels.clear();
     subKey = key;
     remoteOrder = [];
     events?.onResubscribe();
@@ -562,6 +740,10 @@ async function buildSubscriber(
   }
 
   const pc = new RTCPeerConnection({ iceServers: [] });
+  // Channels before the offer, exactly as on the publisher: the application
+  // m-line is negotiated in it, and a server-created channel is adopted by
+  // the ondatachannel handler wireDataChannels installs.
+  wireDataChannels(pc, subChannels);
   // The transceiver object is the mapping key: `ontrack` hands back the very
   // transceiver `addTransceiver` returned, so a table from it to
   // {participant index, camera|screen} replaces the old `floor(mid/2)`
@@ -796,8 +978,11 @@ export function teardown(): void {
   pubpc?.close();
   pubpc = null;
   screenSender = null;
+  pubChannels.clear();
   subpc?.close();
   subpc = null;
+  subChannels.clear();
+  reactionsReceived = [];
   subKey = "";
   subGeneration += 1;
   roomId = null;

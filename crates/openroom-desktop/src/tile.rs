@@ -479,11 +479,25 @@ pub struct NamedTile {
     /// The roster's display name, or the participant id when the roster has no
     /// entry. Empty when the slot has no participant to name.
     pub name: String,
+    /// The participant whose picture this is, for anchoring per-participant
+    /// overlays (reactions). Empty on the synthetic grid, where no slot
+    /// belongs to anyone.
+    pub participant_id: String,
 }
 
 impl NamedTile {
     pub fn new(tile: Tile, name: String) -> Self {
-        Self { tile, name }
+        Self {
+            tile,
+            name,
+            participant_id: String::new(),
+        }
+    }
+
+    /// This tile's participant (see the field).
+    pub fn with_participant_id(mut self, participant_id: String) -> Self {
+        self.participant_id = participant_id;
+        self
     }
 }
 
@@ -510,6 +524,9 @@ pub struct Placeholder {
     /// The name to show: the roster's display name for the publisher, or the
     /// participant id when the roster has no entry. Never an invented name.
     pub name: String,
+    /// The participant this card stands for (see
+    /// [`NamedTile::participant_id`]).
+    pub participant_id: String,
 }
 
 impl Placeholder {
@@ -1480,7 +1497,13 @@ mod tests {
         // The card draws one or two letters, uppercased: the first character of
         // up to two words. A single-word name (or a bare participant id) gives
         // one letter, which is all there is to take.
-        let initials = |name: &str| Placeholder { name: name.into() }.initials();
+        let initials = |name: &str| {
+            Placeholder {
+                name: name.into(),
+                participant_id: String::new(),
+            }
+            .initials()
+        };
         assert_eq!(initials("An Binh"), "AB");
         assert_eq!(initials("WebHost"), "W");
         assert_eq!(initials("nguyễn văn đạt"), "NV");

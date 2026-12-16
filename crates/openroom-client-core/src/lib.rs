@@ -18,6 +18,7 @@
 //! | [`secret`] | a credential that cannot be printed, formatted or serialised by accident |
 //! | [`join`] | the join/leave state machine and the errors it can end in |
 //! | [`http`] | the typed REST calls, over an injected transport |
+//! | [`reactions`] | the on-screen reaction overlay: lifetimes and caps, no rendering |
 //!
 //! The token never touches the disk. That is not a comment on a struct, it is
 //! the shape of the type: [`secret::Secret`] implements no `Display`, no
@@ -25,6 +26,7 @@
 
 pub mod http;
 pub mod join;
+pub mod reactions;
 pub mod roomid;
 pub mod secret;
 
