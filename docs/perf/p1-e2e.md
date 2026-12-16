@@ -1,8 +1,8 @@
 # Phase-1 E2E gate: two real browsers through the real product stack
 
 Date: 2026-11-17. Driver: `scripts/e2e-room.ps1` (CDP-driven headless Chrome
-×2, fake camera/mic). Server: `zoomd` release build under WSL2, configured by
-`zoomd.toml` (the checked-in `zoomd.toml.example` with the machine's eth0
+×2, fake camera/mic). Server: `openroomd` release build under WSL2, configured by
+`openroomd.toml` (the checked-in `openroomd.toml.example` with the machine's eth0
 advertise address). Commit: `825b0f1`.
 
 ## What was exercised
@@ -16,7 +16,7 @@ product path, clicking the real buttons:
 4. the media thread (one shard, ADR-0010) forwarding H.264 + Opus
 5. roster events, roles, mic/cam state over the WS
 
-The pages report through `window.__zr` — a read-only hook in the shell
+The pages report through `window.__or` — a read-only hook in the shell
 (`web/src/hook.ts`, installed as the last step of `main.ts`); the driver decides
 nothing from "no exception".
 
@@ -29,7 +29,7 @@ nothing from "no exception".
 
 Both galleries rendered exactly 2 tiles (local + remote), both
 `1280×720`, `readyState 4` (HAVE_ENOUGH_DATA). Rosters: host/guest correct.
-zoomd log across all runs: no warnings, no errors, clean client add/remove.
+openroomd log across all runs: no warnings, no errors, clean client add/remove.
 
 **PASS.**
 
@@ -55,7 +55,7 @@ zoomd log across all runs: no warnings, no errors, clean client add/remove.
 
 ## Bugs the gate caught (fixed in the same commit)
 
-1. `zoomd` served every asset as `index.html`: the static handler
+1. `openroomd` served every asset as `index.html`: the static handler
    prefix-checks canonicalised paths against `web_dir`, but `web_dir` was
    relative — a canonicalised path can never sit under a relative one. The
    SPA fallback then masked it (the shell loaded, assets didn't).
@@ -64,14 +64,14 @@ zoomd log across all runs: no warnings, no errors, clean client add/remove.
    page rendered, every click did nothing.
 3. Driver race: waiting for "element visible" is not "script live". A click
    before listener-attach is a silent no-op. The barrier is now the shell
-   module's last statement (`__zr`).
+   module's last statement (`__or`).
 
 ## The shell was rebuilt since (side-track, 2026-11-17)
 
 The single-file `main.ts` this gate drove became a small set of modules
 (`screens/`, `components/`, `media.ts`, `signal.ts`, `nav.ts`, `i18n.ts`), and
 joining now goes through a real pre-join screen with preview and device choice.
-The driver contract did not move: `window.__zr` still exposes the same six
+The driver contract did not move: `window.__or` still exposes the same six
 probes with the same shapes, and `web/e2e/helpers.ts` traverses the pre-join step
 (`#view-prejoin` → `#b-join-now` → `#view-room`) before any assertion runs. The
 whole suite was re-run after the rebuild — see

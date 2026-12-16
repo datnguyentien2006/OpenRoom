@@ -43,7 +43,7 @@ export function initWelcome(deps: WelcomeDeps): void {
     paintPassReveal();
   });
   paintPassReveal();
-  document.addEventListener("zr:lang", () => {
+  document.addEventListener("or:lang", () => {
     paintHint();
     paintPassReveal();
   });

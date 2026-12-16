@@ -1,4 +1,4 @@
-Zoom Rust - Linux packages
+OpenRoom - Linux packages
 ==========================
 
 Three ways to run the desktop client. Pick one.
@@ -6,43 +6,43 @@ Three ways to run the desktop client. Pick one.
 1) Debian / Ubuntu package (.deb)
 
    Install (use the version and architecture that are in the filename you
-   downloaded, e.g. zoom-desktop_0.1.0_amd64.deb):
+   downloaded, e.g. openroom-desktop_0.1.0_amd64.deb):
 
-       sudo apt install ./zoom-desktop_0.1.0_amd64.deb
+       sudo apt install ./openroom-desktop_0.1.0_amd64.deb
 
    Remove:
 
-       sudo apt remove zoom-desktop
+       sudo apt remove openroom-desktop
 
-   This installs the binary to /usr/bin/zoom-desktop, the launcher entry to
-   /usr/share/applications/zoom-desktop.desktop and the icon into the hicolor
+   This installs the binary to /usr/bin/openroom-desktop, the launcher entry to
+   /usr/share/applications/openroom-desktop.desktop and the icon into the hicolor
    theme, so the app appears in the desktop menu.
 
 2) Portable tarball (.tar.gz)
 
    Extract and run in place:
 
-       tar -xzf zoom-desktop-0.1.0-linux-x86_64.tar.gz
-       cd zoom-desktop-0.1.0-linux-x86_64
-       ./zoom-desktop
+       tar -xzf openroom-desktop-0.1.0-linux-x86_64.tar.gz
+       cd openroom-desktop-0.1.0-linux-x86_64
+       ./openroom-desktop
 
    To add it to the applications menu, copy the bundled launcher and icon
    (adjust the Exec path in the .desktop file if you keep the tarball
    somewhere other than ~/.local/bin):
 
-       install -Dm644 zoom-desktop.desktop ~/.local/share/applications/zoom-desktop.desktop
-       install -Dm644 zoom-desktop.svg ~/.local/share/icons/hicolor/scalable/apps/zoom-desktop.svg
+       install -Dm644 openroom-desktop.desktop ~/.local/share/applications/openroom-desktop.desktop
+       install -Dm644 openroom-desktop.svg ~/.local/share/icons/hicolor/scalable/apps/openroom-desktop.svg
 
 3) AppDir / AppImage
 
    The AppDir is a self-contained directory with AppRun at its root:
 
-       ./zoom-desktop.AppDir/AppRun
+       ./openroom-desktop.AppDir/AppRun
 
    If an AppImage was built, make it executable and run it:
 
-       chmod +x zoom-desktop-0.1.0-x86_64.AppImage
-       ./zoom-desktop-0.1.0-x86_64.AppImage
+       chmod +x openroom-desktop-0.1.0-x86_64.AppImage
+       ./openroom-desktop-0.1.0-x86_64.AppImage
 
 Optional runtime pieces
 -----------------------

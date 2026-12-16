@@ -2,7 +2,7 @@
 //
 // A 120 ms 1 kHz burst every 15 s, silence in between, mono 48 kHz 16-bit.
 // Chrome loops the file as its fake microphone (`--use-file-for-fake-audio-
-// capture`, wired through ZR_AUDIO_FILE in playwright.config.ts), so the
+// capture`, wired through OPENROOM_AUDIO_FILE in playwright.config.ts), so the
 // receiver's speaker carries a train of markers whose period is known exactly.
 // The run's analyzer finds each marker onset in a capture of the sink monitor
 // and prints `onset - k*15s`; its drift over the window is the number the M2

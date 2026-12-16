@@ -3,20 +3,20 @@
 // The sibling suites in this directory are browser-to-browser. This one puts
 // the shipped Rust client on the *receiving* end: Chrome (the installed one,
 // via Playwright) captures fake media and publishes H.264 simulcast (rids q
-// and h) plus an Opus tone into the product SFU; `zoom-desktop`, running in
+// and h) plus an Opus tone into the product SFU; `openroom-desktop`, running in
 // WSL, joins the same room as a receiver and decodes both. The verdict is read
-// from the decode report the client writes (`ZR_BUDGET_PROBE`), not from
+// from the decode report the client writes (`OPENROOM_BUDGET_PROBE`), not from
 // "no exception": frames decoded, errors, keyframe requests, audio decoded.
 //
 // Opt-in, so the default browser gate is unchanged:
 //
-//   $env:ZR_INTEROP='1'; .\scripts\e2e.ps1 -Spec native-interop.spec.ts
+//   $env:OPENROOM_INTEROP='1'; .\scripts\e2e.ps1 -Spec native-interop.spec.ts
 //
 // The browser is the *installed Chrome* on Windows (`channel: "chrome"` in
 // playwright.config.ts), driven headless with `--use-fake-device-for-media-
-// stream`; media flows over UDP from Chrome (Windows) to zoomd (WSL) at the
+// stream`; media flows over UDP from Chrome (Windows) to openroomd (WSL) at the
 // WSL eth0 address the server advertises. The native client is a Linux binary
-// in the same WSL instance, so it reaches zoomd on `localhost`.
+// in the same WSL instance, so it reaches openroomd on `localhost`.
 //
 // Deliberately NOT asserted here: per-layer packetization internals (FU-A,
 // STAP-A, in-band SPS/PPS). If the receive fails, the failure *name* is
@@ -30,12 +30,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as h from "./helpers";
 
-const DISTRO = process.env.ZR_WSL_DISTRO ?? "Ubuntu-24.04";
+const ROOT_WIN = path.resolve(process.cwd(), "..");
+const ROOT_WSL = process.env.OPENROOM_REPO_WSL ?? toWsl(ROOT_WIN);
+const DISTRO = process.env.OPENROOM_WSL_DISTRO ?? "Ubuntu-24.04";
 const CLIENT =
-  process.env.ZR_DESKTOP_BIN ?? "/home/usertiendat/zoomrs-target/release/zoom-desktop";
+  process.env.OPENROOM_DESKTOP_BIN ?? "/home/usertiendat/openroom-target/release/openroom-desktop";
 // The client's own measurement window in seconds. Long enough to cross two
 // forced rid switches and still report a settled decode.
-const WINDOW_S = Number(process.env.ZR_INTEROP_WINDOW ?? "60");
+const WINDOW_S = Number(process.env.OPENROOM_INTEROP_WINDOW ?? "60");
 
 function toWsl(p: string): string {
   const q = p.replace(/\\/g, "/");
@@ -48,14 +50,14 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 test("the native client decodes a real Chrome publisher (H.264 simulcast + Opus) through the SFU", async ({
   browser,
 }) => {
-  // Opt-in: this drill needs the WSL desktop binary and a live zoomd, so it is
+  // Opt-in: this drill needs the WSL desktop binary and a live openroomd, so it is
   // not part of the default browser gate. Run it with:
-  //   $env:ZR_INTEROP='1'; .\scripts\e2e.ps1 -Spec native-interop.spec.ts
+  //   $env:OPENROOM_INTEROP='1'; .\scripts\e2e.ps1 -Spec native-interop.spec.ts
   test.skip(
-    !process.env.ZR_INTEROP,
-    "opt-in interop drill (set ZR_INTEROP=1); needs the WSL desktop client and zoomd",
+    !process.env.OPENROOM_INTEROP,
+    "opt-in interop drill (set OPENROOM_INTEROP=1); needs the WSL desktop client and openroomd",
   );
-  const server = process.env.ZR_BASE_URL ?? "http://localhost:8080";
+  const server = process.env.OPENROOM_BASE_URL ?? "http://localhost:8080";
   const ctx = await browser.newContext();
   const alice = await ctx.newPage();
   const recvName = `NativeRecv${Date.now().toString(36)}`;
@@ -92,12 +94,12 @@ test("the native client decodes a real Chrome publisher (H.264 simulcast + Opus)
     // Launch the native receiver inside WSL. It joins `room`, subscribes to
     // alice, decodes in software and writes the probe when its window closes.
     const cmd =
-      `export PATH="$HOME/.cargo/bin:$PATH"; cd /mnt/c/Zoom-Rust || exit 1; ` +
-      `ZR_SERVER='${server}' ZR_ROOM='${room}' ZR_NAME='${recvName}' ` +
-      `ZR_BUDGET_COMMIT='interop' ZR_BUDGET_MACHINE='wsl2-lavapipe' ` +
-      `ZR_BUDGET_PROBE='${probeWsl}' ZR_BUDGET_SCREEN='meeting' ` +
-      `ZR_BUDGET_SECONDS='${WINDOW_S}' WGPU_BACKEND=vulkan ` +
-      `exec '${CLIENT}' > /tmp/zr-native-interop.log 2>&1`;
+      `export PATH="$HOME/.cargo/bin:$PATH"; cd ${ROOT_WSL} || exit 1; ` +
+      `OPENROOM_SERVER='${server}' OPENROOM_ROOM='${room}' OPENROOM_NAME='${recvName}' ` +
+      `OPENROOM_BUDGET_COMMIT='interop' OPENROOM_BUDGET_MACHINE='wsl2-lavapipe' ` +
+      `OPENROOM_BUDGET_PROBE='${probeWsl}' OPENROOM_BUDGET_SCREEN='meeting' ` +
+      `OPENROOM_BUDGET_SECONDS='${WINDOW_S}' WGPU_BACKEND=vulkan ` +
+      `exec '${CLIENT}' > /tmp/openroom-native-interop.log 2>&1`;
     native = spawn("wsl", ["-d", DISTRO, "--", "bash", "-lc", cmd], { stdio: "ignore" });
     native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
 
@@ -151,7 +153,7 @@ test("the native client decodes a real Chrome publisher (H.264 simulcast + Opus)
     while (!existsSync(probeWin) && Date.now() < deadline) await sleep(1000);
 
     if (!existsSync(probeWin)) {
-      const log = spawnSync("wsl", ["-d", DISTRO, "--", "tail", "-40", "/tmp/zr-native-interop.log"], {
+      const log = spawnSync("wsl", ["-d", DISTRO, "--", "tail", "-40", "/tmp/openroom-native-interop.log"], {
         encoding: "utf8",
       });
       throw new Error(
@@ -203,7 +205,7 @@ test("the native client decodes a real Chrome publisher (H.264 simulcast + Opus)
     );
   } finally {
     if (native && native.exitCode === null) {
-      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/openroom-desktop"]);
       native.kill();
     }
     await pair.close();

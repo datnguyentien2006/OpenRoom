@@ -81,7 +81,7 @@ const delta = (proto: number, shell: number): string => {
 };
 const pct = (n: number, digits = 2): string => `${(n * 100).toFixed(digits)}%`;
 
-/** The regression baselines, as pinned by the last `ZR_PARITY_BASELINE=write` run. */
+/** The regression baselines, as pinned by the last `OPENROOM_PARITY_BASELINE=write` run. */
 function baselines(): Record<string, number> {
   try {
     return JSON.parse(readFileSync(BASELINE, "utf8")) as Record<string, number>;
@@ -381,7 +381,7 @@ export default async function teardown(): Promise<void> {
   const run = readRun();
   // The regression baseline is the same measurement the fidelity table prints,
   // so it is written here rather than tracked in the spec.
-  if (process.env.ZR_PARITY_BASELINE === "write") {
+  if (process.env.OPENROOM_PARITY_BASELINE === "write") {
     const out: Record<string, number> = {};
     for (const r of run.ratios) out[`${r.screen}.${r.vp}`] = Number(r.ratio.toFixed(6));
     writeFileSync(BASELINE, `${JSON.stringify(out, null, 2)}\n`);

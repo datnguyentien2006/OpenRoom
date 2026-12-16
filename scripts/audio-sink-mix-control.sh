@@ -9,14 +9,14 @@
 #   bash scripts/audio-sink-mix-control.sh [minutes]        (default 15)
 #
 # The WAV and the raw capture are large and are written OUTSIDE the repo ($OUT,
-# default /tmp/zr-meeting); they are never committed. The scan summary is printed.
+# default /tmp/openroom-meeting); they are never committed. The scan summary is printed.
 set -uo pipefail
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 MINUTES="${1:-15}"
 RATE=48000
 CHANNELS=2
-OUT="${OUT:-/tmp/zr-meeting}"
+OUT="${OUT:-/tmp/openroom-meeting}"
 mkdir -p "$OUT"
 stamp="$(date +%Y-%m-%dT%H-%M-%S)"
 wav="$OUT/sink-mix-$stamp.wav"

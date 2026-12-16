@@ -45,7 +45,7 @@ test("plain http on a LAN origin drops the Secure cookie: register 200, /api/me 
     const user = h.accountId("lanuser");
     await h.registerAccount(page, user, "password123");
 
-    const cookie = (await ctx.cookies()).find((c) => c.name === "zr_session");
+    const cookie = (await ctx.cookies()).find((c) => c.name === "or_session");
     expect(cookie, `browser stored a Secure cookie from ${origin}?`).toBeUndefined();
 
     // And the very next authenticated call proves it: no session, no user.
@@ -60,7 +60,7 @@ test("plain http on a LAN origin drops the Secure cookie: register 200, /api/me 
     expect(login.status, "the same credentials over the same origin").toBe(200);
 
     console.log(
-      `PASS: ${origin} — register 200, Set-Cookie dropped (no zr_session in the jar), ` +
+      `PASS: ${origin} — register 200, Set-Cookie dropped (no or_session in the jar), ` +
         `/api/me 401; this is why the gate runs over TLS`,
     );
   } finally {

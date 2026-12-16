@@ -2,7 +2,7 @@
 //
 // Every control the room view enables must have a spec here or it does not
 // ship enabled. The verdicts are the server's own fan-out (roster roles, mute
-// flags, the removed member's landing screen) read through `window.__zr` and
+// flags, the removed member's landing screen) read through `window.__or` and
 // the DOM — never "the click did not throw".
 //
 // What the UI enables for moderation, and where each is proven:

@@ -2,7 +2,7 @@
 """The record-mode verdict (spec 2.4): name the FIRST stage whose output has
 discontinuities the offline reference decode does not.
 
-Reads a "record everything" run directory (see `crates/zoom-client-media/src/
+Reads a "record everything" run directory (see `crates/openroom-client-media/src/
 record.rs`): `tap.decode.f32`, `tap.jitter.f32`, `tap.mix.f32`, `tap.device.f32`,
 `tap.reference.f32`, `tap.rtp.bin` and `tap.drops.txt`. The reference is the same
 RTP packets the client received, decoded offline by a fresh decoder with no
@@ -14,8 +14,8 @@ The crackle number per stage is the calibrated speech metric
 The "disc" column clusters those events: two events more than 200 ms apart are
 two audible discontinuities, not one.
 
-    python3 scripts/audio-record-verdict.py zr-ear/rec-<stamp>
-    python3 scripts/audio-record-verdict.py            # newest zr-ear/rec-*
+    python3 scripts/audio-record-verdict.py openroom-ear/rec-<stamp>
+    python3 scripts/audio-record-verdict.py            # newest openroom-ear/rec-*
     python3 scripts/audio-record-verdict.py --selftest # positive + negative control
 
 Exit codes: 0 a verdict was printed (or the selftest passed), 1 an input is
@@ -176,7 +176,7 @@ def verdict_lines(run, res):
 
 
 def newest_run():
-    root = os.path.join(os.getcwd(), "zr-ear")
+    root = os.path.join(os.getcwd(), "openroom-ear")
     if not os.path.isdir(root):
         return None
     cands = [os.path.join(root, d) for d in os.listdir(root)
@@ -243,7 +243,7 @@ def main(argv=None):
         return selftest()
     run = args[0] if args else newest_run()
     if run is None:
-        print(f"audio-record-verdict: no run directory given and no zr-ear/rec-* "
+        print(f"audio-record-verdict: no run directory given and no openroom-ear/rec-* "
               f"under {os.getcwd()}", file=sys.stderr)
         return 2
     if not os.path.isdir(run):

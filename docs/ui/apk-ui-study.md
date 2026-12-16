@@ -1,23 +1,23 @@
 # APK UI study — abstract screen structure (clean-room)
 
 Study question, method and evidence live in the Craft Anything ledger at
-`zoom-ui.cany/` (brief, plan, findings, 24 evidence records; exported bundle
-`zoom-ui.cany/ui-study-evidence.json`). Findings `fnd_1`…`fnd_7` are the
+`openroom-ui.cany/` (brief, plan, findings, 24 evidence records; exported bundle
+`openroom-ui.cany/ui-study-evidence.json`). Findings `fnd_1`…`fnd_7` are the
 source of everything below.
 
 **What this document is.** An abstract description of how the studied app
 organises its screens, navigation, controls and states — written from the
 structure the study found, not from anything the app ships. It is the input to
-the Zoom Rust web UI.
+the OpenRoom web UI.
 
 **Clean-room boundary (what was read, what was deliberately not taken).**
 *Read:* the manifest's component list, class and package names, and the
 existence/role of UI classes. *Not taken, not copied anywhere:* any drawable,
 icon, font, layout XML, string text, colour value, exact dimension, animation,
 trade dress or Zoom logo/wordmark, and no decompiled code. Every visual in the
-Zoom Rust UI — palette, type, icons, spacing, copy — is designed independently
+OpenRoom UI — palette, type, icons, spacing, copy — is designed independently
 (see ADR-0013 and ADR-0014). No resource content is reproduced in this file or
-in `zoom-ui.cany/`; the ledger records identifiers and structure only.
+in `openroom-ui.cany/`; the ledger records identifiers and structure only.
 
 ---
 

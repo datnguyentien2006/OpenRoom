@@ -3,7 +3,7 @@
 **Status:** accepted (2026-11-20), **amended 2026-11-21** — the OS device landed
 behind a default-off `audio-device` feature, which supersedes the "deferred to
 M3" decision in point 3 (see *Amendment — the device landed* below). The mixer
-(`crates/zoom-client-media/src/mixer.rs`) and [`NullDevice`] were implemented and
+(`crates/openroom-client-media/src/mixer.rs`) and [`NullDevice`] were implemented and
 tested the day this was accepted; the re-check that pointed at M3 is kept below
 as the record of why.
 **Decision owner:** operator model of the M2 milestone
@@ -17,7 +17,7 @@ is the sibling decision — and the asymmetry with it is the point of this one.
 ## Context
 
 M2 needs audio *out*: a decoded Opus stream per remote participant has to become
-sound. Since M0 the shape has been fixed — `zoom-client-media::playback::Playback`
+sound. Since M0 the shape has been fixed — `openroom-client-media::playback::Playback`
 is the device seam, and the crate's own doc calls the policy half "a mixer that
 takes one decoded Opus stream per remote participant … out to one device".
 
@@ -116,13 +116,13 @@ What is true now:
   PulseAudio server, and a **user-level** `~/.asoundrc` routes ALSA's default PCM
   and control device to libasound2-plugins' `pulse` plugin. Nothing system-wide is
   changed.
-- [`crate::device`](../../crates/zoom-client-media/src/device.rs) implements both
+- [`crate::device`](../../crates/openroom-client-media/src/device.rs) implements both
   seams with cpal: `CpalPlayback` for [`Playback`][PLAYBACK], `CpalCapture` for the
   new `AudioCapture` trait. It is compiled **only** with `--features audio-device`,
   which is off by default: on Linux it needs `libasound2-dev` at build time, and a
   headless machine must still build and test. The default build and its tests are
   unchanged.
-- `crates/zoom-desktop/src/media.rs` opens that device and hands it the mix, so a
+- `crates/openroom-desktop/src/media.rs` opens that device and hands it the mix, so a
   meeting is audible; if the device cannot be opened, the null sink takes over and
   the meeting is silent rather than broken.
 - Measured on this host, 20 summed streams at 48 kHz stereo for ten minutes: the
@@ -151,12 +151,12 @@ Still absent, and unchanged by this amendment: no echo canceller and no referenc
 signal for one (M3), and no limiter with a release time — the rail is a clamp, and
 a clamp is audibly awful exactly when it is wrong. *(Updated 2026-11-23: the
 canceller now exists — the pure-Rust `Nlms` in
-`crates/zoom-client-media/src/aec.rs`, decided by measurement in
+`crates/openroom-client-media/src/aec.rs`, decided by measurement in
 [ADR-0030](0030-m3-codecs-and-send-path-budget.md); at the time it was
 *experimental and library-side*. Since the Track 1B acceptance (2026-11-27) the
 send path wires the pure-Rust AEC3 by default.)*
 
-[PLAYBACK]: ../../crates/zoom-client-media/src/playback.rs
+[PLAYBACK]: ../../crates/openroom-client-media/src/playback.rs
 
 ## Consequences
 
@@ -183,12 +183,12 @@ send path wires the pure-Rust AEC3 by default.)*
   measured as a 20-stream mix in the M2 closure report; a per-participant
   breakdown is still open and is M3's, with the encode cost it will sit beside.)
   (2026-11-23: the canceller now exists — the pure-Rust `Nlms` in
-  `crates/zoom-client-media/src/aec.rs`, decided by measurement in
+  `crates/openroom-client-media/src/aec.rs`, decided by measurement in
   [ADR-0030](0030-m3-codecs-and-send-path-budget.md); the send path's reference
   feed to it is still to come.)*
 - Verification for the machine that has a card, so "deferred" cannot quietly
   become "forgotten": the M3 backend is accepted when `cargo test -p
-  zoom-client-media` passes with the device compiled in **and** the M2/M5 soak
+  openroom-client-media` passes with the device compiled in **and** the M2/M5 soak
   hears all participants on one speaker, and when the new shared object appears
   in `ldd` and in the inventory's table in the same commit. *(2026-11-21: the
   first and third of those now hold — `cargo clippy --features audio-device` and
@@ -197,5 +197,5 @@ send path wires the pure-Rust AEC3 by default.)*
   `docs/audio-listening-checklist.md` hands to the operator, and remains theirs to
   run.)*
 
-[`NullDevice`]: ../../crates/zoom-client-media/src/playback.rs
-[MIXER]: ../../crates/zoom-client-media/src/mixer.rs
+[`NullDevice`]: ../../crates/openroom-client-media/src/playback.rs
+[MIXER]: ../../crates/openroom-client-media/src/mixer.rs

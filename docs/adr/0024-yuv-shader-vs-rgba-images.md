@@ -1,14 +1,14 @@
 # ADR-0024 — The grid's pixels: RGBA images in M1, an I420 shader before decode
 
 **Status:** accepted (2026-11-20), implemented and measured the same day in
-`crates/zoom-desktop/src/tile.rs` — 3.19–3.68 ms p95 with 0.00 % of frames over
+`crates/openroom-desktop/src/tile.rs` — 3.19–3.68 ms p95 with 0.00 % of frames over
 budget, against 12.3–17.9 ms on this path. See §Outcome.
 **Decision owner:** operator model of the M1 milestone
 ([`../desktop-architecture.md`](../desktop-architecture.md) §4 lists
 "image-vs-shader decision" as an M1 deliverable).
 **Amends:** [0023](0023-native-desktop-client.md) §Consequences — iced's
 `image` widget was the assumed path; this records what measuring it changed.
-**Evidence:** `crates/zoom-client-media/examples/convert_cost.rs`, run
+**Evidence:** `crates/openroom-client-media/examples/convert_cost.rs`, run
 2026-11-20 on the machine in
 [`../perf/desktop-budgets.md`](../perf/desktop-budgets.md), plus the grid probe
 runs of the same day before and after the shader.
@@ -99,7 +99,7 @@ numbers measure decode rather than decode-plus-a-known-symptom.
 
 ## Outcome (measured, 2026-11-20)
 
-`crates/zoom-desktop/src/tile.rs` is the module. `Tile` is the
+`crates/openroom-desktop/src/tile.rs` is the module. `Tile` is the
 `shader::Program` and holds an `Arc<YuvFrame>`; `TilePrimitive` draws a single
 oversized triangle into the viewport iced assigns it; `TilePipeline` owns one
 pipeline and one sampler, plus one slot per live tile id — three textures and a

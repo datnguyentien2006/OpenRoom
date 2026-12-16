@@ -96,7 +96,7 @@ conflated:
 
 **The detector's valid domain is a continuous tone mix, not speech (n = 3).** On
 the operator's three labelled recordings — default/clean
-`zr-ear/ear-2026-11-22T05-50-19`, 40 ms `…T06-05-12`, 60 ms `…T06-11-24`; the raw
+`openroom-ear/ear-2026-11-22T05-50-19`, 40 ms `…T06-05-12`, 60 ms `…T06-11-24`; the raw
 captures stay outside the repo — the detector read **13,797 / 13,955 / 14,267
 per hour**, the *same* ≈14 k/h on all three, **including the recording the ear
 calls clean**. Speech transitions (pitch pulses, plosives, and the silences
@@ -127,7 +127,7 @@ synthetic publishers, the **same pacer code path** the client uses) they are
 **0/min on the clean runs** — 80 and 100 ms device lead, and the shipped
 default — against **29–258 resyncs/min and 10–127 capped/min at a 60 ms lead**, a
 margin of more than **29×**. The client counters of the three *ear* runs
-themselves were not preserved (the `/tmp/zr-mix-client-*.log` snapshots are
+themselves were not preserved (the `/tmp/openroom-mix-client-*.log` snapshots are
 gone), so these drill counters stand in for them; the ear verdict is the n = 3
 human observation above. Sources: `raw/audio-mix-2026-11-22T09-19-05.txt` (80 ms:
 0 resyncs), `…T09-34-24.txt` (60 ms: 117–258/min), `…T09-49-44.txt` (100 ms: 0
@@ -152,7 +152,7 @@ test asserts ≤ 1 resync/min over 30 min at 10/20/22/25/40 ms
 
 Three processes, all inside WSL, on the loopback:
 
-- `zoomd`, with the instrument config (`scripts/desktop-meeting-run.sh` generates
+- `openroomd`, with the instrument config (`scripts/desktop-meeting-run.sh` generates
   it: accounts in memory, rate limits off, `max_room_participants = 64`);
 - **nineteen publishers** replaying real encoded H.264 (simulcast `q`+`h`) and
   Opus — `spikes/s6-load` — so the room holds **twenty participants counting the
@@ -177,8 +177,8 @@ RDP audio channel the client's speaker uses).
 
 ## 2. What the client already reports
 
-The probe is `crates/zoom-desktop/src/probe.rs`, written when
-`ZR_BUDGET_PROBE` names a path; the contract is in
+The probe is `crates/openroom-desktop/src/probe.rs`, written when
+`OPENROOM_BUDGET_PROBE` names a path; the contract is in
 [`perf/desktop-budgets.md`](perf/desktop-budgets.md) §"Probe contract". For this
 acceptance the relevant parts are:
 
@@ -210,7 +210,7 @@ client and needs no cooperation from it:
 
 ```bash
 # Outside the client's window; run it for the whole three hours.
-client_pid=$(pgrep -f 'zoomrs-target/release/zoom-desktop' | head -1)
+client_pid=$(pgrep -f 'openroom-target/release/openroom-desktop' | head -1)
 out=/tmp/acceptance-series.jsonl
 {
   while kill -0 "$client_pid" 2>/dev/null; do
@@ -240,7 +240,7 @@ Linux this runs on), which is the per-sample CPU.
 |---|---|---|
 | No sleep / suspend | no gap between consecutive `mono` samples longer than **90 s** (3× the period) | **INVALID**: list every gap and give no verdict. A fit across a hole is a fit of a different experiment. |
 | No clock jump | `mono` and `wall` deltas agree within 2 s over the run | **INVALID**: the wall clock moved without the machine working (an NTP step, a resume) |
-| Nothing else on the machine | the run started with no `cargo`, no browser, no second `zoom-desktop` | **INVALID** unless the operator records the exception and why in the results block |
+| Nothing else on the machine | the run started with no `cargo`, no browser, no second `openroom-desktop` | **INVALID** unless the operator records the exception and why in the results block |
 | The client is the original process | the `client_pid` at the end is the one from the start, and the exit code is 0 | **FAILED**, not invalid: a restart is the failure criterion 1 tests for |
 
 The first two gates are mechanical and should be run before looking at any
@@ -274,7 +274,7 @@ Honesty about the instrument, before the numbers:
   after the first minute — the two things the order's clean-evidence item asks for
   without the three-hour window.
 - **"No session loss" is two-sided.** The client's exit code and log say the
-  client kept its seat; `zoomd`'s log says the server never lost it. Both are
+  client kept its seat; `openroomd`'s log says the server never lost it. Both are
   read, because a client that reconnects silently would pass a one-sided check.
 
 ## 6. Analysis

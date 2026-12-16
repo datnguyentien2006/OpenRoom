@@ -11,10 +11,10 @@
 
 [product]
 # The display name shown to users, in UI, titles and packaging.
-display_name = "Zoom Rust"
+display_name = "OpenRoom"
 
 # Internal codename used in paths and early docs. Not user-visible.
-codename = "Zoom-Rust"
+codename = "OpenRoom"
 
 # What the product is and is not (clean-room rules apply to every artefact):
 # a clean-room Rust rebuild of the architecture studied in zoom.cany/ — it
@@ -23,19 +23,19 @@ codename = "Zoom-Rust"
 # protocol compatibility.
 
 [binaries]
-# The user-facing program built from crates/zoomd.
-server = "zoomd"
+# The user-facing program built from crates/openroomd.
+server = "openroomd"
 
 [packages]
-# Crate names under crates/, and the name prefix new crates must use. `zoomd`
+# Crate names under crates/, and the name prefix new crates must use. `openroomd`
 # is the binary crate and is deliberately unprefixed.
-prefix = "zoom-"
+prefix = "openroom-"
 crates = [
-    "zoom-domain",
-    "zoom-app",
-    "zoom-media",
-    "zoom-http",
-    "zoomd",
+    "openroom-domain",
+    "openroom-app",
+    "openroom-media",
+    "openroom-http",
+    "openroomd",
 ]
 
 # A rename touches, at minimum, every place below. Cargo cannot parametrise
@@ -52,5 +52,5 @@ files = [
     "web/index.html",                             # {{PRODUCT_NAME}} placeholders
     "scripts/*.sh", "scripts/*.ps1",              # binary paths in scripts
     # nothing name-shaped today; kept here so a future key is not missed
-    "zoomd.toml.example",
+    "openroomd.toml.example",
 ]

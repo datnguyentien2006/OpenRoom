@@ -1,9 +1,9 @@
 # Phase-1 E2E gate: two real headless Chrome pages through the REAL UI —
-# register → create room → join → media — against zoomd in WSL2.
+# register → create room → join → media — against openroomd in WSL2.
 #
 # The pages are driven over CDP (Runtime.evaluate), clicking the same
 # buttons a human would. The verdict comes only from what the pages report
-# through the read-only __zr hook: tiles rendering and RTP counters.
+# through the read-only __or hook: tiles rendering and RTP counters.
 # Nothing is inferred from "no exception".
 
 param(
@@ -72,7 +72,7 @@ function Wait-Page($ws, $expression, [int]$timeoutMs = 15000, [string]$what = "c
     Start-Sleep -Milliseconds 400
   }
   try {
-    $state = Eval-Cdp $ws "JSON.stringify({ready: document.readyState, authHidden: document.getElementById('view-auth').hidden, lobbyHidden: document.getElementById('view-lobby').hidden, authErr: document.getElementById('auth-error').textContent, mainLoaded: typeof window.__zr})"
+    $state = Eval-Cdp $ws "JSON.stringify({ready: document.readyState, authHidden: document.getElementById('view-auth').hidden, lobbyHidden: document.getElementById('view-lobby').hidden, authErr: document.getElementById('auth-error').textContent, mainLoaded: typeof window.__or})"
     Write-Host "page state at timeout [$what]: $state"
   } catch { Write-Host "state dump itself failed: $_" }
   throw "timeout: $what"
@@ -101,7 +101,7 @@ function Target-Page([int]$port) {
 
 # --- the run ------------------------------------------------------------------
 
-$tmp = Join-Path $env:TEMP "zoom-rust-e2e"
+$tmp = Join-Path $env:TEMP "openroom-e2e"
 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $tmp | Out-Null
 
@@ -117,7 +117,7 @@ try {
     $null = Send-Cdp $conn "Runtime.enable" @{}
   }
 
-  # Unique per run: this zoomd keeps accounts in memory, and a repeated
+  # Unique per run: this openroomd keeps accounts in memory, and a repeated
   # register reads as "user exists" — a legitimate refusal we must not
   # confuse with a driver bug.
   $stamp = Get-Date -Format "HHmmss"
@@ -126,10 +126,10 @@ try {
 
   # -- Alice: register, create room.
   $null = Send-Cdp $a "Page.navigate" @{ url = $root }
-  # __zr is assigned by the shell module's LAST statement: its presence
+  # __or is assigned by the shell module's LAST statement: its presence
   # proves every event listener is attached. (The element-visible barrier
   # alone raced the script load: a click before attach is a silent no-op.)
-  Wait-Page $a "typeof window.__zr === 'object'" 15000 "shell live on alice"
+  Wait-Page $a "typeof window.__or === 'object'" 15000 "shell live on alice"
   $null = Eval-Cdp $a "
     document.getElementById('f-user').value = '$userA';
     document.getElementById('f-pass').value = 'password123';
@@ -143,7 +143,7 @@ try {
 
   # -- Bob: register, join by id.
   $null = Send-Cdp $b "Page.navigate" @{ url = $root }
-  Wait-Page $b "typeof window.__zr === 'object'" 15000 "shell live on bob"
+  Wait-Page $b "typeof window.__or === 'object'" 15000 "shell live on bob"
   $null = Eval-Cdp $b "
     document.getElementById('f-user').value = '$userB';
     document.getElementById('f-pass').value = 'password456';
@@ -163,10 +163,10 @@ try {
   $report = @{}
   foreach ($name in @("alice", "bob")) {
     $conn = if ($name -eq "alice") { $a } else { $b }
-    $tiles = Eval-Cdp $conn "window.__zr.tiles()"
-    $ros = Eval-Cdp $conn "window.__zr.roster()"
-    $pub = Eval-Cdp $conn "window.__zr.pubStats()" $true
-    $sub = Eval-Cdp $conn "window.__zr.subStats()" $true
+    $tiles = Eval-Cdp $conn "window.__or.tiles()"
+    $ros = Eval-Cdp $conn "window.__or.roster()"
+    $pub = Eval-Cdp $conn "window.__or.pubStats()" $true
+    $sub = Eval-Cdp $conn "window.__or.subStats()" $true
     $report[$name] = @{ tiles = $tiles; roster = $ros; pub = $pub; sub = $sub }
   }
 

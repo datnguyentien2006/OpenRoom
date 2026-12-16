@@ -1,0 +1,30 @@
+[package]
+name = "openroomd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "openroomd"
+path = "src/main.rs"
+
+[dependencies]
+openroom-domain = { workspace = true }
+openroom-app = { workspace = true }
+openroom-media = { workspace = true }
+openroom-http = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+axum-server = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+# The restart proof drives the real binary over real HTTP/WS.
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio-tungstenite = "0.28"
+futures-util = "0.3"
+serde_json = { workspace = true }

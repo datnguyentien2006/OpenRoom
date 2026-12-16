@@ -4,7 +4,7 @@
 [`../adr/0021-rune-canvas-web-frontend.md`](../adr/0021-rune-canvas-web-frontend.md).
 **Date:** 2026-11-19. **Spike:** [`../../spikes/s7-rune/`](../../spikes/s7-rune/) (standalone workspace, not part of the product build).
 
-The question this spike answers is narrow and falsifiable: *if the Zoom Rust
+The question this spike answers is narrow and falsifiable: *if the OpenRoom
 frontend were written entirely in Rust with Rune, what would the browser do,
 what would the user get, and what would it cost?* It is a measurement harness,
 not a port. The TypeScript UI on `main` is untouched and still ships.
@@ -24,7 +24,7 @@ not a port. The TypeScript UI on `main` is untouched and still ships.
 | Saved alt-spike output (Leptos/Dioxus) | [`raw/s7-alt-leptos.json`](raw/s7-alt-leptos.json), [`raw/s7-alt-dioxus.json`](raw/s7-alt-dioxus.json) |
 | Screenshots | `target/s7/proof/01-welcome.png` … `07-webkit.png` (gitignored) |
 
-Reproduce (WSL2, from `/mnt/c/Zoom-Rust`):
+Reproduce (WSL2, from `/mnt/c/<checkout>`):
 
 ```bash
 bash target/s7/build.sh                 # build the wasm; prints raw+gzip size
@@ -58,7 +58,7 @@ canvas:
   computes.
 
 Rune has no QR library in its tree and no DOM/canvas, so the QR encoder
-(Reed–Solomon, masking, format bits) is hand-written in `qr.rs`. `window.__zr`
+(Reed–Solomon, masking, format bits) is hand-written in `qr.rs`. `window.__or`
 publishes the model and every element's drawn rectangle so a Playwright probe
 can click and assert against a canvas that has no DOM.
 
@@ -136,7 +136,7 @@ Every row is a number or an observation from the probe, not a summary.
 | 3 | **Live remote video** | The canvas cannot decode video (WEB.md: "no native audio/video"). Hybrid measured: a DOM `<video>` (a `captureStream` from an animated canvas, `readyState 4`, `640×360`, playing) aligned to the rectangle Rust computes. Alignment error **after re-driving from the fresh model ≤ 0.01 px** at 1280×800, 1024×700, 900×620, 1440×900; **without re-driving**, one-frame lag showed width drift **+256 px** (1024) and **+124 px** (900). | The hybrid works and is pixel-exact *if the overlay is re-placed whenever the model changes*. That is a second render pipeline to keep in sync — and it is DOM, not Rust. |
 | 4 | **Accessibility** | axe-core: **2 violations** — `meta-viewport` (moderate, 1 node: the generated `user-scalable=no` meta) and `region` (moderate, 15 nodes: mirror content outside landmarks); **1 incomplete** `color-contrast` (15 nodes); **26 passes**. Accessibility tree: **92 nodes**, roles include `textbox`×2, `button`×3, `StaticText`, `InlineTextBox`. | Rune **does** ship a hidden semantic DOM mirror (`rune-clone/crates/rune/src/runtime/web/a11y.rs`, 732 lines; the bridge appends `div[data-rune-a11y][role=document]`). The brief's premise "no DOM accessibility mirror" is **outdated**. axe is close to, but not at, our current 0-violation state. |
 | 5 | **Size / startup / idle** | `app_bg.wasm` **6,915,010 B raw / 2,491,178 B gzip (level 9)** — plus `app.js` 129,952 B, three Inter faces 888,696 B, ~90 KB of `snippets/*.js`. First contentful paint **364 ms**, first GPU submit **1042 ms**, DCL 66 ms. Idle over 1 s: **0 rAF, 0 submits**. | **2.49 MB gzip vs the 150 KB gzip ceiling** (≈16.6×) and the shipped shell's 19.8 KB gzip (≈126×). `wasm-opt -Oz` (`--opt`) was **not** installed and not run; it would shave a fraction, not a factor of sixteen. Idle is genuinely on-demand. |
-| 6 | **Testability** | `window.__zr` (model + every element rectangle) + real screenshots work: the probe clicked fields by rectangle, typed, random-ID'd, created, decoded the QR **twice** (from the model matrix and from the rendered pixels), and read the clipboard. axe ran headlessly. | The mechanism the brief asked for ("`window.__zr` hooks + screenshot tests") is proven on one screen. Parity/axe gates would need per-screen rectangle maps re-exported from Rust. |
+| 6 | **Testability** | `window.__or` (model + every element rectangle) + real screenshots work: the probe clicked fields by rectangle, typed, random-ID'd, created, decoded the QR **twice** (from the model matrix and from the rendered pixels), and read the clipboard. axe ran headlessly. | The mechanism the brief asked for ("`window.__or` hooks + screenshot tests") is proven on one screen. Parity/axe gates would need per-screen rectangle maps re-exported from Rust. |
 | 7 | **Browser coverage** | **Chrome/Edge (Chromium 157):** renders; hardware WebGPU. **Firefox (Playwright 1.56):** `launch ok, rendered true, canWebGpu true, webgl2 true, 0 errors`. **WebKit (Playwright 1.56, the Safari proxy):** `launch ok, canWebGpu: false`, **blank canvas**, errors `ReferenceError: Can't find variable: OffscreenCanvas` and a wasm trap (`RuntimeError: Unreachable code …`). **iOS Safari / Android Chrome: UNVERIFIED.** | The QR flow targets phones; the Safari proxy renders nothing and has no WebGPU here. WEB.md itself says iPhone/Safari "still need device verification". |
 | 8 | **Maturity** | See §7. | Young, fast-moving, low bus factor. |
 | 9 | **Port effort (one screen set)** | Rune: `lib.rs` **875** + `qr.rs` **526** = **1,401** lines for welcome+share+meeting. TypeScript: `welcome.ts` 154 + `share.ts` 73 + `qr.ts` 62 = **289** lines, plus markup in `index.html` and CSS. QR: TS imports `qrcode-generator` (MIT), 62 lines of glue; Rune hand-wrote the encoder. | Rune was **~5×** the lines for the same behaviour, and the extra is largely work the DOM already does (text layout, input, the QR math). |

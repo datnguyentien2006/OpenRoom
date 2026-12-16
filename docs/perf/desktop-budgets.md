@@ -126,7 +126,7 @@ is not the app's, and that was measured rather than assumed:
 |---|---|---|
 | `examples/iced_floor` — iced, one line of text, no app code | 10 s | **150.6 MiB** (3 runs, ±0.2) |
 | same, `WGPU_BACKEND=vulkan` pinned | 10 s | **123.6 MiB** |
-| `zoom-desktop` on welcome | 30 s | 127.4–129.7 MiB |
+| `openroom-desktop` on welcome | 30 s | 127.4–129.7 MiB |
 
 So the toolkit and a window cost more than the whole budget before the app
 draws anything, and the app adds ~4–6 MiB on top (signalling thread, i18n
@@ -269,11 +269,11 @@ receive path costs.
 
 The harness is [`scripts/desktop-meeting-run.sh`](../../scripts/desktop-meeting-run.sh),
 reached through the same entry point (`scripts/desktop-budget.ps1 -Screen meeting`).
-It brings the whole stack up on loopback: `zoomd` from a generated anonymous
+It brings the whole stack up on loopback: `openroomd` from a generated anonymous
 config, 19 `spikes/s6-load` publishers replaying the committed encoded fixtures
 (`video-q`/`video-h`/`audio.opus` — the same ones `client-load.md` used), and the
-desktop client, told to join that room (`ZR_ROOM`) and measure itself
-(`ZR_BUDGET_SCREEN=meeting`). The client is a receiver only; the room's host is
+desktop client, told to join that room (`OPENROOM_ROOM`) and measure itself
+(`OPENROOM_BUDGET_SCREEN=meeting`). The client is a receiver only; the room's host is
 the harness's own, seated at creation. The window does not open until the media
 thread reports its first snapshot (`Screen::meeting` waits for media), so it
 covers a live subscription and not a seat warming up. The client subscribes at
@@ -396,7 +396,7 @@ was wrong in an earlier revision of this file:
   drives the installed Chrome on the Windows side, outside WSL, on the Windows
   driver stack — so nothing WSL's Vulkan loader could see was ever involved.
 - **The selector is `GALLIUM_DRIVER=d3d12`, not `MESA_LOADER_DRIVER_OVERRIDE`.**
-  The probe `crates/zoom-desktop/examples/adapters.rs` calls wgpu's own
+  The probe `crates/openroom-desktop/examples/adapters.rs` calls wgpu's own
   `enumerate_adapters`; run under WSL it reports:
 
   | `WGPU_BACKEND=gl` plus | adapter wgpu enumerates |
@@ -429,7 +429,7 @@ The command, for the record — and it is now a switch on the harness,
 `.\scripts\desktop-budget.ps1 -Screen meeting -Peers 19 -Renderer hw`:
 
 ```bash
-WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12 ZR_BUDGET_MACHINE=wsl2-d3d12 \
+WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12 OPENROOM_BUDGET_MACHINE=wsl2-d3d12 \
   bash scripts/desktop-meeting-run.sh run <probe> 260 <commit> 19 120
 ```
 
@@ -554,14 +554,14 @@ core, which is exactly where a governor earns its keep.
 **whole GOPs**, chosen once at each keyframe, so a policy drop can never produce a
 decoder refusal. It is proved twice, because the schedule is not the claim:
 
-- **Deterministically** (`crates/zoom-client-media/tests/throttle.rs`, in the
+- **Deterministically** (`crates/openroom-client-media/tests/throttle.rs`, in the
   gate): a real clip with P-frames driven through **40** decoders under
   `Throttle` produces **0 decode errors** and exactly half the frames, and a
   stream that drops resumes at the next IDR — one GOP, 1.0 s at 30 fps — never
   before. The same file runs the unit-alternating scheme over the same clip and
   asserts it *does* tear.
 - **Live, forced into `Throttle`.** The governor is pinned at level 2 for the
-  run (`ZR_GOVERNOR_PIN=2`, a measurement knob on the media thread that the
+  run (`OPENROOM_GOVERNOR_PIN=2`, a measurement knob on the media thread that the
   product never sets), so every visible tile throttles on a host whose own load
   would not. 40 publishers, 60 s,
   `desktop-budget-throttle-2026-11-20T22-49-55.json`:
@@ -593,7 +593,7 @@ a talking head), by the same Chrome `VideoEncoder` at a 3 Mbit/s cap.
 | `video-he` | high, 640×360 | **noise + bar** | **1 154 KiB** | 2 |
 
 The noise clip is **5.3×** the bits of the gradient high layer — the encoder
-spends them, which is the point. `crates/zoom-client-media/examples/decode_cost.rs`
+spends them, which is the point. `crates/openroom-client-media/examples/decode_cost.rs`
 then decodes each clip through the client's own decoder (OpenH264, the software
 path) and reports CPU-ms per frame, best of five passes, CPU time from
 `/proc/self/schedstat`:
@@ -651,7 +651,7 @@ The render axis is not a row here because at 19 publishers it does not fire: the
 UI frame cost is 2.2 ms against a 16.7 ms budget and the non-media CPU is
 fractions of a core, so `render_load` stays under budget and level 0 draws every
 tile natively. It is exercised where it is the bottleneck — the grid's forced
-runs (`ZR_RENDER_PIN`, below) and its unit tests — and held *off* on the
+runs (`OPENROOM_RENDER_PIN`, below) and its unit tests — and held *off* on the
 synthetic grid precisely so the M2 frame budget cannot pass by drawing fewer
 tiles.
 
@@ -664,8 +664,8 @@ the same HIGH/LOW/HOLD hysteresis as the decode side and act on each tile throug
 `RenderAction` — three levers, in class order (non-speaker first, the focused
 tile last): **draw fewer tiles**, **draw at `1/scale` resolution**, **redraw at
 `1/divisor` the rate**. A tile dropped at level 4 holds its last picture rather
-than showing a torn one. `crates/zoom-client-media/src/policy.rs` carries the
-policy and its hysteresis tests; `crates/zoom-desktop/src/grid.rs` applies the
+than showing a torn one. `crates/openroom-client-media/src/policy.rs` carries the
+policy and its hysteresis tests; `crates/openroom-desktop/src/grid.rs` applies the
 per-tile action on each frame-clock tick and publishes the level and load to the
 probe (`render.level`, `render.load`) and to the on-screen stat.
 
@@ -674,8 +674,8 @@ Two properties make it safe to leave in the product:
 - **The synthetic grid is pinned off.** `Grid::pin_render_off` holds the level at
   0 on the measurement path (`enter_meeting` when there is no live meeting), so
   the M2 frame budget cannot be met by drawing fewer than 25 tiles. A run that
-  sets `ZR_RENDER_PIN` overrides it and measures the governor instead
-  (`ZR_RENDER_BUDGET_MS`/`ZR_RENDER_BUDGET_CORES` likewise replace the budget).
+  sets `OPENROOM_RENDER_PIN` overrides it and measures the governor instead
+  (`OPENROOM_RENDER_BUDGET_MS`/`OPENROOM_RENDER_BUDGET_CORES` likewise replace the budget).
   The regression test `a_baseline_grid_never_degrades_because_the_budget_must_stay_honest`
   pins that: 20 s of sustained 60 ms frames on a pinned-off grid degrades nothing.
 - **A live meeting lets it act.** When the client holds a seat and real
@@ -711,11 +711,11 @@ for Chrome. That Chrome number is not the fair one: it was measured with
 **hardware graphics** (ANGLE/D3D11 over the Intel UHD) *and* **hardware decode**,
 so the comparison gave the browser both advantages and the client neither. The
 same audit, same fixtures, same 19 publishers, re-run with Chrome forced onto the
-software path (`ZR_CHROME_SOFTWARE_GL=1` adds `--disable-gpu
+software path (`OPENROOM_CHROME_SOFTWARE_GL=1` adds `--disable-gpu
 --disable-accelerated-video-decode --disable-accelerated-2d-canvas`):
 
 ```powershell
-$env:ZR_CLIENTLOAD="1"; $env:ZR_CHROME_SOFTWARE_GL="1"; .\scripts\e2e.ps1 -Spec clientload.spec.ts
+$env:OPENROOM_CLIENTLOAD="1"; $env:OPENROOM_CHROME_SOFTWARE_GL="1"; .\scripts\e2e.ps1 -Spec clientload.spec.ts
 ```
 
 The flags landed: with them Chrome's WebGL reports
@@ -785,7 +785,7 @@ headroom that does not clear the bar at the M2 target of 20 participants:
 
 | Reduction | State | Measured headroom | When it earns its keep |
 |---|---|---|---|
-| **Decode only visible tiles** | **shipped (W2-L13)** — gallery pagination (`ZR_GALLERY_PAGE_SIZE`, default 9) assigns off-page cameras `Priority::Hidden`, which now skips decode at every pressure level (`policy.rs` table) with PLI armed on return to visible; the Stage slot is always `Focused` | **-66.8% decode wall time** paginated vs all-visible on the deterministic 25-slot benchmark (Windows MSVC: 58.4 ms → 19.4 ms for 25×60 frames; WSL: 59.7 ms → 17.1 ms, -71.4%); 16 hidden slots decode zero frames while their audio stays live | done — rooms over one page only decode/upload the active page (plus Stage + strip) |
+| **Decode only visible tiles** | **shipped (W2-L13)** — gallery pagination (`OPENROOM_GALLERY_PAGE_SIZE`, default 9) assigns off-page cameras `Priority::Hidden`, which now skips decode at every pressure level (`policy.rs` table) with PLI armed on return to visible; the Stage slot is always `Focused` | **-66.8% decode wall time** paginated vs all-visible on the deterministic 25-slot benchmark (Windows MSVC: 58.4 ms → 19.4 ms for 25×60 frames; WSL: 59.7 ms → 17.1 ms, -71.4%); 16 hidden slots decode zero frames while their audio stays live | done — rooms over one page only decode/upload the active page (plus Stage + strip) |
 | **Layer chosen by rendered tile size** | **not done** — the SFU promotes `top_h = 6` streams to the high layer regardless of how big the tile is drawn | up to **0.10 cores** and ~55 % of the video bits (0.22 → 0.12 cores/cap: every tile at the low layer) on this window, where each cell is far below 640×360 | when the client can tell the publisher the *drawn* size; a small change once a speaker view exists |
 | **Parallel decode** | **not done** — `Pipeline::step` decodes the slots in one loop on the media thread | would move 0.22–0.51 cores (worst case) off the single thread | the 30–40 participant range S6 found the SFU's own ceiling in, and any host with fewer than ~2 fast cores |
 
@@ -857,10 +857,10 @@ duplicates) on a fake clock, so it costs seconds and is reproducible.
 
 The virtual-time column is now backed by the real path, measured end to end on
 this host: Windows Chrome publishes a marker-chirp WAV
-(`web/e2e/fixtures/make-markers.mjs`) as its fake microphone, `zoomd` in WSL is
+(`web/e2e/fixtures/make-markers.mjs`) as its fake microphone, `openroomd` in WSL is
 the SFU, and the native client plays through the real cpal device while `parec`
 captures the sink monitor for the window. `scripts/audio-latency-real.ps1` drives
-it (`web/e2e/audio-latency.spec.ts`, opt-in under `ZR_LATENCY=1`) and the
+it (`web/e2e/audio-latency.spec.ts`, opt-in under `OPENROOM_LATENCY=1`) and the
 analyzer in `scripts/audio-latency-run.sh` prints the residual `onset − k·15 s`.
 The same 600 s drill was run against the **pre-fix** binary and the **shipped**
 one; the two analysis texts are the committed evidence
@@ -939,7 +939,7 @@ document describes a mutex ring as current. The pacer primes two blocks before
 play, which is the plausible cause of the closed gap; whether it does is for the
 next real `mix` run to say, not this table. The `tone` path's start-up
 `snd_pcm_avail_delay` EIOs are the ALSA `pulse` plugin's transient — about 38 in
-the first second in the older build (per `crates/zoom-client-media/src/device.rs`)
+the first second in the older build (per `crates/openroom-client-media/src/device.rs`)
 — now classified as **stalls** and counted in `stalls`, *out of* `backend errors`,
 logged once then at most one per 10 s as `audio device stall #N (stall)`, never
 fatal — and are reproduced in the checklist's §2.
@@ -970,7 +970,7 @@ One run, end to end, every stage marked **measured** (from a log line or a
 tool) or **UNMEASURED** (no instrument), and summed against the ear. The run is the
 Windows-Chrome attribution drill
 (`raw/audio-jitter-chrome-win-2026-11-21T16-48-55.txt`): the Chrome publisher on
-Windows → `zoomd` in WSL → the native client → the WSLg sink, with the 1.96 s
+Windows → `openroomd` in WSL → the native client → the WSLg sink, with the 1.96 s
 default Pulse buffer and the shipped mean target. It is the *shipped default*
 configuration, so it is the row the operator's ~1.0 s ear estimate applies to; the
 `PULSE_LATENCY_MSEC=40` variant (ear 0.6–0.8 s) is one setting down.
@@ -979,7 +979,7 @@ configuration, so it is the row the operator's ~1.0 s ear estimate applies to; t
 |---|---|---|---|
 | Chrome capture + encode | — | none | **UNMEASURED** — the fake capture has no timestamp we can read |
 | Windows→WSL forwarding, into the SFU | — | none | **UNMEASURED** separately — it is inside the arrival-delay term below |
-| SFU residence (UDP receive → send turn) | **24.0** (p95 33.8) | `zoomd` `sfu audio residence`, same run | **measured** |
+| SFU residence (UDP receive → send turn) | **24.0** (p95 33.8) | `openroomd` `sfu audio residence`, same run | **measured** |
 | arrival delay (queueing trend) | **146.0** (p95 160.1) | `audio path` `arrival_delay_ms` | **measured** (relative to the stream's own minimum, not a shared clock) |
 | jitter buffer held depth | **40.0** | `audio path` `jitter_depth_ms` (target 54.2) | **measured** |
 | resampler | ≈ 0 | `ratio` = 1.000045 | **measured** (phase only, no queue) |
@@ -1008,7 +1008,7 @@ clock shared with the sender). The origin is the stream's own minimum, set by th
 first packets, so the trend starts near zero and stays there unless something
 upstream starts buffering. It is a *trend* reading, not a one-way latency, and it
 is why the budget row above is marked "relative to the stream's own minimum, not
-a shared clock". Source: `zoom-client-media::jitter` (`JitterStats::arrival_delay_ms`).
+a shared clock". Source: `openroom-client-media::jitter` (`JitterStats::arrival_delay_ms`).
 
 ## The sweep: is a bigger buffer the fix?
 
@@ -1016,7 +1016,7 @@ The M2 diagnosis left two knobs open, and the shipped default should be a
 *measured* choice, not an assumption. `scripts/audio-latency-sweep.sh` drives the
 real drill 12 times — `PULSE_LATENCY_MSEC` ∈ {40, 60, 80, 100, 150, default} ms
 (the WSLg sink buffer the operator shrank from 1.96 s) crossed with
-`ZR_AUDIO_JITTER` ∈ {mean, p95} (the product's mean-based adaptive target, or the
+`OPENROOM_AUDIO_JITTER` ∈ {mean, p95} (the product's mean-based adaptive target, or the
 observed p95 plus a two-packet margin) — 5 minutes each, 300 s windows. The rows
 are `raw/audio-sweep-2026-11-21T12-50-43.txt`; `total_p50` is the sink's p50 plus
 the client's own `mouth_to_ear_ms` p50, and the underrun/xrun rates are per hour
@@ -1064,7 +1064,7 @@ the table say the tuning is not what is failing:
    wider than any held depth that fits inside the 200 ms latency bound.
 
 So the **product default stays** (mean target, LAN config): the p95 floor is kept
-as a measured-against alternative (`JitterConfig::with_p95_floor`, `ZR_AUDIO_JITTER`),
+as a measured-against alternative (`JitterConfig::with_p95_floor`, `OPENROOM_AUDIO_JITTER`),
 not promoted, because it buys nothing here. The ≤ 2/h audio bound, like the ≤ 0.5 s
 ear bar, is a **native-venue** item on this host — the same WSLg/loopback chain
 whose host-side remainder is ~0.6–1.0 s and **unattributed in split** also puts
@@ -1101,7 +1101,7 @@ The sweep left the arrival process as the suspect and the SFU unmeasured: the
 underrun rate did not move with either knob, so something upstream of the jitter
 buffer had to be adding the delay. `scripts/audio-jitter-attribution.sh` reads the
 SFU's own residence — the UDP receive of an audio access unit to the subscriber's
-send turn, logged once a minute by `zoomd` — beside the client's arrival numbers,
+send turn, logged once a minute by `openroomd` — beside the client's arrival numbers,
 so the two legs can be separated: the SFU's own term in one column, the client's
 total (SFU + browser encode + transport + forwarding) in another.
 
@@ -1115,7 +1115,7 @@ deviation, with its queueing delay at 69.9 ms.
 
 **After** (`raw/audio-jitter-synthetic-2026-11-21T16-44-49.txt`): break the
 receive batch on a 2 ms deadline and forward audio before video in each pass
-(`crates/zoom-media/src/sfu.rs`, `is_video` + the sort; regression test
+(`crates/openroom-media/src/sfu.rs`, `is_video` + the sort; regression test
 `audio_is_forwarded_before_video_in_a_shared_pass`). The residence falls to
 **16.1 ms p50 / 24.3 p95**, and the client's deviation to **7.6 ms p50 / 16.0
 p95** — the SFU's own contribution drops from ~93 ms to ~16 ms.
@@ -1268,13 +1268,13 @@ is a zero-dependency 10 ms periodic loop (`raw/sched-probe-*.log`):
 | beside the 100 ms drill, 15 min | 90,000 | **1** (8 ms) | 0 | 0 | 57 | **0/57** |
 
 Neither the idle nor the loaded host misses the 10 ms deadline in a way that
-matters, and the client's own device xruns (from `ZR_DEVICE_TRACE`, CLOCK_MONOTONIC
+matters, and the client's own device xruns (from `OPENROOM_DEVICE_TRACE`, CLOCK_MONOTONIC
 `unix_ms`) **do not coincide with a late wake-up**: in the one run with a late
 event, 0 of 57 xruns fell within ±100 ms of it.
 
 **6A.c Ring depth — the depth is not the lever.** The same 15-minute mix drill
 (20 publishers, loopback, real device) at three device-side leads
-(`ZR_AUDIO_LEAD_MS`; `raw/audio-mix-2026-11-22T09-19-05.txt`,
+(`OPENROOM_AUDIO_LEAD_MS`; `raw/audio-mix-2026-11-22T09-19-05.txt`,
 `...T09-34-24.txt`, `...T09-49-44.txt`):
 
 | device lead | device xruns/h | audible dropouts/h | mouth_to_ear p95 | path underruns median (min–max) | pacer resyncs/min |
@@ -1320,7 +1320,7 @@ growing — the client skips forward once to reach live when it joins a room tha
 already has 20 publishers.
 
 **6A.f Calibration against the ear (n = 3).** The three labelled recordings the
-operator made (`zr-ear/ear-2026-11-22T05-50-19` default/clean, `...T06-05-12`
+operator made (`openroom-ear/ear-2026-11-22T05-50-19` default/clean, `...T06-05-12`
 40 ms buzzy, `...T06-11-24` 60 ms buzzy; the raw captures stay outside the repo)
 do **not** separate under the detector: **13,797 / 13,955 / 14,267** events an
 hour, with click steps 74.3 / 27.8 / 21.8 % FS. The detector fires on ordinary
@@ -1336,7 +1336,7 @@ launched bare ⇒ the recorder was not overrunning" reading is **wrong**;
 so a repeat of the 40 ms capture measures the client's buffer alone.
 
 **What separates clean from buzzy (the drill's pacer counters).** The ear-run
-client counters were not preserved (`/tmp/zr-mix-client-*.log` is gone), so the
+client counters were not preserved (`/tmp/openroom-mix-client-*.log` is gone), so the
 substituting counters come from the 15-minute drill — the **same pacer code
 path**. **`resyncs`/min and `capped`/min** are 0 on the clean runs (device lead 80
 and 100 ms, and the shipped default) against **29–258 resyncs/min, 10–127
@@ -1413,18 +1413,18 @@ ear result is re-owed with the confound fixed (`parec` no longer inherits
 .\scripts\e2e.ps1 -Serve
 # 2. In Chrome: register, join a meeting, allow the microphone, copy the room id.
 # 3. In WSL, one line per run, speaking 10 s bursts with 10 s silences:
-ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh                     # default
-ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=40 bash scripts/audio-capture-listen.sh
-ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=60 bash scripts/audio-capture-listen.sh
+OPENROOM_ROOM=<room-id> bash scripts/audio-capture-listen.sh                     # default
+OPENROOM_ROOM=<room-id> PULSE_LATENCY_MSEC=40 bash scripts/audio-capture-listen.sh
+OPENROOM_ROOM=<room-id> PULSE_LATENCY_MSEC=60 bash scripts/audio-capture-listen.sh
 ```
 
 Listen on the Windows output device while each run plays (the client is the
-native `zoom-desktop` receiver on the sink monitor). The verdict — default clean
+native `openroom-desktop` receiver on the sink monitor). The verdict — default clean
 vs 40/60 ms buzzy — sets whether the default moves.
 
 ## Probe contract
 
-The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:
+The app writes one JSON object when `OPENROOM_BUDGET_PROBE` names a path:
 
 ```json
 {
@@ -1525,7 +1525,7 @@ budget number without them is a number about the machine of the moment:
    first one's own raw JSON lands in the tree.
 4. **The commit crosses as an argument, not an environment variable.** WSL2
    hands only `WSLENV`'s list of Windows variables to the Linux process, so
-   `ZR_BUDGET_COMMIT` exported in PowerShell never arrived and every raw file
+   `OPENROOM_BUDGET_COMMIT` exported in PowerShell never arrived and every raw file
    said `"commit": "unknown"`.
 5. **In a meeting run, the publishers join first.** The subscriber's `wanted`
    list is drawn from the room roster, so a client that joined before the
@@ -1534,7 +1534,7 @@ budget number without them is a number about the machine of the moment:
 6. **The renderer is named by the run, not asserted by the harness.** The default
    here is software (Vulkan → lavapipe); the hardware path is
    `WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`, and the caller names it with
-   `ZR_BUDGET_MACHINE`. The name travels in the probe's `machine` field and the
+   `OPENROOM_BUDGET_MACHINE`. The name travels in the probe's `machine` field and the
    run corroborates it — a hardware run has no `llvmpipe` thread and one
    `/dev/dxg` handle — so a number cannot be quoted under the wrong renderer. A
    label the run cannot corroborate is worse than no label.

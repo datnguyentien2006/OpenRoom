@@ -5,7 +5,7 @@
 ## Context
 
 The session cookie is issued `Secure; HttpOnly; SameSite=Lax`
-(`zoom-http/src/api.rs`, `session_cookie`). `Secure` is unconditional and
+(`openroom-http/src/api.rs`, `session_cookie`). `Secure` is unconditional and
 deliberately so: a cookie that also works over plain HTTP is one request away
 from being sent in clear text.
 
@@ -24,23 +24,23 @@ Phase 1 needs two things at once:
 
 ## Decision
 
-**Terminate TLS in `zoomd`, with a certificate from a local mkcert CA. Dev
+**Terminate TLS in `openroomd`, with a certificate from a local mkcert CA. Dev
 machine only. The CA key and the leaf key never enter the repository.**
 
-- The `[tls]` section of `zoomd.toml` is optional and takes `cert` + `key` PEM
+- The `[tls]` section of `openroomd.toml` is optional and takes `cert` + `key` PEM
   paths. Present → HTTPS + WSS on `http.listen`. Absent → plain HTTP, and if the
-  listen address is not loopback `zoomd` logs a warning that the `Secure` cookie
+  listen address is not loopback `openroomd` logs a warning that the `Secure` cookie
   will not be stored on a non-loopback origin. Missing or mismatched PEM pairs
   fail at startup, not on the first handshake.
 - TLS stack: `rustls` via `axum-server` with the **ring** provider — no openssl,
   no cmake, no `aws-lc-sys` in the build.
 - Certificates are generated **outside the repo**, under
-  `%LOCALAPPDATA%\mkcert\zoomrs\`, with SANs for the WSL eth0 address,
+  `%LOCALAPPDATA%\mkcert\openroom\`, with SANs for the WSL eth0 address,
   `localhost`, `127.0.0.1`, `::1`:
 
   ```
-  mkcert -cert-file "$env:LOCALAPPDATA\mkcert\zoomrs\dev.pem" `
-         -key-file  "$env:LOCALAPPDATA\mkcert\zoomrs\dev-key.pem" `
+  mkcert -cert-file "$env:LOCALAPPDATA\mkcert\openroom\dev.pem" `
+         -key-file  "$env:LOCALAPPDATA\mkcert\openroom\dev-key.pem" `
          172.19.217.76 localhost 127.0.0.1 ::1
   ```
 
@@ -84,7 +84,7 @@ Chrome:
 
 And, measured on the same address over **plain HTTP** (`scripts/e2e.ps1 -Lan`,
 `web/e2e/http-cookie.spec.ts`): register still returns 200, the browser stores no
-`zr_session` cookie at all, and `GET /api/me` is 401 — the failure this ADR
+`or_session` cookie at all, and `GET /api/me` is 401 — the failure this ADR
 exists to remove. Results: `docs/perf/p1-gate.md`.
 
 Not proved / not implemented: HTTP→HTTPS redirect, HSTS headers, OCSP stapling,
@@ -96,7 +96,7 @@ certificates; auth stays cookie + password (Argon2id).
 - Two deployment shapes, one binary: plain HTTP for loopback-only dev, TLS
   whenever anything but loopback must be reached. The mode is visible in the
   config file, not hidden behind a flag.
-- `zoomd` now carries a real TLS stack. Licence surface: rustls/ring are
+- `openroomd` now carries a real TLS stack. Licence surface: rustls/ring are
   ISC/MIT/Apache-2.0 — inside the `deny.toml` allowlist (checked by `cargo
   deny`).
 - The `Secure` cookie stays unconditional. There is no "insecure cookie" switch

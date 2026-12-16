@@ -1,8 +1,8 @@
 {
-  "name": "zoom-rust-web",
+  "name": "openroom-web",
   "private": true,
   "version": "0.1.0",
-  "description": "Zoom Rust — Phase 1 UI shell (TypeScript, native DOM, no framework; see docs/perf/s2-ui.md for why).",
+  "description": "OpenRoom — Phase 1 UI shell (TypeScript, native DOM, no framework; see docs/perf/s2-ui.md for why).",
   "scripts": {
     "typecheck": "npm run build && tsc --noEmit",
     "build": "node scripts/build.mjs",

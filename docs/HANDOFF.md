@@ -14,12 +14,12 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
 
 1. **LAN preparation (done in the repo; applied on this machine 2026-11-23).**
    Option A of [`network/second-device.md`](network/second-device.md): WSL
-   mirrored networking so a phone on the LAN can reach `zoomd`.
+   mirrored networking so a phone on the LAN can reach `openroomd`.
    - `scripts/lan-setup.ps1` — elevated, idempotent, `-WhatIf`. Backs up
      `.wslconfig`, adds `networkingMode=mirrored`, creates two narrow inbound
      rules (TCP 8443, UDP 7000) on **both** the Windows and Hyper-V firewalls
      (Private profile, LocalSubnet; `-AllowPlainHttp` adds TCP 8080), writes a
-     git-ignored `zoomd.local.toml`.
+     git-ignored `openroomd.local.toml`.
    - `scripts/dev-cert.ps1` — re-issues the mkcert dev leaf with the LAN address
      in its SAN. No `-install`, no trust store.
    - `scripts/lan-verify.ps1` — non-elevated: `GET /api/mode` over HTTPS on the
@@ -36,10 +36,10 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
      `[experimental] autoMemoryReclaim=gradual` (no `networkingMode`) and WSL is
      on **NAT** (`eth0` `172.19.217.76/20`). Two things the revert **left**, both
      the operator's to close: the standard firewall store still holds
-     `ZoomRS LAN TCP 8443` and `ZoomRS LAN UDP 7000` (removal needs an elevated
+     `OpenRoom LAN TCP 8443` and `OpenRoom LAN UDP 7000` (removal needs an elevated
      shell; the Hyper-V store is clear), and the dev leaf
-     `%LOCALAPPDATA%\mkcert\zoomrs\dev.pem` still carries `172.20.10.3` in its SAN
-     (a pre-LAN backup exists). `zoomd.local.toml` (git-ignored) still advertises
+     `%LOCALAPPDATA%\mkcert\openroom\dev.pem` still carries `172.20.10.3` in its SAN
+     (a pre-LAN backup exists). `openroomd.local.toml` (git-ignored) still advertises
      `172.20.10.3:7000`.
    - **Gap 1, fixed — `hostAddressLoopback` (2026-11-23).** Mirrored mode alone is
      not enough for a browser **on this machine**. Without `hostAddressLoopback=true`
@@ -123,16 +123,16 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    canceller only; the send path that carries it is still open).** The canceller,
    decided by measurement and recorded in ADR-0030 §"Decision — echo cancellation".
    A
-   pure-Rust NLMS (`crates/zoom-client-media/src/aec.rs`) with a fast-attack
+   pure-Rust NLMS (`crates/openroom-client-media/src/aec.rs`) with a fast-attack
    double-talk detector over the residual floor and a 100 ms hangover **clears
    the directive's bar**: across 50–200 ms, **ERLE 29–33 dB / preservation 27–31
    dB** at noise sd 0.002 and **21–24 / 21–24** at sd 0.005, with the headset-only
    control at 0.0 dB (receipt:
    [`perf/raw/m3-aec-2026-11-23.txt`](perf/raw/m3-aec-2026-11-23.txt); reproduce
-   with `cargo run -p zoom-client-media --example aec_measure`). The candidate is
+   with `cargo run -p openroom-client-media --example aec_measure`). The candidate is
    **experimental and library-side at the time** — the shipped client then wired the
    headset-only `NoCanceller`. Since the Track 1B acceptance (2026-11-27) the
-   default is the pure-Rust AEC3 (`ZR_AEC` unset; `off`/`headset-only` opts back
+   default is the pure-Rust AEC3 (`OPENROOM_AEC` unset; `off`/`headset-only` opts back
    to `NoCanceller` with its dock warning).
    - **No package is requested.** The pure-Rust candidate won, so the Step 1
      conditional apt output (`libwebrtc-audio-processing-dev`, or the autotools
@@ -149,7 +149,7 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
 
 ## What changed in this pass (LAN)
 
-- `http.advertise` accepts one address **or a list** (`zoomd` / `zoom-media`
+- `http.advertise` accepts one address **or a list** (`openroomd` / `openroom-media`
   `spawn_multi`), so a deployment can advertise the LAN IP and `127.0.0.1`.
 - `http.public_base_url` is new and optional; the invitation link (and QR) uses
   it when set, so a page opened on `localhost` still hands out a LAN link.
@@ -187,14 +187,14 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    was **not run on hardware**, and the LAN setup is reverted — re-apply Option A
    first. It is the one step nothing automated covers.
 4. Operator: the live-mic ear round in `docs/audio-listening-checklist.md` (the
-   record-mode section, `ZR_RECORD=1`) — this is what settles the **UNPROVEN
+   record-mode section, `OPENROOM_RECORD=1`) — this is what settles the **UNPROVEN
    3.7×** claim above. *(The audio item is otherwise closed by decision: the
-   default stays; `PULSE_LATENCY_MSEC=60` + `ZR_AUDIO_JITTER=mean` is the optional
+   default stays; `PULSE_LATENCY_MSEC=60` + `OPENROOM_AUDIO_JITTER=mean` is the optional
    low-latency profile.)*
 5. **M3 — GO (operator, 2026-11-23).** Steps 1–3 are done: the codecs, the
    dependencies, the budget, the **echo-canceller measurement**, and the **audio
    send path** (capture → AEC (default AEC3 since the Track 1B acceptance;
-   `ZR_AEC=off`/`headset-only` opts back to `NoCanceller`, `ZR_AEC=nlms` is the
+   `OPENROOM_AEC=off`/`headset-only` opts back to `NoCanceller`, `OPENROOM_AEC=nlms` is the
    adaptive control) → Opus → RTP →
    the publisher, with mute/DTX, host-mute compliance in both modes **and the
    host's strict release route** (`POST /release`, rendered as *Allow {name} to
@@ -212,7 +212,7 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    live play-to-capture delay with `crate::aec::DelayEstimator` — reported per
    minute as `aec_dev_delay_ms` and `aec_est_delay_ms` — passing a settled
    estimate to the canceller. The shipped default is AEC3 (since the Track 1B
-   acceptance, 2026-11-27); `ZR_AEC=off`/`headset-only` opts back to `NoCanceller`,
+   acceptance, 2026-11-27); `OPENROOM_AEC=off`/`headset-only` opts back to `NoCanceller`,
    and the number is **not** `mouth_to_ear_ms`.
    The cancelled-package question is settled (no package).
 6. **Step 4 — video simulcast, keyframe on PLI, the encode-cost governor
@@ -225,13 +225,13 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    drained *after* the microphone's frame each pass, and at most two access units
    per pass (`VIDEO_AUS_PER_PASS`) — audio never waits behind an encode or a
    burst. `-Native` proves it end to end in real Chrome (video decode, the
-   `q`<->`h` switch on a keyframe, camera-off isolation), with `ZR_VIDEO=off` /
-   `ZR_PLI=off` negative controls. The IDR cadence is pinned to the stream start,
+   `q`<->`h` switch on a keyframe, camera-off isolation), with `OPENROOM_VIDEO=off` /
+   `OPENROOM_PLI=off` negative controls. The IDR cadence is pinned to the stream start,
    a two-second intra period and PLI (`scene_change_detect` off, so no unsolicited
-   IDR can be read as a PLI answer), and `ZR_VIDEO_GOVERNOR=off` runs the send
+   IDR can be read as a PLI answer), and `OPENROOM_VIDEO_GOVERNOR=off` runs the send
    ungoverned for a full-cost measurement. Evidence: [`status-ledger.md`](status-ledger.md)
    §"Step 4 — video simulcast…". The Windows native bring-up was carried out on 2026-11-26: the MSVC toolchain
-   built and ran `zoom-desktop.exe`, the WASAPI `audio_device` example and the
+   built and ran `openroom-desktop.exe`, the WASAPI `audio_device` example and the
    Media Foundation `camera_probe` on this host
    ([receipt](perf/raw/windows-native-2026-11-26.txt); `system-changes.md` rows
    15–18 installed it). The operator's manual check — video visible in Chrome, camera

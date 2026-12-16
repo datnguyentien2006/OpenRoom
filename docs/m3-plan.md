@@ -53,7 +53,7 @@ that measurement:
   told a number the hardware is not keeping. The receive path already reports
   `mouth_to_ear_ms` per minute from the jitter target, the mixer and the device
   period, and the device-side lead is a configured value
-  (`ZR_AUDIO_LEAD_MS`), so the send path can query it rather than assume it. The
+  (`OPENROOM_AUDIO_LEAD_MS`), so the send path can query it rather than assume it. The
   50–200 ms sweep above must be run on the *measured* loop delay, and the
   canceller must re-identify it when the jitter target moves, which it does as
   arrival jitter changes.
@@ -155,7 +155,7 @@ YUV conversions live once in `camera.rs` (`planar_yuv420_to_i420`,
 feature, which is the only part of a camera backend this machine can execute.
 
 *(W2-L7, 2026-12-08: a third adapter and an orchestrator join these two — the
-`dlopen`-bound PipeWire client (`crates/zoom-client-media/src/camera_pipewire.rs`,
+`dlopen`-bound PipeWire client (`crates/openroom-client-media/src/camera_pipewire.rs`,
 feature `camera-pipewire`, x86_64 Linux only and off by default) and
 `camera_backend.rs`, which prefers PipeWire and falls back to V4L2. Both are off
 by default, so the default build's graph is unchanged and neither appears in
@@ -165,7 +165,7 @@ here under unit test, so "the only part of a camera backend this machine can
 execute" above is now the YUV conversions **and** that pod code.)*
 
 *(W2-L8, 2026-12-08: the Linux **screen** share joins them in the same shape - a
-`dlopen`-bound PipeWire client (`crates/zoom-client-media/src/screen_pipewire.rs`)
+`dlopen`-bound PipeWire client (`crates/openroom-client-media/src/screen_pipewire.rs`)
 behind a default-off `screen-portal` feature, reached from the XDG Desktop Portal's
 `ScreenCast` session (`screen_portal.rs`) over a hand-rolled D-Bus client
 (`screen_dbus.rs`), with a pure chooser (`screen_backend.rs`). No crate, no
@@ -201,11 +201,11 @@ shown in the meeting dock with a visible "echo cancellation off — use headphon
 warning. Superseded by the Track 1B acceptance: AEC3 is the default since
 2026-11-27.**
 
-- **The candidate** is `crate::aec::Nlms` (`crates/zoom-client-media/src/aec.rs`) —
+- **The candidate** is `crate::aec::Nlms` (`crates/openroom-client-media/src/aec.rs`) —
   an NLMS filter with a **fast-attack double-talk detector** over the residual
   floor, plus a 100 ms hangover, so the near end is never learned into the filter.
   It builds with no system package, which is the directive's "without sudo" half.
-- **The measurement** is `crates/zoom-client-media/examples/aec_measure.rs`. Across
+- **The measurement** is `crates/openroom-client-media/examples/aec_measure.rs`. Across
   the 50–200 ms sweep it reads **ERLE 29–33 dB / preservation 27–31 dB** at noise sd
   0.002, and **21–24 dB / 21–24 dB** at the noisier sd 0.005; the headset-only
   control reads 0.0 dB. Receipt:
@@ -237,12 +237,12 @@ publisher path"*, plus mute/DTX, host-mute compliance in both modes, a visible U
 state, a real-Chrome smoke gate, device robustness and the unsafe inventory. All
 land (`5741360` + this pass).
 
-- **The chain.** `crates/zoom-client-media/src/send.rs` (`SendPath`: capture ring →
+- **The chain.** `crates/openroom-client-media/src/send.rs` (`SendPath`: capture ring →
   echo canceller → `opus-pure` encode → RTP samples) drives `publish.rs`'s `Sender`
   (called `AudioSender` in the desktop crate, where the name distinguishes it from
   the video subscriber) over `str0m`, the same SFU the web client and the receive
   path use. Capture reuses the M2 traits (`AudioCapture`) and the same WSLg input
-  device the drill uses; `ZR_PUBLISH=mic` opens it (`device::CpalCapture`), `tone`
+  device the drill uses; `OPENROOM_PUBLISH=mic` opens it (`device::CpalCapture`), `tone`
   and `speech` are the synthetic sources.
 - **Codec, stated.** `opus-pure` 0.2.3 (BSD-3, **empty `[dependencies]`**, no C, no
   FFI), its **encoder**; conformance is independent of our code — the RFC 8251
@@ -262,7 +262,7 @@ land (`5741360` + this pass).
   and the media loop folds only a **change** into the publisher's `MicPolicy`, so
   **strict** holds a host mute until the **host releases it** and **allow** lets a
   self-unmute spend it (`mic.rs`; the loop that folds the change is
-  `crates/zoom-desktop/src/media.rs`). The strict release is a real route
+  `crates/openroom-desktop/src/media.rs`). The strict release is a real route
   (`POST /api/rooms/{room_id}/release`, the mirror of `/mute`: same permission
   matrix), and it clears only the host flag: the mic stays down and the
   participant unmutes themselves, because the SFU gate follows `mic_muted` and
@@ -280,7 +280,7 @@ land (`5741360` + this pass).
   a strict host mute; a subscribe-only meeting, and a meeting whose media thread has
   stopped, show no control.
 - **The visible warning the directive asks for.** AEC3 is the default since the
-  Track 1B acceptance (2026-11-27); under the explicit `ZR_AEC=off`/`headset-only`
+  Track 1B acceptance (2026-11-27); under the explicit `OPENROOM_AEC=off`/`headset-only`
   opt-out (`NoCanceller`) the dock carries a red *"echo cancellation off — use
   headphones"* line whenever a microphone is live (`screens/meeting.rs`,
   `i18n.rs` `room.echoOff`). It is the directive's *"or adopt a headset-only mode
@@ -290,8 +290,8 @@ land (`5741360` + this pass).
   path, not a script aimed at someone who already listened. The acknowledgement is
   in memory only and is cleared on leave, so the next meeting warns again.
 - **The smoke gate (a real Chrome).** `web/e2e/native-publish.spec.ts`, opt-in as
-  `.\scripts\e2e.ps1 -Native` (`ZR_NATIVE_PUBLISH=1`), starts `zoomd`, a real Chrome
-  and the native client publishing the tone (and, with `ZR_SPEECH_WAV`, a local
+  `.\scripts\e2e.ps1 -Native` (`OPENROOM_NATIVE_PUBLISH=1`), starts `openroomd`, a real Chrome
+  and the native client publishing the tone (and, with `OPENROOM_SPEECH_WAV`, a local
   speech WAV). It asserts, **from Chrome's `getStats`**, that inbound audio from the
   native client has `totalSamplesReceived` and `totalAudioEnergy` growing, no
   concealment storm, and that `packetsReceived` grew across the same window (the
@@ -309,7 +309,7 @@ land (`5741360` + this pass).
   arrival**, not the PCM probe (a headless venue's analyser is silent; see
   [`status-ledger.md`](status-ledger.md) §"The native consent round-trip"). The
   headless guest presses its own control through the
-  measurement-only `ZR_MIC_CONTROL` file driver (`crates/zoom-desktop/src/media.rs`),
+  measurement-only `OPENROOM_MIC_CONTROL` file driver (`crates/openroom-desktop/src/media.rs`),
   which sends the same `ClientMsg::MediaState` the dock's control does.
 - **Device robustness.** `camera_supervisor.rs` runs capture on its own thread with
   a watchdog (`shutdown_timeout`), releases the device on camera-off (the capture is
@@ -320,7 +320,7 @@ land (`5741360` + this pass).
 - **Unsafe inventory.** `docs/rust-inventory.md` §4 holds every `unsafe` block by
   file with its invariant (58 occurrences across seven files: `camera_mf` 30,
   `record` 11, `camera_v4l` 9, `device` 4, `record_sigint` 2, plus one prose use
-  each in `zoom-desktop/camera.rs` and `camera_supervisor.rs`); the v4l2 module
+  each in `openroom-desktop/camera.rs` and `camera_supervisor.rs`); the v4l2 module
   `compile_error!`s off the one architecture whose ABI was measured.
 - **UNVERIFIED, stated.** The AEC is UNVERIFIED on real acoustics and unused by the
   shipped client; the v4l2 adapter has never opened a device, and `camera_mf` has
@@ -333,21 +333,21 @@ land (`5741360` + this pass).
   on both sides but not **together**: the client's message is unit-tested
   (`seat.rs`), the server's allow-mode self-unmute and the host's strict release by
   real ones
-  (`zoom-http/tests/smoke.rs::an_allow_mode_room_lets_the_guest_take_their_mic_back`,
-  `zoom-http/tests/smoke.rs::a_strict_room_and_the_host_release_route_let_the_guest_speak_again`),
+  (`openroom-http/tests/smoke.rs::an_allow_mode_room_lets_the_guest_take_their_mic_back`,
+  `openroom-http/tests/smoke.rs::a_strict_room_and_the_host_release_route_let_the_guest_speak_again`),
   and the web path by `web/e2e/moderation.spec.ts` (mute, self-unmute, and the host
   release). They are now driven **together**: `web/e2e/native-publish.spec.ts` (the
   `-Native` gate) holds a host mute against the **client's own socket** to a real
-  `zoomd` — the native guest is silenced by the host, an allow room restores his
+  `openroomd` — the native guest is silenced by the host, an allow room restores his
   voice only on his own unmute, and a strict room keeps it down through the host's
   release until he unmutes himself. The headless guest presses that control through
-  the measurement-only `ZR_MIC_CONTROL` driver
-  (`crates/zoom-desktop/src/media.rs`), which emits the same `ClientMsg::MediaState`
+  the measurement-only `OPENROOM_MIC_CONTROL` driver
+  (`crates/openroom-desktop/src/media.rs`), which emits the same `ClientMsg::MediaState`
   the dock sends. The ear round's manual step therefore stands for "it *sounds*
   right" on real acoustics (join, have the host mute you, unmute yourself (allow) or
   be released (strict), and be heard again), not for the consent rule itself. The ear
   round's own file output
-  lands outside the repo (`ZR_RECORD_DIR=/tmp/zr-ear-send`) and leaves nothing
+  lands outside the repo (`OPENROOM_RECORD_DIR=/tmp/openroom-ear-send`) and leaves nothing
   running.
 
 ## Step 4 status (2026-11-25) — video simulcast, keyframe on PLI, the encode-cost governor
@@ -371,7 +371,7 @@ in [`status-ledger.md`](status-ledger.md) §"Step 4 — video simulcast…".
   cost on top.
 - **The governor** is the shared budget the directive asks for: it sheds `h`,
   then halves the rate, keeping `q` and audio, and recovers with a longer
-  hysteresis (`governor.rs`). `ZR_VIDEO_GOVERNOR=off` runs the send ungoverned
+  hysteresis (`governor.rs`). `OPENROOM_VIDEO_GOVERNOR=off` runs the send ungoverned
   (both layers every frame), which a measurement run uses to read the full encode
   cost; the water marks are fractions of the frame budget measured on the
   *current* shape, so on a host where `q`-alone costs between the two marks the
@@ -386,8 +386,8 @@ in [`status-ledger.md`](status-ledger.md) §"Step 4 — video simulcast…".
   geometry and not black; the `q`<->`h` switch on a keyframe the publisher
   produced after the SFU's PLI; camera off stops video while audio stays live
   (`capture_overrun`/`rtp_dropped` 0) and on resumes. Negative controls
-  `ZR_VIDEO=off` and `ZR_PLI=off` fail the right assertion. The media-level twin
-  (no browser) is `crates/zoom-client-media/tests/send_video.rs`.
+  `OPENROOM_VIDEO=off` and `OPENROOM_PLI=off` fail the right assertion. The media-level twin
+  (no browser) is `crates/openroom-client-media/tests/send_video.rs`.
 - **Not done here:** the hardware-encoder path — the 2.455 cores is the software
   encoder's cost on this host. (The Windows native port, noted as not done when
   this was written, was carried out on 2026-11-26: the desktop binary and the

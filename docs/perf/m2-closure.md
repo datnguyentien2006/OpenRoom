@@ -11,7 +11,7 @@ and the sources are the files each section names.
 
 > **Amendment — item 3's PASS was WITHDRAWN, and the audio path re-closed.**
 > The operator's own listening test on real hardware (Windows Chrome microphone
-> → `zoomd` in WSL → the native client in WSLg → a real device) heard the voice
+> → `openroomd` in WSL → the native client in WSLg → a real device) heard the voice
 > **five to six minutes late, distorted, choppy and buzzy**, worst on the first
 > syllable after a silence — against a claimed "200 ms per-stream bound". The
 > synthetic device and mixer passed; the *real* path did not. The earlier
@@ -63,14 +63,14 @@ them: a wrong reassembly shows up as a decoder error or a missing frame, and bot
 were zero over 900 frames. If receive had failed, the drill's job is to report
 the failure *name* from the client log, not to re-assert the packet format. The
 spec is `web/e2e/native-interop.spec.ts`, env-gated so the default suite still
-skips it (`ZR_INTEROP=1`), and the audit row is in
+skips it (`OPENROOM_INTEROP=1`), and the audit row is in
 [`../system-changes.md`](../system-changes.md).
 
 ## 2. Real audio through WSLg (item 2)
 
 Packages, the user-level `~/.asoundrc` bridge and the revert are in
 [`../system-changes.md`](../system-changes.md); the device is
-`crates/zoom-client-media/src/device.rs`, behind the default-off `audio-device`
+`crates/openroom-client-media/src/device.rs`, behind the default-off `audio-device`
 feature, and ADR-0026's amendment is the record.
 
 | Measurement (this host, 20 synthetic streams, 10 min) | Value |
@@ -149,7 +149,7 @@ start-up `snd_pcm_avail_delay` errors are explained and handled in
 
 **Measured (real hardware, this tree).** The real run is no longer pending.
 `scripts/audio-latency-real.ps1` drives the same 600 s drill — Windows Chrome
-publishing the marker WAV, `zoomd` in WSL as the SFU, the shipped client playing
+publishing the marker WAV, `openroomd` in WSL as the SFU, the shipped client playing
 through the real cpal device, the sink monitor captured — and both binaries were
 measured: the **pre-fix** client drifts **−760.4 s** over ten minutes (0.69× real
 time, FAIL), the **shipped** client **+0.10 s** with a largest marker step of
@@ -204,7 +204,7 @@ already sat ~3× the observed
 130–138 ms of depth and whole resync cycles against a 47–61 ms target, i.e. the
 bursts are wider than any held depth that fits the 200 ms latency bound. So the
 product default stays (mean target), the p95 floor is kept only as the
-measured-against alternative (`JitterConfig::with_p95_floor`, `ZR_AUDIO_JITTER`),
+measured-against alternative (`JitterConfig::with_p95_floor`, `OPENROOM_AUDIO_JITTER`),
 and the ≤ 2/h audio bound joins the ≤ 0.5 s ear bar as a **native-venue** item on
 this host. Full table and reasoning:
 [`desktop-budgets.md`](desktop-budgets.md) §"The sweep".
@@ -215,8 +215,8 @@ this host. Full table and reasoning:
 [`../system-changes.md`](../system-changes.md) row 3. **PASS** — after one real
 fix, and the fix is the finding.
 
-The first run failed, and not in our code: `zoom-proto` and `zoom-client-core`
-checked clean, but `zoom-client-media` and `zoom-desktop` stopped inside a
+The first run failed, and not in our code: `openroom-proto` and `openroom-client-core`
+checked clean, but `openroom-client-media` and `openroom-desktop` stopped inside a
 *dependency's* build script — `openssl-sys`, reached through str0m's `openssl`
 crypto feature — because it was told to expand OpenSSL headers for the **Linux**
 include path (`-I /usr/include`, from the workspace `.cargo/config.toml`) with
@@ -226,17 +226,17 @@ check said nothing about the client either way.
 
 The fix is the provider, not a build flag. str0m takes its crypto backend as a
 feature, and its **`wincrypto`** backend is Windows-native (CNG), so a Windows
-build needs no OpenSSL headers or DLL at all. `zoom-client-media` now declares
+build needs no OpenSSL headers or DLL at all. `openroom-client-media` now declares
 str0m per target — `openssl` on unix (the provider the server links, ADR-0009/
 0010), `wincrypto` on Windows — and both previously-blocked crates then check
 clean:
 
 | crate | `cargo check --target x86_64-pc-windows-gnu` |
 |---|---|
-| `zoom-proto` | PASS |
-| `zoom-client-core` | PASS |
-| `zoom-client-media` | **PASS** (str0m `wincrypto` v0.3.2) |
-| `zoom-desktop` | **PASS** (the whole iced/wgpu tree) |
+| `openroom-proto` | PASS |
+| `openroom-client-core` | PASS |
+| `openroom-client-media` | **PASS** (str0m `wincrypto` v0.3.2) |
+| `openroom-desktop` | **PASS** (the whole iced/wgpu tree) |
 
 So the client's `cfg(windows)` paths compile. What this is **not**: a run.
 `cargo check` proves the code builds for the target, not that a window opens or
@@ -270,7 +270,7 @@ governor dropped) and `frozen_frames` (pump steps a tile kept a stale picture).
 Before them, `skipped` alone could not tell "the governor acted" from "the
 publisher went quiet": a `Skip` that refuses whole GOPs looks the same as a
 stream that stopped. The governor-to-`Skip` path and both counters are asserted
-deterministically in `crates/zoom-client-media/tests/receive.rs` — a tile driven
+deterministically in `crates/openroom-client-media/tests/receive.rs` — a tile driven
 to `Skip` counts `skipped > 0`, `skipped_gops > 0` and `frozen_frames > 0` while
 the decode report's `video_frames()` does not move — so a forced run shows the
 governor *acted* rather than only that it produced no errors. The archived live

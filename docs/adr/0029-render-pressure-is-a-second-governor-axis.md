@@ -1,10 +1,10 @@
 # ADR-0029 — Render pressure is the governor's second axis
 
 **Status:** accepted (2026-11-20), implemented the same day in
-`crates/zoom-client-media/src/policy.rs` (`RenderPolicy`, `RenderAction`) and
-`crates/zoom-desktop/src/grid.rs` (the per-tile action, the probe's `render`
+`crates/openroom-client-media/src/policy.rs` (`RenderPolicy`, `RenderAction`) and
+`crates/openroom-desktop/src/grid.rs` (the per-tile action, the probe's `render`
 object, the on-screen stat). Pinned by the policy's hysteresis tests, the grid's
-action tests, and the forced-run pin `ZR_RENDER_PIN`.
+action tests, and the forced-run pin `OPENROOM_RENDER_PIN`.
 **Decision owner:** the operator's M2.5 directive ("add render pressure as an
 input: the UI frame time (p95 over a window) and the non-media CPU").
 **Relates to:** [0027](0027-decode-budget-is-the-media-thread.md) (the decode
@@ -59,14 +59,14 @@ own inputs and its own actions:
   redraw rate, fewer tiles).
 - **Let the renderer pick, in iced.** iced has no cross-tile budget and no place
   to put the hysteresis; the decision is policy, and the policy lives in
-  `zoom-client-media` with the decode governor.
+  `openroom-client-media` with the decode governor.
 
 ## Consequences
 
 - **The synthetic grid is pinned off.** `Grid::pin_render_off` holds the level at
   0 on the measurement path, so the M2 frame budget — "does the renderer draw 25
   tiles in a frame" — cannot be met by drawing fewer. A run that sets
-  `ZR_RENDER_PIN` overrides the pin and measures the governor instead. This is
+  `OPENROOM_RENDER_PIN` overrides the pin and measures the governor instead. This is
   the answer to "never relax a budget silently": the budget the grid is judged
   against is the un-degraded one.
 - **A live meeting lets it act**, so a host whose rasteriser cannot keep up sheds
@@ -89,6 +89,6 @@ own inputs and its own actions:
   then dropped; the speaker last), and
   `a_baseline_grid_never_degrades_because_the_budget_must_stay_honest`, which
   feeds 20 s of 60 ms frames to a pinned-off grid and asserts all 25 tiles stay.
-- A forced run (`ZR_RENDER_PIN`, grid screen) shows the level acting; the product
+- A forced run (`OPENROOM_RENDER_PIN`, grid screen) shows the level acting; the product
   path never sets it. See
   [`../perf/desktop-budgets.md`](../perf/desktop-budgets.md#the-render-axis-and-why-the-grid-keeps-it-off).

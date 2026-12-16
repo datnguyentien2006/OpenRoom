@@ -4,7 +4,7 @@
 // The sibling `native-interop.spec.ts` puts the Rust client on the *receiving*
 // end of a Chrome publisher. This is the other direction, and it is the direction
 // Step 3 is about: the send path (capture -> mute -> AEC -> Opus -> RTP ->
-// publisher) leaves `zoom-desktop` and a real browser decodes it. The verdict is
+// publisher) leaves `openroom-desktop` and a real browser decodes it. The verdict is
 // read from Chrome's own `getStats`, never from "the process stayed up":
 //
 //   - `packetsReceived` grows            — RTP is arriving;
@@ -24,20 +24,20 @@
 //     a host mute silences the far end; in an allow room only the guest's own
 //     unmute brings his voice back; in a strict room the host's release leaves
 //     him muted until he unmutes himself. The headless guest presses its own mic
-//     control through `ZR_MIC_CONTROL`, the same `MediaState` the dock sends;
-//   - the SHARE START path (SH13), driven through `ZR_SCREEN_CONTROL`: the
+//     control through `OPENROOM_MIC_CONTROL`, the same `MediaState` the dock sends;
+//   - the SHARE START path (SH13), driven through `OPENROOM_SCREEN_CONTROL`: the
 //     native client claims the room's presenter slot, a `Screen`-tagged stream
 //     reaches Chrome and decodes into a `tile-remote-screen-...`, and a stop
 //     releases the slot and ends the stream.
 //
 // Opt-in, like the interop drill, so the default browser gate is unchanged:
 //
-//   $env:ZR_NATIVE_PUBLISH='1'; .\scripts\e2e.ps1 -Native
+//   $env:OPENROOM_NATIVE_PUBLISH='1'; .\scripts\e2e.ps1 -Native
 //
-// The tone is `ZR_PUBLISH=tone` (a generated 440 Hz sine). A speech replay is the
-// same path with `ZR_PUBLISH=speech` and `ZR_PUBLISH_WAV=<local WAV>`; that file
+// The tone is `OPENROOM_PUBLISH=tone` (a generated 440 Hz sine). A speech replay is the
+// same path with `OPENROOM_PUBLISH=speech` and `OPENROOM_PUBLISH_WAV=<local WAV>`; that file
 // is never committed, and this spec only runs the speech half when
-// `ZR_SPEECH_WAV` is set. The consent half's window is `ZR_NATIVE_CONSENT_WINDOW`
+// `OPENROOM_SPEECH_WAV` is set. The consent half's window is `OPENROOM_NATIVE_CONSENT_WINDOW`
 // (default 90 s), long enough for the mute / release / unmute round-trip.
 
 import { test, expect } from "@playwright/test";
@@ -47,14 +47,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as h from "./helpers";
 
-const DISTRO = process.env.ZR_WSL_DISTRO ?? "Ubuntu-24.04";
+const ROOT_WSL = (() => {
+  const w = path.resolve(process.cwd(), "..").replace(/\\/g, "/");
+  const m = w.match(/^([A-Za-z]):\/(.*)$/);
+  return m ? "/mnt/" + m[1].toLowerCase() + "/" + m[2] : w;
+})();
+const DISTRO = process.env.OPENROOM_WSL_DISTRO ?? "Ubuntu-24.04";
 const CLIENT =
-  process.env.ZR_DESKTOP_BIN ?? "/home/usertiendat/zoomrs-target/release/zoom-desktop";
-const WINDOW_S = Number(process.env.ZR_NATIVE_WINDOW ?? "20");
+  process.env.OPENROOM_DESKTOP_BIN ?? "/home/usertiendat/openroom-target/release/openroom-desktop";
+const WINDOW_S = Number(process.env.OPENROOM_NATIVE_WINDOW ?? "20");
 // The consent round-trip drives the guest through a host mute, a host release
 // (strict) and the guest's own unmute, so the client has to outlive the tone
 // test's short window. Its own budget run exits after this many seconds.
-const CONSENT_WINDOW_S = Number(process.env.ZR_NATIVE_CONSENT_WINDOW ?? "90");
+const CONSENT_WINDOW_S = Number(process.env.OPENROOM_NATIVE_CONSENT_WINDOW ?? "90");
 const SAMPLES_PER_SEC = 48_000;
 
 function toWsl(p: string): string {
@@ -204,13 +209,13 @@ async function packetsArriving(page: import("@playwright/test").Page, ms = 1200)
 /** Press the native guest's own mic control: write the verb to its file in WSL.
  *
  *  The product does not read this file; the media loop only polls it when
- *  `ZR_MIC_CONTROL` is set (the measurement driver). On the wire it is exactly
+ *  `OPENROOM_MIC_CONTROL` is set (the measurement driver). On the wire it is exactly
  *  the participant's own unmute — the same `ClientMsg::MediaState` the dock's
  *  control sends. */
 /** Press one of the native guest's own controls through its file driver.
  *
- *  `mic` is `ZR_MIC_CONTROL`, `cam` is `ZR_CAMERA_CONTROL` and the share is
- *  `ZR_SCREEN_CONTROL` (`start`/`stop`). All three are measurement-only: the
+ *  `mic` is `OPENROOM_MIC_CONTROL`, `cam` is `OPENROOM_CAMERA_CONTROL` and the share is
+ *  `OPENROOM_SCREEN_CONTROL` (`start`/`stop`). All three are measurement-only: the
  *  product polls nothing with the variable unset, and on the wire each is the
  *  same client command the dock's own control sends. */
 function writeCtl(
@@ -237,7 +242,7 @@ async function openPeople(page: import("@playwright/test").Page): Promise<void> 
  *  `micCtl` (a path inside WSL) arms the measurement-only driver the consent
  *  round-trip uses: the media loop reads that file and applies its verb as the
  *  participant's own mic choice, which is how a headless native guest presses
- *  its own mic control (see `ZR_MIC_CONTROL` in crates/zoom-desktop). */
+ *  its own mic control (see `OPENROOM_MIC_CONTROL` in crates/openroom-desktop). */
 function spawnPublisher(
   room: string,
   name: string,
@@ -254,30 +259,30 @@ function spawnPublisher(
   // shell only, while `A=1 exec bin` puts A in the client's environment, which is
   // where the client reads it.
   const vars = [
-    `ZR_SERVER='${process.env.ZR_BASE_URL ?? "http://localhost:8080"}'`,
-    `ZR_ROOM='${room}'`,
-    `ZR_NAME='${name}'`,
-    `ZR_PUBLISH='${mode}'`,
-    wav ? `ZR_PUBLISH_WAV='${toWsl(wav)}'` : "",
-    micCtl ? `ZR_MIC_CONTROL='${micCtl}'` : "",
+    `OPENROOM_SERVER='${process.env.OPENROOM_BASE_URL ?? "http://localhost:8080"}'`,
+    `OPENROOM_ROOM='${room}'`,
+    `OPENROOM_NAME='${name}'`,
+    `OPENROOM_PUBLISH='${mode}'`,
+    wav ? `OPENROOM_PUBLISH_WAV='${toWsl(wav)}'` : "",
+    micCtl ? `OPENROOM_MIC_CONTROL='${micCtl}'` : "",
     ...Object.entries(extra ?? {}).map(([k, v]) => `${k}='${v}'`),
     // The video negative controls are switched at the spec's own environment, so
     // one PowerShell variable disables the path on the client too.
-    process.env.ZR_VIDEO ? `ZR_VIDEO='${process.env.ZR_VIDEO}'` : "",
-    process.env.ZR_PLI ? `ZR_PLI='${process.env.ZR_PLI}'` : "",
-    `ZR_BUDGET_COMMIT='native-publish'`,
-    `ZR_BUDGET_MACHINE='wsl2-lavapipe'`,
-    `ZR_BUDGET_PROBE='${toWsl(probe)}'`,
-    `ZR_BUDGET_SCREEN='meeting'`,
-    `ZR_BUDGET_SECONDS='${windowS}'`,
+    process.env.OPENROOM_VIDEO ? `OPENROOM_VIDEO='${process.env.OPENROOM_VIDEO}'` : "",
+    process.env.OPENROOM_PLI ? `OPENROOM_PLI='${process.env.OPENROOM_PLI}'` : "",
+    `OPENROOM_BUDGET_COMMIT='native-publish'`,
+    `OPENROOM_BUDGET_MACHINE='wsl2-lavapipe'`,
+    `OPENROOM_BUDGET_PROBE='${toWsl(probe)}'`,
+    `OPENROOM_BUDGET_SCREEN='meeting'`,
+    `OPENROOM_BUDGET_SECONDS='${windowS}'`,
     `WGPU_BACKEND='vulkan'`,
   ]
     .filter(Boolean)
     .join(" ");
   const script = [
     `export PATH="$HOME/.cargo/bin:$PATH"`,
-    `cd /mnt/c/Zoom-Rust || exit 1`,
-    `${vars} exec '${CLIENT}' > /tmp/zr-native-publish.log 2>&1`,
+    `cd ${ROOT_WSL} || exit 1`,
+    `${vars} exec '${CLIENT}' > /tmp/openroom-native-publish.log 2>&1`,
   ].join("; ");
   const child = spawn("wsl", ["-d", DISTRO, "--", "bash", "-lc", script], { stdio: "ignore" });
   return { child, probe };
@@ -287,8 +292,8 @@ test("a real Chrome decodes the native client's published audio through the SFU"
   browser,
 }) => {
   test.skip(
-    !process.env.ZR_NATIVE_PUBLISH,
-    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+    !process.env.OPENROOM_NATIVE_PUBLISH,
+    "opt-in Native gate (set OPENROOM_NATIVE_PUBLISH=1); needs the WSL desktop client and openroomd",
   );
   const ctx = await browser.newContext();
   const alice = await ctx.newPage();
@@ -400,7 +405,7 @@ test("a real Chrome decodes the native client's published audio through the SFU"
     }
   } finally {
     if (native && native.exitCode === null) {
-      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/openroom-desktop"]);
       native.kill();
     }
     await ctx.close();
@@ -411,8 +416,8 @@ test("a real Chrome decodes the native client's replayed speech through the SFU"
   browser,
 }) => {
   test.skip(
-    !process.env.ZR_NATIVE_PUBLISH || !process.env.ZR_SPEECH_WAV,
-    "speech replay needs ZR_NATIVE_PUBLISH=1 and ZR_SPEECH_WAV=<local WAV>",
+    !process.env.OPENROOM_NATIVE_PUBLISH || !process.env.OPENROOM_SPEECH_WAV,
+    "speech replay needs OPENROOM_NATIVE_PUBLISH=1 and OPENROOM_SPEECH_WAV=<local WAV>",
   );
   const ctx = await browser.newContext();
   const alice = await ctx.newPage();
@@ -422,7 +427,7 @@ test("a real Chrome decodes the native client's replayed speech through the SFU"
   try {
     await h.signIn(alice, `e2espeech${Date.now().toString(36)}`);
     const room = await h.createRoom(alice);
-    const { child } = spawnPublisher(room, name, "speech", process.env.ZR_SPEECH_WAV);
+    const { child } = spawnPublisher(room, name, "speech", process.env.OPENROOM_SPEECH_WAV);
     native = child;
     native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
 
@@ -448,7 +453,7 @@ test("a real Chrome decodes the native client's replayed speech through the SFU"
     ).toBeLessThan(0.25);
   } finally {
     if (native && native.exitCode === null) {
-      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/openroom-desktop"]);
       native.kill();
     }
     await ctx.close();
@@ -459,9 +464,9 @@ test("a real Chrome decodes the native client's replayed speech through the SFU"
 //
 // The two tests above prove the native publisher's audio reaches Chrome. These
 // prove the rule that audio must obey, on the client's own socket against a real
-// `zoomd`: a host may silence someone, never speak for them. The guest here is
+// `openroomd`: a host may silence someone, never speak for them. The guest here is
 // the native client, headless, so it presses its own mic control by writing a
-// file the measurement driver polls (`ZR_MIC_CONTROL`) — the same
+// file the measurement driver polls (`OPENROOM_MIC_CONTROL`) — the same
 // `ClientMsg::MediaState` the dock's control sends, not a test-only wire.
 //
 // Each case is built so a specific regression turns it red:
@@ -484,7 +489,7 @@ const GATED_PACKETS = 3; // growth at or below this means "the gate holds"
 /** A native guest's name and control file for a consent room. */
 function consentGuest(mode: "allow" | "strict") {
   const name = `Native${mode === "allow" ? "Allow" : "Strict"}${Date.now().toString(36)}`;
-  const micCtl = `/tmp/zr-mic-ctl-${Date.now().toString(36)}`;
+  const micCtl = `/tmp/openroom-mic-ctl-${Date.now().toString(36)}`;
   return { name, micCtl };
 }
 
@@ -492,8 +497,8 @@ test("an allow-mode room: only the native guest's own unmute brings his voice ba
   browser,
 }) => {
   test.skip(
-    !process.env.ZR_NATIVE_PUBLISH,
-    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+    !process.env.OPENROOM_NATIVE_PUBLISH,
+    "opt-in Native gate (set OPENROOM_NATIVE_PUBLISH=1); needs the WSL desktop client and openroomd",
   );
   const { name, micCtl } = consentGuest("allow");
   const ctx = await browser.newContext();
@@ -560,7 +565,7 @@ test("an allow-mode room: only the native guest's own unmute brings his voice ba
     console.log("allow: the guest unmuted himself; the tone is back");
   } finally {
     if (native && native.exitCode === null) {
-      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/openroom-desktop"]);
       native.kill();
     }
     spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${micCtl}`]);
@@ -572,8 +577,8 @@ test("a strict-mode room: the host's release leaves the guest muted until he unm
   browser,
 }) => {
   test.skip(
-    !process.env.ZR_NATIVE_PUBLISH,
-    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+    !process.env.OPENROOM_NATIVE_PUBLISH,
+    "opt-in Native gate (set OPENROOM_NATIVE_PUBLISH=1); needs the WSL desktop client and openroomd",
   );
   const { name, micCtl } = consentGuest("strict");
   const ctx = await browser.newContext();
@@ -658,7 +663,7 @@ test("a strict-mode room: the host's release leaves the guest muted until he unm
     console.log("strict: the guest unmuted himself; the tone is back");
   } finally {
     if (native && native.exitCode === null) {
-      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/openroom-desktop"]);
       native.kill();
     }
     spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${micCtl}`]);
@@ -672,7 +677,7 @@ test("a strict-mode room: the host's release leaves the guest muted until he unm
 // its VIDEO does, and that the Step 4 mechanisms are real end to end:
 //
 //   - two H.264 simulcast layers, `q` 320x180 and `h` 640x360, offered with the
-//     rids `zoomd`'s layer policy parses: Chrome's own inbound-rtp video stats
+//     rids `openroomd`'s layer policy parses: Chrome's own inbound-rtp video stats
 //     report `framesDecoded` growing, the decoded width/height is one of those
 //     two geometries, and the `<video>` element's pixels are a picture (not a
 //     black or flat surface) — counters alone cannot say that;
@@ -684,21 +689,21 @@ test("a strict-mode room: the host's release leaves the guest muted until he unm
 //     (`totalSamplesReceived` keeps growing over the same window), and camera on
 //     resumes the video.
 //
-// Camera source: `ZR_CAMERA=synthetic` (a frame counter with no device), because
+// Camera source: `OPENROOM_CAMERA=synthetic` (a frame counter with no device), because
 // this WSL venue has no webcam. The supervisor, the encoder, the queue, the
 // session and the SFU are the product's; only the pixels are generated. The
-// camera toggle is `ZR_CAMERA_CONTROL`, the measurement driver that sends the
+// camera toggle is `OPENROOM_CAMERA_CONTROL`, the measurement driver that sends the
 // same command the dock's camera button does.
 //
 // Negative controls, neither of which needs a code change:
 //
-//   ZR_VIDEO=off   the publisher offers no video m-line at all. The positive
+//   OPENROOM_VIDEO=off   the publisher offers no video m-line at all. The positive
 //                  assertions below then fail (no track, no frames, no picture),
 //                  which is what makes them a measurement of video rather than of
-//                  a browser that stays green. `ZR_NATIVE_VIDEO_NEGATIVE=1`
+//                  a browser that stays green. `OPENROOM_NATIVE_VIDEO_NEGATIVE=1`
 //                  inverts this spec into that expectation so the control itself
 //                  has a passing form.
-//   ZR_PLI=off     the keyframe mask fills but no IDR is forced from it, so no
+//   OPENROOM_PLI=off     the keyframe mask fills but no IDR is forced from it, so no
 //                  IDR is attributable to a request; the switch spec's PLI
 //                  assertion (`pli_keyframes` grew) then fails, even though the
 //                  switch itself still completes on the periodic 2 s GOP.
@@ -819,7 +824,7 @@ async function readVideoLog(): Promise<{
   maxMs: number;
 } | null> {
   const out =
-    spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", "tail -n 600 /tmp/zr-native-publish.log"], {
+    spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", "tail -n 600 /tmp/openroom-native-publish.log"], {
       encoding: "utf8",
     }).stdout ?? "";
   // Only the periodic stats lines carry the PLI counters (the start/stop lines
@@ -846,10 +851,10 @@ test("a real Chrome decodes the native client's published video through the SFU"
   browser,
 }) => {
   test.skip(
-    !process.env.ZR_NATIVE_PUBLISH,
-    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+    !process.env.OPENROOM_NATIVE_PUBLISH,
+    "opt-in Native gate (set OPENROOM_NATIVE_PUBLISH=1); needs the WSL desktop client and openroomd",
   );
-  const negative = !!process.env.ZR_NATIVE_VIDEO_NEGATIVE;
+  const negative = !!process.env.OPENROOM_NATIVE_VIDEO_NEGATIVE;
   const ctx = await browser.newContext();
   const alice = await ctx.newPage();
   const name = `NativeVideo${Date.now().toString(36)}`;
@@ -859,7 +864,7 @@ test("a real Chrome decodes the native client's published video through the SFU"
     await h.signIn(alice, `e2evideo${Date.now().toString(36)}`);
     const room = await h.createRoom(alice);
     const { child } = spawnPublisher(room, name, "tone", undefined, undefined, WINDOW_S, {
-      ZR_CAMERA: "synthetic",
+      OPENROOM_CAMERA: "synthetic",
     });
     native = child;
     native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
@@ -886,8 +891,8 @@ test("a real Chrome decodes the native client's published video through the SFU"
       // m-line with nothing behind it is still "no video". (Chrome also reports
       // an inbound video stream for its own send transceiver, so the track count
       // is logged, not asserted.)
-      expect(v.frames, "no decoded frames with ZR_VIDEO=off").toBe(0);
-      expect(pic.ok, "no picture with ZR_VIDEO=off").toBe(false);
+      expect(v.frames, "no decoded frames with OPENROOM_VIDEO=off").toBe(0);
+      expect(pic.ok, "no picture with OPENROOM_VIDEO=off").toBe(false);
       return;
     }
 
@@ -950,7 +955,7 @@ test("a real Chrome decodes the native client's published video through the SFU"
     expect(sfu.keyframe_requests, "the SFU issued a keyframe request").toBeGreaterThan(0);
   } finally {
     if (native && native.exitCode === null) {
-      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/openroom-desktop"]);
       native.kill();
     }
     await ctx.close();
@@ -959,12 +964,12 @@ test("a real Chrome decodes the native client's published video through the SFU"
 
 test("the host's layer switch moves Chrome between q and h, on a keyframe", async ({ browser }) => {
   test.skip(
-    !process.env.ZR_NATIVE_PUBLISH,
-    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+    !process.env.OPENROOM_NATIVE_PUBLISH,
+    "opt-in Native gate (set OPENROOM_NATIVE_PUBLISH=1); needs the WSL desktop client and openroomd",
   );
   test.skip(
-    !!process.env.ZR_NATIVE_VIDEO_NEGATIVE,
-    "opt-in: set ZR_NATIVE_VIDEO_NEGATIVE only for the negative-control run, which owns the decode probe",
+    !!process.env.OPENROOM_NATIVE_VIDEO_NEGATIVE,
+    "opt-in: set OPENROOM_NATIVE_VIDEO_NEGATIVE only for the negative-control run, which owns the decode probe",
   );
   const ctx = await browser.newContext();
   const alice = await ctx.newPage();
@@ -976,7 +981,7 @@ test("the host's layer switch moves Chrome between q and h, on a keyframe", asyn
     await h.signIn(alice, aliceName);
     const room = await h.createRoom(alice);
     const { child } = spawnPublisher(room, name, "tone", undefined, undefined, WINDOW_S, {
-      ZR_CAMERA: "synthetic",
+      OPENROOM_CAMERA: "synthetic",
     });
     native = child;
     native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
@@ -1114,7 +1119,7 @@ test("the host's layer switch moves Chrome between q and h, on a keyframe", asyn
     );
   } finally {
     if (native && native.exitCode === null) {
-      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/openroom-desktop"]);
       native.kill();
     }
     await ctx.close();
@@ -1125,25 +1130,25 @@ test("camera off stops the video while the audio keeps flowing, and on resumes i
   browser,
 }) => {
   test.skip(
-    !process.env.ZR_NATIVE_PUBLISH,
-    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+    !process.env.OPENROOM_NATIVE_PUBLISH,
+    "opt-in Native gate (set OPENROOM_NATIVE_PUBLISH=1); needs the WSL desktop client and openroomd",
   );
   test.skip(
-    !!process.env.ZR_NATIVE_VIDEO_NEGATIVE,
-    "opt-in: set ZR_NATIVE_VIDEO_NEGATIVE only for the negative-control run, which owns the decode probe",
+    !!process.env.OPENROOM_NATIVE_VIDEO_NEGATIVE,
+    "opt-in: set OPENROOM_NATIVE_VIDEO_NEGATIVE only for the negative-control run, which owns the decode probe",
   );
   const ctx = await browser.newContext();
   const alice = await ctx.newPage();
   const name = `NativeCam${Date.now().toString(36)}`;
-  const camCtl = `/tmp/zr-cam-ctl-${Date.now().toString(36)}`;
+  const camCtl = `/tmp/openroom-cam-ctl-${Date.now().toString(36)}`;
   let native: ReturnType<typeof spawn> | undefined;
 
   try {
     await h.signIn(alice, `e2ecam${Date.now().toString(36)}`);
     const room = await h.createRoom(alice);
     const { child } = spawnPublisher(room, name, "tone", undefined, undefined, WINDOW_S + 20, {
-      ZR_CAMERA: "synthetic",
-      ZR_CAMERA_CONTROL: camCtl,
+      OPENROOM_CAMERA: "synthetic",
+      OPENROOM_CAMERA_CONTROL: camCtl,
     });
     native = child;
     native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
@@ -1188,7 +1193,7 @@ test("camera off stops the video while the audio keeps flowing, and on resumes i
     // The publisher's own log must agree the camera went Off, not Lost.
     const logA = spawnSync(
       "wsl",
-      ["-d", DISTRO, "--", "bash", "-lc", "tail -n 400 /tmp/zr-native-publish.log"],
+      ["-d", DISTRO, "--", "bash", "-lc", "tail -n 400 /tmp/openroom-native-publish.log"],
       { encoding: "utf8" },
     ).stdout;
     expect(logA, "the camera reported a clean Off state").toMatch(
@@ -1211,13 +1216,13 @@ test("camera off stops the video while the audio keeps flowing, and on resumes i
     // the send thread is joined on the way out, so the line is on disk before
     // the process ends. The counters are cumulative, so a zero here covers the
     // whole camera off -> on cycle.
-    spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-INT", "-f", "release/zoom-desktop"]);
+    spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-INT", "-f", "release/openroom-desktop"]);
     const finalAudio = await h.poll(
       async () => {
         const out =
           spawnSync(
             "wsl",
-            ["-d", DISTRO, "--", "bash", "-lc", "tail -n 200 /tmp/zr-native-publish.log"],
+            ["-d", DISTRO, "--", "bash", "-lc", "tail -n 200 /tmp/openroom-native-publish.log"],
             { encoding: "utf8" },
           ).stdout ?? "";
         const lines = out.split("\n").filter((l) => l.includes("audio send"));
@@ -1240,7 +1245,7 @@ test("camera off stops the video while the audio keeps flowing, and on resumes i
     expect(field("encode_errors"), "the Opus encoder reported no error").toBe(0);
   } finally {
     if (native && native.exitCode === null) {
-      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/openroom-desktop"]);
       native.kill();
     }
     spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${camCtl}`]);
@@ -1252,21 +1257,21 @@ test("a real Chrome decodes the native client's shared screen through the SFU", 
   browser,
 }) => {
   test.skip(
-    !process.env.ZR_NATIVE_PUBLISH,
-    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+    !process.env.OPENROOM_NATIVE_PUBLISH,
+    "opt-in Native gate (set OPENROOM_NATIVE_PUBLISH=1); needs the WSL desktop client and openroomd",
   );
   const ctx = await browser.newContext();
   const alice = await ctx.newPage();
   const name = `NativeScreen${Date.now().toString(36)}`;
-  const screenCtl = `/tmp/zr-screen-ctl-${Date.now().toString(36)}`;
+  const screenCtl = `/tmp/openroom-screen-ctl-${Date.now().toString(36)}`;
   let native: ReturnType<typeof spawn> | undefined;
 
   try {
     await h.signIn(alice, `e2escreen${Date.now().toString(36)}`);
     const room = await h.createRoom(alice);
     const { child } = spawnPublisher(room, name, "tone", undefined, undefined, WINDOW_S + 30, {
-      ZR_SCREEN: "synthetic",
-      ZR_SCREEN_CONTROL: screenCtl,
+      OPENROOM_SCREEN: "synthetic",
+      OPENROOM_SCREEN_CONTROL: screenCtl,
     });
     native = child;
     native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
@@ -1350,7 +1355,7 @@ test("a real Chrome decodes the native client's shared screen through the SFU", 
     console.log("the share stopped and the floor was released");
   } finally {
     if (native && native.exitCode === null) {
-      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/openroom-desktop"]);
       native.kill();
     }
     spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${screenCtl}`]);

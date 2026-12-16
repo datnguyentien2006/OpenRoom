@@ -3,15 +3,15 @@
 // Connection = attach: the socket presents the credential the join endpoint
 // minted as a subprotocol name. A browser WebSocket cannot set headers, and a
 // token in a query string would land in every log and `Referer`; the protocol
-// list is the only header a browser will write. The family name `zr.v1` is
+// list is the only header a browser will write. The family name `or.v1` is
 // offered first so the handshake stays valid, and the server answers with it â€”
 // it never echoes the credential back.
 
 /** The protocol family this client speaks; the server selects it. */
-const PROTOCOL = "zr.v1";
+const PROTOCOL = "or.v1";
 
 /** How the credential is spelled inside the protocol list. */
-const TOKEN_PREFIX = "zr.auth.";
+const TOKEN_PREFIX = "or.auth.";
 
 export type RosterEntry = {
   participant_id: string;

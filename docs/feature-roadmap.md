@@ -1,4 +1,4 @@
-# Feature roadmap — the canonical Zoom-Rust feature set, synced to `1b762cc`
+# Feature roadmap — the canonical OpenRoom feature set, synced to `1b762cc`
 
 This is the operator's roadmap for the product, written down once so later
 rounds can plan against it instead of reconstructing it from the ledger. It is
@@ -15,35 +15,35 @@ in the UI and deliberately inert; **planned** — nothing in the tree yet.
 
 | Capability | Surface | Anchor |
 |---|---|---|
-| Accountless rooms with a host-chosen ID + optional passcode | Web + server | [ADR-0019](adr/0019-anonymous-identity-and-host-chosen-ids.md); `crates/zoomd/src/main.rs` |
+| Accountless rooms with a host-chosen ID + optional passcode | Web + server | [ADR-0019](adr/0019-anonymous-identity-and-host-chosen-ids.md); `crates/openroomd/src/main.rs` |
 | Auto QR code + copy ID / passcode / invite link | Web | `web/src/qr.ts`, `web/src/invite-link.ts`, `web/src/screens/share.ts` |
 | Join by ID + passcode / link / QR | Web | `web/src/screens/welcome.ts` |
 | Custom Unicode display name, duplicates allowed | Web + server | [ADR-0019](adr/0019-anonymous-identity-and-host-chosen-ids.md) |
-| Configurable capacity (~20 default, 100 large tier) | Server | [ADR-0015](adr/0015-meeting-capacity-fixed-at-creation.md), [ADR-0020](adr/0020-deployment-limits.md), `zoomd.toml.example` |
-| Unlimited meetings, or an optional 30-hour limit with warning + auto-end | Server | [ADR-0020](adr/0020-deployment-limits.md); `crates/zoomd/src/main.rs` |
+| Configurable capacity (~20 default, 100 large tier) | Server | [ADR-0015](adr/0015-meeting-capacity-fixed-at-creation.md), [ADR-0020](adr/0020-deployment-limits.md), `openroomd.toml.example` |
+| Unlimited meetings, or an optional 30-hour limit with warning + auto-end | Server | [ADR-0020](adr/0020-deployment-limits.md); `crates/openroomd/src/main.rs` |
 | Server-synced meeting clock | Web + server | `web/src/screens/room.ts` |
-| Idle room auto-close, ID release, room and join rate limits | Server | `crates/zoomd/src/main.rs` |
+| Idle room auto-close, ID release, room and join rate limits | Server | `crates/openroomd/src/main.rs` |
 | Real-time H.264 + Opus over DTLS-SRTP | Both | [ADR-0009](adr/0009-media-codec.md), [ADR-0025](adr/0025-opus-in-rust-not-libopus.md) |
-| 2-layer simulcast with per-receiver quality selection | SFU + desktop | `crates/zoom-client-media/src/simulcast.rs`; `docs/perf/s5-simulcast.md` |
-| Mic / camera toggle — Web, and a **real MF webcam on Windows Native** as of `1b762cc` | Both | `crates/zoom-desktop/src/camera.rs`, `crates/zoom-client-media/src/camera_mf.rs` |
+| 2-layer simulcast with per-receiver quality selection | SFU + desktop | `crates/openroom-client-media/src/simulcast.rs`; `docs/perf/s5-simulcast.md` |
+| Mic / camera toggle — Web, and a **real MF webcam on Windows Native** as of `1b762cc` | Both | `crates/openroom-desktop/src/camera.rs`, `crates/openroom-client-media/src/camera_mf.rs` |
 | Gallery grid + speaker mode | Web | `web/src/screens/room.ts` |
 | Pre-join device preview & selection | Web | `web/src/screens/prejoin.ts`, `web/src/devices.ts` |
-| Light/dark theme + EN/VI i18n | Web + desktop | `web/src/theme.ts`, `web/src/catalog.en.ts`, `crates/zoom-desktop/src/i18n.rs` |
+| Light/dark theme + EN/VI i18n | Web + desktop | `web/src/theme.ts`, `web/src/catalog.en.ts`, `crates/openroom-desktop/src/i18n.rs` |
 | Participant roster with host / co-host / guest roles | Web + server | `web/src/screens/room.ts` |
 | Host controls: mute, kick/remove, lock/unlock, transfer host, promote/revoke co-host | Web + server | [ADR-0018](adr/0018-host-mute-mode.md); `web/src/screens/room.ts` |
 | Room mute modes (`allow` vs `strict`) | Web + server | [ADR-0018](adr/0018-host-mute-mode.md) |
 | Kicked-user block + host re-admit | Web + server | [ADR-0017](adr/0017-removed-member-rejoin.md) |
-| Automatic quality downgrade on a weak machine | Desktop | `crates/zoom-client-media/src/governor.rs` |
-| Headset-only warning while AEC is off | Desktop | [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md); `crates/zoom-desktop/src/app.rs` |
-| Noise suppression on the desktop send path (RNNoise, `ZR_NS`) | Desktop | `crates/zoom-client-media/src/ns.rs`; receipt [`perf/raw/windows-native-audio-ns-2026-11-27.txt`](perf/raw/windows-native-audio-ns-2026-11-27.txt) |
-| Echo cancellation **on by default** (pure-Rust AEC3, `ZR_AEC=aec3`) | Desktop | [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md); `crates/zoom-client-media/src/aec3.rs`; receipt [`perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](perf/raw/track1b-aec3-ear-check-2026-11-27.txt) |
+| Automatic quality downgrade on a weak machine | Desktop | `crates/openroom-client-media/src/governor.rs` |
+| Headset-only warning while AEC is off | Desktop | [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md); `crates/openroom-desktop/src/app.rs` |
+| Noise suppression on the desktop send path (RNNoise, `OPENROOM_NS`) | Desktop | `crates/openroom-client-media/src/ns.rs`; receipt [`perf/raw/windows-native-audio-ns-2026-11-27.txt`](perf/raw/windows-native-audio-ns-2026-11-27.txt) |
+| Echo cancellation **on by default** (pure-Rust AEC3, `OPENROOM_AEC=aec3`) | Desktop | [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md); `crates/openroom-client-media/src/aec3.rs`; receipt [`perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](perf/raw/track1b-aec3-ear-check-2026-11-27.txt) |
 
 The operator's list also has **end meeting**. At `1b762cc` that is a
 server capability only, not a wired control: the host-only `RoomService::end`
-exists (`crates/zoom-app/src/rooms.rs`) and the domain records `EndReason::Host`
-(`crates/zoom-domain/src/room.rs`), but no HTTP route or UI button reaches it —
+exists (`crates/openroom-app/src/rooms.rs`) and the domain records `EndReason::Host`
+(`crates/openroom-domain/src/room.rs`), but no HTTP route or UI button reaches it —
 the shipped routes are lock, mute, release, remove, allow-back, host and co-host
-(`crates/zoom-http/src/api.rs`). A meeting today ends by the server deadline or by
+(`crates/openroom-http/src/api.rs`). A meeting today ends by the server deadline or by
 the idle timeout once it empties; wiring the button is Track 2.
 
 ## 2. UI present, not wired yet
@@ -70,33 +70,33 @@ now in every desktop send path:
 
 - **Noise suppression** for the 90–100 % headphone-volume hiss, via the pure-Rust
   RNNoise port `nnnoiseless` 0.5.2 (BSD-3, 48 kHz / 480-sample frames, no C, no
-  `build.rs`, no system package) behind `crates/zoom-client-media/src/ns.rs`.
-  It runs **after** AEC and **before** the recorder tap and encoder; `ZR_NS`
+  `build.rs`, no system package) behind `crates/openroom-client-media/src/ns.rs`.
+  It runs **after** AEC and **before** the recorder tap and encoder; `OPENROOM_NS`
   selects it (`rnnoise` by default, `off`/`none` as the A/B control). On the real
   microphone it dropped the noise floor 18 dB in the first 500 ms and 43 dB in
   the loudest 100 ms window at **702.7 µs per 20 ms frame**
   ([receipt](perf/raw/windows-native-audio-ns-2026-11-27.txt)).
 - **Startup fade** for the ~1 s WASAPI transient, in
-  `crates/zoom-client-media/src/fade.rs`, applied on the capture side of
+  `crates/openroom-client-media/src/fade.rs`, applied on the capture side of
   `SendPath::drain_capture`, plus a 10 ms ramp after a mute. It holds **500 ms**
   (250 ms silent + 250 ms ramp) rather than the ~300 ms this list first named:
   the measured transient is ~1 s, so 500 ms removes its loud half without muting
   the caller for a whole second.
 
 The device receipt is not an ear test; the operator's listener check
-(`ZR_NS=rnnoise` against `ZR_NS=off` on one meeting) **passed on `8549d31`**
+(`OPENROOM_NS=rnnoise` against `OPENROOM_NS=off` on one meeting) **passed on `8549d31`**
 ([checklist row 9a](desktop-manual-checklist.md)): the mic-open transient and the
 between-phrase hiss are gone with RNNoise on, and the hiss returns with it off.
 
 **1B is COMPLETE (2026-11-27).** Real AEC, off the old `headset-only` default: the
-pure-Rust `sonora` 0.3.0 AEC3 (`crates/zoom-client-media/src/aec3.rs`, selected in
-`crates/zoom-desktop/src/media.rs`) is now the **shipped default** (`ZR_AEC`
-unset); `ZR_AEC=off`/`headset-only` opts back to `NoCanceller` with the dock
-warning, and `ZR_AEC=nlms` is unchanged. The operator's real-speech Windows
+pure-Rust `sonora` 0.3.0 AEC3 (`crates/openroom-client-media/src/aec3.rs`, selected in
+`crates/openroom-desktop/src/media.rs`) is now the **shipped default** (`OPENROOM_AEC`
+unset); `OPENROOM_AEC=off`/`headset-only` opts back to `NoCanceller` with the dock
+warning, and `OPENROOM_AEC=nlms` is unchanged. The operator's real-speech Windows
 speakerphone ear check **passed** on `7dc7e7d`: **21.3 dB** measured echo
 reduction (Round A `-27.2` vs Round B `-48.4 dBFS`), voice natural, at
 `172.1 us` per 20 ms frame (~0.86 % of one core) — receipt
-[`perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](perf/raw/track1b-aec3-ear-check-2026-11-27.txt). `Nlms` in `crates/zoom-client-media/src/aec.rs` still fails 13 of 16
+[`perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](perf/raw/track1b-aec3-ear-check-2026-11-27.txt). `Nlms` in `crates/openroom-client-media/src/aec.rs` still fails 13 of 16
 held-out perturbation cases (`docs/perf/raw/m3-aec-heldout-2026-11-23.txt`). The
 research corrected
 [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md): its "AEC3 is a system
@@ -119,7 +119,7 @@ held-out set cannot gate an AEC3-class candidate**, and the trigger is now a
 preservation measured against a real near-end talker. On the measurements to date
 `sonora` 0.3.0 is the candidate to take into it; `aec3` 0.4.0 is the leaner
 fallback. Offline harnesses stay
-`crates/zoom-client-media/examples/aec_heldout.rs`,
+`crates/openroom-client-media/examples/aec_heldout.rs`,
 `examples/aec_measure.rs` and `examples/capture_diag.rs`, plus the research-only
 `docs/perf/raw/track1b-harness/`.
 
@@ -146,12 +146,12 @@ sends it as a second encoded track tagged `Screen` on a 1080p30 default with a 6
 Mbit/s ceiling and a hysteretic automatic ladder (`1080p30 -> 720p30 -> 720p15`,
 and back one rung at a time) on a weak path, and
 draws the Stage; the browser gate `web/e2e/screen.spec.ts` shares through a real
-`zoomd` and asserts the far side decodes it. The desktop client receives a shared screen and draws
+`openroomd` and asserts the far side decodes it. The desktop client receives a shared screen and draws
 the Stage (contain / 1:1 with a pan / fullscreen; `Cover` stays the grid tile's
 fit), and its Windows display-capture backend
 (`screen_wgc.rs`, feature `screen-wgc`, WGC over D3D11) opened this host's
 primary display on 2026-12-02. The desktop **now starts a share too**: it has a
-screen source when `ZR_SCREEN` names one and, unset, opens the real display on
+screen source when `OPENROOM_SCREEN` names one and, unset, opens the real display on
 a build with the `screen-wgc` feature; pressing Share always opens a dock picker
 listing the shareable targets - every attached monitor and every capturable
 top-level window on a Windows capture build, the whole screen elsewhere - with
@@ -182,7 +182,7 @@ the participant opted in and the platform has a backend; other builds draw the
 control disabled with a localized notice. The ring, the mixer, the limiter,
 the downmix and the format classifier are unit-tested on Linux, and the
 Windows backend is type-checked on the MSVC host
-(`cargo clippy -p zoom-client-media --features audio-device`, rc=0). **No live
+(`cargo clippy -p openroom-client-media --features audio-device`, rc=0). **No live
 Windows run with a real browser playing audio has been made**, so the by-ear
 checks are on the manual checklist (rows 27-29) and stay UNVERIFIED.
 

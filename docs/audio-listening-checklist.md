@@ -38,8 +38,8 @@ so a headless machine still builds; the drill and the client are the only things
 that need it.
 
 ```bash
-bash scripts/wsl-cargo.sh build --release -p zoom-client-media --features audio-device --example audio_device
-BIN=$HOME/zoomrs-target/release/examples/audio_device
+bash scripts/wsl-cargo.sh build --release -p openroom-client-media --features audio-device --example audio_device
+BIN=$HOME/openroom-target/release/examples/audio_device
 
 $BIN caps        # what the device reports
 $BIN tone 2      # two seconds of 440 Hz
@@ -97,7 +97,7 @@ What the numbers mean, so a wrong one is recognisable:
 **The `tone` start-up I/O errors, explained.** `$BIN tone 2` makes the ALSA
 `pulse` plugin raise a burst of `snd_pcm_avail_delay` `I/O error (5)` events at
 stream start — about 38 in the first second in the older build, per
-`crates/zoom-client-media/src/device.rs` — and none afterwards; `$BIN mix` raises
+`crates/openroom-client-media/src/device.rs` — and none afterwards; `$BIN mix` raises
 none. That is the plugin, not the client: cpal starts the stream and the plugin
 polls the sink before PulseAudio has moved it to RUNNING, so the first few polls
 return `EIO` and ALSA's recover path re-arms the stream. They are **stalls, not
@@ -128,8 +128,8 @@ buffer, Opus decode, mixer, speaker — with audio that came off the wire.
 On Windows, in one terminal:
 
 ```powershell
-cd C:\Zoom-Rust
-.\scripts\e2e.ps1 -Serve          # builds the web shell, starts zoomd, prints the URL
+cd <checkout>   # repo root folder (C:\Zoom-Rust until the Phase-5 rename, then C:\OpenRoom)
+.\scripts\e2e.ps1 -Serve          # builds the web shell, starts openroomd, prints the URL
 ```
 
 In Chrome, open the URL, **Start a meeting**, and join (no `register` step — the
@@ -140,9 +140,9 @@ say is what the native client should play back.
 In WSL, build the client *with the feature* and run it against that room:
 
 ```bash
-bash scripts/wsl-cargo.sh build --release -p zoom-desktop --features audio-device
-ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Listen \
-  $HOME/zoomrs-target/release/zoom-desktop
+bash scripts/wsl-cargo.sh build --release -p openroom-desktop --features audio-device
+OPENROOM_SERVER=http://127.0.0.1:8080 OPENROOM_ROOM=<the room id> OPENROOM_NAME=Listen \
+  $HOME/openroom-target/release/openroom-desktop
 ```
 
 | # | Do | Expect |
@@ -169,7 +169,7 @@ ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Listen \
   a green log line: the numbers are the wire's, this is the ear's.
 
 The same traffic, without a microphone, is what `scripts/audio-latency-real.ps1`
-drives (the drill is `web/e2e/audio-latency.spec.ts`, opt-in under `ZR_LATENCY=1`):
+drives (the drill is `web/e2e/audio-latency.spec.ts`, opt-in under `OPENROOM_LATENCY=1`):
 a marker-chirp WAV as Chrome's fake microphone, captured off the sink monitor,
 with the residual `onset − k·15s` printed and its drift judged. It has been run
 on this host against both the pre-fix and the shipped client — the pre-fix binary
@@ -216,34 +216,34 @@ time, headphones on, and the machine otherwise idle. The sweep
 `sink_p50 + mouth_to_ear_p50`; none met the ≤ 2/h raw-underrun bound, so these are
 the two Pareto points plus the shipped default. The numbers below are the
 **post-fix** re-run (`raw/audio-sweep-after-2026-11-21T16-53-00.txt`); the fix is in
-`zoomd`, so **rebuild it (the harness does) before re-listening**.
+`openroomd`, so **rebuild it (the harness does) before re-listening**.
 
 | Candidate | Env | Expected (post-fix) |
 |---|---|---|
-| **default (shipped)** | *unset* (`PULSE_LATENCY_MSEC` unset, `ZR_AUDIO_JITTER` unset = mean) | the reference: ~1.0 s by ear, the cleanest sound; **203.8 ms** mouth-to-ear p50, **1305** raw underruns/h, and now the **lowest total** (357 ms p50) |
-| **A — lowest latency** | `PULSE_LATENCY_MSEC=40 ZR_AUDIO_JITTER=mean` | ear ~0.6–0.8 s constant (a faint buzz was heard at 40 ms); **208.0 ms** p50, **1665** raw underruns/h — already heard in the 2026-11-21 test |
-| **B — fewest underruns** | `PULSE_LATENCY_MSEC=60 ZR_AUDIO_JITTER=mean` | still the best raw-underrun row (**585/h**), but **230.7 ms** p50 and total 390 ms p50; the ear should be between the default and A |
+| **default (shipped)** | *unset* (`PULSE_LATENCY_MSEC` unset, `OPENROOM_AUDIO_JITTER` unset = mean) | the reference: ~1.0 s by ear, the cleanest sound; **203.8 ms** mouth-to-ear p50, **1305** raw underruns/h, and now the **lowest total** (357 ms p50) |
+| **A — lowest latency** | `PULSE_LATENCY_MSEC=40 OPENROOM_AUDIO_JITTER=mean` | ear ~0.6–0.8 s constant (a faint buzz was heard at 40 ms); **208.0 ms** p50, **1665** raw underruns/h — already heard in the 2026-11-21 test |
+| **B — fewest underruns** | `PULSE_LATENCY_MSEC=60 OPENROOM_AUDIO_JITTER=mean` | still the best raw-underrun row (**585/h**), but **230.7 ms** p50 and total 390 ms p50; the ear should be between the default and A |
 
 Each is the same drill the sweep drives; the only variable is the client's
 environment:
 
 ```bash
 # A: build the client once, with the device feature
-bash scripts/wsl-cargo.sh build --release -p zoom-desktop --features audio-device
-BIN=$HOME/zoomrs-target/release/zoom-desktop
+bash scripts/wsl-cargo.sh build --release -p openroom-desktop --features audio-device
+BIN=$HOME/openroom-target/release/openroom-desktop
 
-# For each candidate: start zoomd + publish, then the client with its env, and
+# For each candidate: start openroomd + publish, then the client with its env, and
 # sample the sink's own latency beside it.
-ZR_AUDIO_JITTER=mean PULSE_LATENCY_MSEC=40 \
-  ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<room-id> ZR_NAME=Listen \
+OPENROOM_AUDIO_JITTER=mean PULSE_LATENCY_MSEC=40 \
+  OPENROOM_SERVER=http://127.0.0.1:8080 OPENROOM_ROOM=<room-id> OPENROOM_NAME=Listen \
   $BIN
-# B: swap the env for  PULSE_LATENCY_MSEC=60 ZR_AUDIO_JITTER=mean
-# default: drop PULSE_LATENCY_MSEC and ZR_AUDIO_JITTER entirely
+# B: swap the env for  PULSE_LATENCY_MSEC=60 OPENROOM_AUDIO_JITTER=mean
+# default: drop PULSE_LATENCY_MSEC and OPENROOM_AUDIO_JITTER entirely
 ```
 
 The full harness (Chrome publisher + sink-monitor capture + `pactl` sampler) is
 `scripts/audio-latency-sweep.sh`; a single candidate is one row of it, e.g.
-`ZR_SWEEP_WINDOW=300 ZR_SWEEP_LATENCIES="40 60 default" ZR_SWEEP_POLICIES="mean"
+`OPENROOM_SWEEP_WINDOW=300 OPENROOM_SWEEP_LATENCIES="40 60 default" OPENROOM_SWEEP_POLICIES="mean"
 bash scripts/audio-latency-sweep.sh`. Speak in bursts (10 s on / 10 s off) and
 judge the two things the numbers cannot: the **constant** delay and the **first
 syllable after each silence** being clean.
@@ -254,8 +254,8 @@ If you cannot get to a microphone, the same path runs end to end on loopback
 with three synthetic publishers replaying a checked-in 440 Hz Opus stream:
 
 ```bash
-bash scripts/desktop-meeting-run.sh build                       # zoomd + s6-load once
-bash scripts/wsl-cargo.sh build --release -p zoom-desktop --features audio-device
+bash scripts/desktop-meeting-run.sh build                       # openroomd + s6-load once
+bash scripts/wsl-cargo.sh build --release -p openroom-desktop --features audio-device
 bash scripts/desktop-meeting-run.sh run /tmp/listen-probe.json 200 listen 3 120
 ```
 
@@ -267,7 +267,7 @@ fixture's design (`audio.opus`, a tone), not a bug.
 
 The 2026-11-22 round fixed six specific click sources. Each has a virtual-time
 test measured with the calibrated metric — the seven cross-stage scenarios in
-`crates/zoom-client-media/tests/click_scenarios.rs`, plus the per-mechanism unit
+`crates/openroom-client-media/tests/click_scenarios.rs`, plus the per-mechanism unit
 tests in `conceal.rs`, `jitter.rs`, `mixer.rs` and `callback.rs` (the last being
 the device callback's TPDF dither and whole-frame chunk arithmetic) — so this
 section is about the one thing the tests cannot settle: whether *you* hear it.
@@ -300,19 +300,19 @@ cross-round judgement.
 
 ### 3e. Record everything (attribute a crackle to a stage)
 
-`ZR_RECORD=1` makes the client tap every receive stage — after Opus decode, after
+`OPENROOM_RECORD=1` makes the client tap every receive stage — after Opus decode, after
 the jitter buffer, after the mixer, at the device write — plus the received RTP
 payloads and an offline decode of those same packets. Output lands in
-`zr-ear/rec-<stamp>/` (gitignored; the voice never leaves the machine). The taps
+`openroom-ear/rec-<stamp>/` (gitignored; the voice never leaves the machine). The taps
 are lock-free rings; a drainer that falls behind drops blocks and counts them in
 `tap.drops.txt`, so "the taps did not change the callback" is checkable. Disk is
-bounded: a per-stage byte cap (`ZR_RECORD_MAX_MB`, default 200 MiB) and a fixed
+bounded: a per-stage byte cap (`OPENROOM_RECORD_MAX_MB`, default 200 MiB) and a fixed
 ring; a 2-minute run measured **155 MiB** (162 MB of files).
 
 ```bash
-ZR_RECORD=1 ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh 5
+OPENROOM_RECORD=1 OPENROOM_ROOM=<room-id> bash scripts/audio-capture-listen.sh 5
 # same run with the tight buffer:
-ZR_RECORD=1 ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=60 ZR_AUDIO_JITTER=mean \
+OPENROOM_RECORD=1 OPENROOM_ROOM=<room-id> PULSE_LATENCY_MSEC=60 OPENROOM_AUDIO_JITTER=mean \
   bash scripts/audio-capture-listen.sh 5
 ```
 
@@ -323,7 +323,7 @@ names the FIRST stage whose events/min exceeds the offline reference by 1.5× (p
 clusters of events more than 200 ms apart (audible discontinuities, not samples).
 
 **The harness joins from env only in measurement mode.** `audio-capture-listen.sh`
-sets `ZR_BUDGET_PROBE`/`ZR_BUDGET_SCREEN=meeting`; without that gate the client
+sets `OPENROOM_BUDGET_PROBE`/`OPENROOM_BUDGET_SCREEN=meeting`; without that gate the client
 stays on the welcome screen and the monitor records silence.
 
 ### 3f. The send round: your microphone, out of Chrome (M3 Step 3)
@@ -336,16 +336,16 @@ energy and no concealment storm); the **sound** is yours to judge.
 
 **Headphones on.** The shipped default is AEC3 (echo cancellation on since the
 Track 1B acceptance, 2026-11-27), so open speakers are the intended speakerphone
-mode; `ZR_AEC=off`/`headset-only` opts back to the un-cancelled `NoCanceller`, and
+mode; `OPENROOM_AEC=off`/`headset-only` opts back to the un-cancelled `NoCanceller`, and
 the dock then shows a red "echo cancellation off — use headphones" line whenever a
 microphone is live (open speakers would loop). That line is dismissible: press
 **I'm on headphones** beside it and the warning hides for the meeting (the
 acknowledgement is per-meeting and is not stored anywhere).
 
-On Windows, in one terminal — start `zoomd` and the web shell:
+On Windows, in one terminal — start `openroomd` and the web shell:
 
 ```powershell
-cd C:\Zoom-Rust
+cd <checkout>   # repo root folder (C:\Zoom-Rust until the Phase-5 rename, then C:\OpenRoom)
 .\scripts\e2e.ps1 -Serve
 ```
 
@@ -355,17 +355,17 @@ only listening; you may mute it). In WSL, build the client *with the device
 feature* and run it as the publisher:
 
 ```bash
-bash scripts/wsl-cargo.sh build --release -p zoom-desktop --features audio-device
-BIN=$HOME/zoomrs-target/release/zoom-desktop
+bash scripts/wsl-cargo.sh build --release -p openroom-desktop --features audio-device
+BIN=$HOME/openroom-target/release/openroom-desktop
 
-ZR_RECORD=1 ZR_RECORD_DIR=/tmp/zr-ear-send \
-ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send ZR_PUBLISH=mic \
+OPENROOM_RECORD=1 OPENROOM_RECORD_DIR=/tmp/openroom-ear-send \
+OPENROOM_SERVER=http://127.0.0.1:8080 OPENROOM_ROOM=<the room id> OPENROOM_NAME=Send OPENROOM_PUBLISH=mic \
   $BIN
 ```
 
 | # | Do | Expect |
 |---|---|---|
-| 8 | Let the meeting screen come up; grant no prompt (the mic is the WSLg input device) | A log line names the microphone (`ZR_PUBLISH=mic`) and the record dir; Chrome shows the native client in the roster |
+| 8 | Let the meeting screen come up; grant no prompt (the mic is the WSLg input device) | A log line names the microphone (`OPENROOM_PUBLISH=mic`) and the record dir; Chrome shows the native client in the roster |
 | 9 | **Headphones on.** Speak in **5–10 s bursts with 10 s silences**, for **five minutes** | Your voice arrives in Chrome **promptly and constantly** — no growth in the delay, no buzz or robotic artefact, no clicks at the start of playback |
 | 10 | Listen across the whole run | No crackle, no buzz, level steady. A repeating buzz, or a delay that grows, is a failure — note whether it is worst right after a silence |
 | 11 | Watch the native client's once-a-minute `audio send ...` log line | `capture_hz=48000 capture_ch=1`, `encoded`/`sent` climbing, `muted=0`, `encode_errors=0`, `capture_overrun` flat |
@@ -373,8 +373,8 @@ ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send ZR_PUBLISH=mi
 | 13 | In Chrome, have the **host mute you** (an **allow** room: the default), then press **Unmute** in the native client's dock | the dock stops saying "Muted by host", and your voice **returns in Chrome**. If the dock says unmuted and Chrome still hears nothing, the report to the server did not land — this is the one bug the wire test cannot see |
 | 14 | In a **strict** room, have the **host mute you**, then have the host **release** the mute from the roster (its row reads *Unmute \<you\>*) | the dock's disabled "Muted by host" clears, the control is yours again, and your voice returns in Chrome (the release is the only way out of a strict mute other than leaving) |
 
-**Where the files land (outside the repo).** `ZR_RECORD_DIR=/tmp/zr-ear-send` is a
-WSL temp path, not the working tree (`zr-ear/` under the repo is the *default* and
+**Where the files land (outside the repo).** `OPENROOM_RECORD_DIR=/tmp/openroom-ear-send` is a
+WSL temp path, not the working tree (`openroom-ear/` under the repo is the *default* and
 is gitignored; `/tmp` is outside it entirely). After the run it holds:
 
 - `tap.send.f32` — **what the sender fed the encoder**, 48 kHz mono, one block per
@@ -406,12 +406,12 @@ metric is a diagnostic only; **your ear is the judge.**
 
 ```bash
 # in the client's terminal: Ctrl-C (the process is foreground)
-pkill -f release/zoom-desktop   # belt and braces
-pgrep -af 'zoom-desktop|zoomd'  # -> no matches
+pkill -f release/openroom-desktop   # belt and braces
+pgrep -af 'openroom-desktop|openroomd'  # -> no matches
 ```
 
-Then `Ctrl-C` the `-Serve` window on Windows (it owns `zoomd`). Nothing under
-`/tmp/zr-ear-send` is tracked, and nothing survives the two stops.
+Then `Ctrl-C` the `-Serve` window on Windows (it owns `openroomd`). Nothing under
+`/tmp/openroom-ear-send` is tracked, and nothing survives the two stops.
 
 ### 3g. The 2-minute latency re-test (allow room, real mic → Chrome)
 
@@ -423,10 +423,10 @@ percentiles. The path is the same (native WSLg mic → Chrome on Windows), so pu
 crackle are §3f's rows. The measured hops and the unmeasured host floor are in
 [`perf/send-latency.md`](perf/send-latency.md) if a number is wanted beside the ear.
 
-On Windows, one terminal — start `zoomd` and the web shell:
+On Windows, one terminal — start `openroomd` and the web shell:
 
 ```powershell
-cd C:\Zoom-Rust
+cd <checkout>   # repo root folder (C:\Zoom-Rust until the Phase-5 rename, then C:\OpenRoom)
 .\scripts\e2e.ps1 -Serve
 ```
 
@@ -437,10 +437,10 @@ only listens. In WSL, run the client as the publisher (the release binary the ga
 rebuilt with audio-device is fine — this is not a gate run):
 
 ```bash
-BIN=$HOME/zoomrs-target/release/zoom-desktop
+BIN=$HOME/openroom-target/release/openroom-desktop
 $BIN --version        # must print: ... [audio: audio-device, ...]
-ZR_LOG=info ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send \
-  ZR_PUBLISH=mic $BIN
+OPENROOM_LOG=info OPENROOM_SERVER=http://127.0.0.1:8080 OPENROOM_ROOM=<the room id> OPENROOM_NAME=Send \
+  OPENROOM_PUBLISH=mic $BIN
 ```
 
 | # | Do | Expect |
@@ -454,8 +454,8 @@ ZR_LOG=info ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send \
 
 ```bash
 # in the client's terminal: Ctrl-C (the process is foreground)
-pkill -f release/zoom-desktop   # belt and braces
-pgrep -af 'zoom-desktop|zoomd'  # -> no matches
+pkill -f release/openroom-desktop   # belt and braces
+pgrep -af 'openroom-desktop|openroomd'  # -> no matches
 ```
 
 Then `Ctrl-C` the `-Serve` window on Windows.
@@ -501,12 +501,12 @@ anything that felt wrong:
 
 ## 6. When you are done
 
-The delegated apt rule **`/etc/sudoers.d/zoomrs-apt` was deleted by the operator
+The delegated apt rule **`/etc/sudoers.d/openroom-apt` was deleted by the operator
 on 2026-11-24** (it had been deleted on 2026-11-21, re-created during the M3
 AEC3/SpeexDSP experiment, and existed again with a different grant). Confirmed:
 
 ```bash
-test -e /etc/sudoers.d/zoomrs-apt && echo exists   # -> (no output) No such file or directory
+test -e /etc/sudoers.d/openroom-apt && echo exists   # -> (no output) No such file or directory
 ```
 
 The old VA-API grant was removed when the VA-API work stopped; the AEC grant was

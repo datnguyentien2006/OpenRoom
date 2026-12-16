@@ -282,7 +282,7 @@ measured gradient behind it.
 ## 6. Reproducing it
 
 ```bash
-# in WSL2, from /mnt/c/Zoom-Rust/spikes/s5-simulcast
+# in WSL2, from /mnt/c/<checkout>/spikes/s5-simulcast
 bash build.sh openssl                       # $HOME/s5-target-openssl
 bash build.sh rust-crypto                   # $HOME/s5-target-rust-crypto
 bash crypto-ab.sh                           # both providers, one load (runs 1 and 2)

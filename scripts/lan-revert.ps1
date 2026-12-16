@@ -6,7 +6,7 @@
 .DESCRIPTION
   Removes exactly the rules whose name starts with the shared prefix, from both
   firewall stores, and restores the .wslconfig backup that setup recorded (or
-  the newest .wslconfig.zoomrs-bak-* if the state file is gone). It does NOT
+  the newest .wslconfig.openroom-bak-* if the state file is gone). It does NOT
   run `wsl --shutdown`; it tells you to.
 
   A `.wslconfig` that already had networkingMode=mirrored before setup is left
@@ -35,7 +35,7 @@ if (-not $WhatIf -and -not (Test-Elevated)) {
     throw "run this from an elevated PowerShell: removing firewall rules needs it. (-WhatIf works unelevated.)"
 }
 
-$stateFile = Join-Path (Join-Path $env:LOCALAPPDATA "ZoomRS") "lan-state.json"
+$stateFile = Join-Path (Join-Path $env:LOCALAPPDATA "OpenRoom") "lan-state.json"
 $state = if (Test-Path -LiteralPath $stateFile) { Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } else { $null }
 
 # --- firewall rules -----------------------------------------------------------
@@ -62,7 +62,7 @@ $wslconfig = if ($state) { $state.wslConfig } else { Join-Path $env:USERPROFILE 
 $backup = if ($state -and $state.backup) {
     $state.backup
 } else {
-    $newest = Get-ChildItem -LiteralPath (Split-Path -Parent $wslconfig) -Filter ".wslconfig.zoomrs-bak-*" -ErrorAction SilentlyContinue |
+    $newest = Get-ChildItem -LiteralPath (Split-Path -Parent $wslconfig) -Filter ".wslconfig.openroom-bak-*" -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1
     if ($newest) { $newest.FullName } else { $null }

@@ -18,7 +18,7 @@ receipt in [`perf/p1-gate.md`](../perf/p1-gate.md) §8; the shipped fixes are
 `lan-setup.ps1` must be re-run to test a phone. **No phone test has been run**,
 and the revert itself left two desktop-side gaps recorded in
 [`../phone-test-checklist.md`](../phone-test-checklist.md) (elevated removal of
-the `ZoomRS LAN` firewall rules; the dev leaf's SAN still on the LAN address).
+the `OpenRoom LAN` firewall rules; the dev leaf's SAN still on the LAN address).
 
 ## What the machine looked like when the option was chosen (measured)
 
@@ -74,7 +74,7 @@ does not.
   The firewall profile blocks inbound by default here.
 - **Implemented as scripts:** `scripts/lan-setup.ps1` (idempotent, `-WhatIf`)
   writes the `.wslconfig` keys, the narrow rules on **both** the Windows and
-  Hyper-V firewalls, and a git-ignored `zoomd.local.toml`. `scripts/dev-cert.ps1`
+  Hyper-V firewalls, and a git-ignored `openroomd.local.toml`. `scripts/dev-cert.ps1`
   adds the LAN address to the dev leaf's SAN. `scripts/lan-revert.ps1` undoes it.
 - **Risks on this box:** VMware's `VMnet1`/`VMnet8` adapters are present and
   mirrored mode has a history of misbehaving alongside third-party virtual
@@ -88,14 +88,14 @@ from the LAN; **UDP 7000 cannot be forwarded**, so calls would connect, show a
 roster, and never carry media. Also needs admin. Useful only to prove the UI is
 reachable, which is not the gate.
 
-### C. Native Windows build of `zoomd` — the shape production needs anyway
+### C. Native Windows build of `openroomd` — the shape production needs anyway
 
-Build `zoomd` for `x86_64-pc-windows-msvc`, run it on the host: TCP 8443 and UDP
+Build `openroomd` for `x86_64-pc-windows-msvc`, run it on the host: TCP 8443 and UDP
 7000 bind directly, one firewall rule, no WSL networking in the path.
 
 - **Blocked on:** VS Build Tools (MSVC), which you deferred. The tree is also
   currently configured with `OPENSSL_LIB_DIR`/`OPENSSL_INCLUDE_DIR` for WSL
-  (`crates/zoom-media` pulls openssl through str0m), so the Windows build needs
+  (`crates/openroom-media` pulls openssl through str0m), so the Windows build needs
   its own dependency story (vendored openssl or the rustls/ring path).
 - **Why it matters:** this is not a workaround, it is the real packaging path
   (ADR-0001/0002 work). A dev-mode proxy would be thrown away; this would not.
@@ -120,7 +120,7 @@ protocol. See [`lan-setup-howto.md`](lan-setup-howto.md).
 
 The LAN address is no longer a constant anywhere: `lan-setup.ps1` detects it
 from the interface with the default route (today that is the phone-hotspot
-Wi-Fi, `172.20.10.3/28`), writes it into the git-ignored `zoomd.local.toml`, and
+Wi-Fi, `172.20.10.3/28`), writes it into the git-ignored `openroomd.local.toml`, and
 `dev-cert.ps1` adds it to the certificate. **B** (TCP-only) and **D** (a
 hand-rolled relay) remain rejected for the reasons above. **C** stays the
 production path, deferred with MSVC.

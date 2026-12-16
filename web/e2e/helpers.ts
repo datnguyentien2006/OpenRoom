@@ -1,7 +1,7 @@
 ﻿// Shared page-driving helpers for the Phase-1 browser gates.
 //
 // Every verdict in these specs comes from numbers the page itself reports
-// through `window.__zr` (tiles, RTP counters) or from HTTP responses â€” never
+// through `window.__or` (tiles, RTP counters) or from HTTP responses â€” never
 // from "no exception was thrown". The helpers only move the mouse; they do not
 // decide anything.
 
@@ -102,26 +102,26 @@ export type Zr = {
 
 declare global {
   interface Window {
-    __zr: Zr;
+    __or: Zr;
   }
 }
 
-/** Unique-enough id: zoomd may be file-backed across runs. */
+/** Unique-enough id: openroomd may be file-backed across runs. */
 export function accountId(prefix: string): string {
   return `${prefix}${Date.now().toString(36)}${Math.floor(Math.random() * 4096).toString(36)}`;
 }
 
 /**
- * Load the shell and wait for `__zr`.
+ * Load the shell and wait for `__or`.
  *
- * `__zr` is assigned by the bundle's last statement, so its presence proves
+ * `__or` is assigned by the bundle's last statement, so its presence proves
  * every listener is attached. Waiting for a visible element instead is a race:
  * the HTML parses before main.js runs, and a click in that window is a silent
  * no-op (found the hard way, see docs/perf/p1-e2e.md).
  */
 export async function openShell(page: Page): Promise<void> {
   await page.goto("/");
-  await page.waitForFunction(() => typeof window.__zr === "object");
+  await page.waitForFunction(() => typeof window.__or === "object");
 }
 
 /**
@@ -199,7 +199,7 @@ export async function createRoomViaApi(page: Page, muteMode: string): Promise<st
   // The credential is a secret the page keeps in sessionStorage; writing it
   // here is exactly what the share screen's creator path does.
   await page.evaluate(
-    (credential) => sessionStorage.setItem("zr.participant", JSON.stringify(credential)),
+    (credential) => sessionStorage.setItem("or.participant", JSON.stringify(credential)),
     {
       room_id: issued.room_id,
       participant_id: issued.participant_id,
@@ -219,18 +219,18 @@ export async function joinRoom(page: Page, id: string, passcode = ""): Promise<v
 }
 
 export async function tiles(page: Page): Promise<Tile[]> {
-  return page.evaluate(() => window.__zr.tiles());
+  return page.evaluate(() => window.__or.tiles());
 }
 
 export async function roster(page: Page): Promise<RosterEntry[]> {
-  return page.evaluate(() => window.__zr.roster());
+  return page.evaluate(() => window.__or.roster());
 }
 
 /** The room's screen-share state as the room view paints it. */
 export async function shareState(
   page: Page,
 ): Promise<{ presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean }> {
-  return page.evaluate(() => window.__zr.share());
+  return page.evaluate(() => window.__or.share());
 }
 
 /**
@@ -257,16 +257,16 @@ export async function pidOf(page: Page, name: string, ms = 15000): Promise<strin
 }
 
 export async function pubStats(page: Page): Promise<PubStat[]> {
-  return (await page.evaluate(() => window.__zr.pubStats())) ?? [];
+  return (await page.evaluate(() => window.__or.pubStats())) ?? [];
 }
 
 export async function subStats(page: Page): Promise<SubStats> {
-  return (await page.evaluate(() => window.__zr.subStats())) ?? { video: [], rtt: null };
+  return (await page.evaluate(() => window.__or.subStats())) ?? { video: [], rtt: null };
 }
 
 export async function audioStats(page: Page): Promise<AudioStats> {
   return (
-    (await page.evaluate(() => window.__zr.audioStats())) ?? {
+    (await page.evaluate(() => window.__or.audioStats())) ?? {
       outbound: [],
       inbound: [],
       elements: [],
@@ -277,22 +277,22 @@ export async function audioStats(page: Page): Promise<AudioStats> {
 
 /** What this window's own capture did: the error string is the diagnostic. */
 export async function capture(page: Page): Promise<{ error: string | null; video: boolean; audio: boolean }> {
-  return page.evaluate(() => window.__zr.capture());
+  return page.evaluate(() => window.__or.capture());
 }
 
 /** What the screen share actually applied: contentHint and sender parameters. */
 export async function screenSend(page: Page): Promise<ScreenSend | null> {
-  return page.evaluate(() => window.__zr.screenSend());
+  return page.evaluate(() => window.__or.screenSend());
 }
 
 /** The live adaptive tier the share holds, its applied scale, poll state. */
 export async function screenTier(page: Page): Promise<TierInfo> {
-  return page.evaluate(() => window.__zr.screenTier());
+  return page.evaluate(() => window.__or.screenTier());
 }
 
 /** Feed one synthetic tier sample to the live policy; returns the new tier. */
 export async function screenTierSample(page: Page, sample: TierSample): Promise<ScreenTierName> {
-  return page.evaluate((s) => window.__zr.screenTierSample(s), sample);
+  return page.evaluate((s) => window.__or.screenTierSample(s), sample);
 }
 
 export const audioOut = (a: AudioStats): number =>
@@ -356,7 +356,7 @@ export async function apiJson(
     // socket. A test that forgot it would measure a 401, not the media plane.
     let token = "";
     try {
-      const held = JSON.parse(sessionStorage.getItem("zr.participant") ?? "{}") as {
+      const held = JSON.parse(sessionStorage.getItem("or.participant") ?? "{}") as {
         token?: string;
       };
       token = held.token ?? "";

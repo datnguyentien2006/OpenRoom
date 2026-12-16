@@ -39,14 +39,14 @@
 set -uo pipefail
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/openroom-target}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
-BIN="$CARGO_TARGET_DIR/release/zoom-desktop"
-LOG="${ZR_AUDIO_LOG:-/tmp/zr-audio-latency}"
-OUTDIR="${ZR_AUDIO_OUT:-$ROOT/docs/perf/raw}"
+BIN="$CARGO_TARGET_DIR/release/openroom-desktop"
+LOG="${OPENROOM_AUDIO_LOG:-/tmp/openroom-audio-latency}"
+OUTDIR="${OPENROOM_AUDIO_OUT:-$ROOT/docs/perf/raw}"
 DEFAULT_SECONDS=600
 MARK_PERIOD_S=15
-SERVER="${ZR_SERVER:-http://127.0.0.1:8080}"
+SERVER="${OPENROOM_SERVER:-http://127.0.0.1:8080}"
 
 usage() {
   sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -57,7 +57,7 @@ usage() {
 cmd_build() {
   cd "$ROOT" || exit 1
   local missing=0
-  cargo build --release -p zoom-desktop --features audio-device || exit 1
+  cargo build --release -p openroom-desktop --features audio-device || exit 1
   [ -x "$BIN" ] || { echo "build: $BIN is missing" >&2; missing=1; }
   for tool in parec pactl python3; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build: '$tool' not found (audio-device support needed)" >&2; missing=1; }
@@ -264,9 +264,9 @@ EOF
   sleep 1
 
   echo "running the native client against $SERVER room $room ..." >&2
-  ZR_SERVER="$SERVER" ZR_ROOM="$room" ZR_NAME="Listen" \
-    ZR_BUDGET_PROBE="$LOG/probe.json" ZR_BUDGET_SCREEN="meeting" \
-    ZR_BUDGET_SECONDS="$seconds" \
+  OPENROOM_SERVER="$SERVER" OPENROOM_ROOM="$room" OPENROOM_NAME="Listen" \
+    OPENROOM_BUDGET_PROBE="$LOG/probe.json" OPENROOM_BUDGET_SCREEN="meeting" \
+    OPENROOM_BUDGET_SECONDS="$seconds" \
     timeout "$((seconds + 60))" "$BIN" >"$LOG/client.log" 2>&1
   local rc=$?
 

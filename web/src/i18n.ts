@@ -11,7 +11,7 @@ import { vi } from "./catalog.vi";
 export type Lang = "en" | "vi";
 
 const catalogs: Record<Lang, Record<string, string>> = { en, vi };
-const LANG_KEY = "zr.lang";
+const LANG_KEY = "or.lang";
 
 function detect(): Lang {
   try {
@@ -37,7 +37,7 @@ export function setLang(next: Lang): void {
   document.documentElement.lang = next;
   applyI18n(document);
   // Screens with dynamic copy (the control bar) repaint on this.
-  document.dispatchEvent(new CustomEvent("zr:lang"));
+  document.dispatchEvent(new CustomEvent("or:lang"));
 }
 
 export function t(key: string, params?: Record<string, string | number>): string {

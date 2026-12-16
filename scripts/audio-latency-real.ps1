@@ -2,10 +2,10 @@
 # of the real device, the sink monitor captured and analysed.
 #
 #   .\scripts\audio-latency-real.ps1 -Label fixed
-#   .\scripts\audio-latency-real.ps1 -Label prefix -Client /home/u/zoomrs-target/release/zoom-desktop.old
+#   .\scripts\audio-latency-real.ps1 -Label prefix -Client /home/u/openroom-target/release/openroom-desktop.old
 #   .\scripts\audio-latency-real.ps1 -Label fixed -Window 120      # a quick run
 #
-# It starts a real zoomd in WSL (from a generated config, media advertised at
+# It starts a real openroomd in WSL (from a generated config, media advertised at
 # the WSL eth0 address so Windows Chrome's UDP reaches it), builds the web shell,
 # generates the marker WAV (~10 MB per minute of window), and runs the
 # Playwright drill `web/e2e/audio-latency.spec.ts`. The drill publishes the
@@ -25,12 +25,12 @@
 param(
   [string]$Label = "run",
   [int]$Window = 600,
-  [string]$Client = "/home/usertiendat/zoomrs-target/release/zoom-desktop",
+  [string]$Client = "/home/usertiendat/openroom-target/release/openroom-desktop",
   [string]$Markers = "",
   [int]$Port = 8080,
   [string]$Distro = "Ubuntu-24.04",
   # Extra environment for the *client*, as `KEY=VALUE KEY=VALUE`. The sweep sets
-  # PULSE_LATENCY_MSEC (the WSLg sink buffer) and ZR_AUDIO_JITTER (the
+  # PULSE_LATENCY_MSEC (the WSLg sink buffer) and OPENROOM_AUDIO_JITTER (the
   # jitter-buffer policy) here; they are passed explicitly rather than relying on
   # WSL->Windows->WSL environment inheritance, which is not reliable.
   [string]$ClientEnv = "",
@@ -40,8 +40,8 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $web = Join-Path $root "web"
-$tmp = Join-Path $env:TEMP "zoom-rust-e2e"
-$zoomd = "/home/usertiendat/zoomrs-target/release/zoomd"
+$tmp = Join-Path $env:TEMP "openroom-e2e"
+$openroomd = "/home/usertiendat/openroom-target/release/openroomd"
 $period = 15
 # A whole number of periods, longer than the window so the loop point lands past
 # the measurement.
@@ -92,20 +92,20 @@ $baseUrl = "http://localhost:$Port"
 Write-Host "base url: $baseUrl   (media advertised at ${wslIp}:7000)"
 
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-$cfg = Join-Path $tmp "zoomd.latency.toml"
-$log = Join-Path $tmp "zoomd.latency.log"
+$cfg = Join-Path $tmp "openroomd.latency.toml"
+$log = Join-Path $tmp "openroomd.latency.log"
 Set-Content -Path $log -Value "" -Encoding ASCII
 
 # A server left behind by an earlier run answers /healthz just as this run's
 # would, so the port is forced free first and the run refuses to continue while
 # it is still held -- otherwise the drill measures the wrong process.
-$stopZoomd = "pkill -f 'zoom[d]' >/dev/null 2>&1; " +
+$stopOpenroomd = "pkill -f 'openroom[d]' >/dev/null 2>&1; " +
   "for i in `$(seq 1 25); do ss -ltn 2>/dev/null | grep -q ':$Port ' || exit 0; sleep 0.2; done; " +
-  "pkill -9 -f 'zoom[d]' >/dev/null 2>&1; sleep 0.5"
-Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", $stopZoomd) -Quiet | Out-Null
+  "pkill -9 -f 'openroom[d]' >/dev/null 2>&1; sleep 0.5"
+Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", $stopOpenroomd) -Quiet | Out-Null
 $held = (Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "ss -ltn 2>/dev/null | grep -c ':$Port ' || true") -Quiet).out -join ""
 if (($held -replace '\D', '') -ne "0") {
-  throw "port $Port is still held inside WSL after stopping zoomd; free it before running"
+  throw "port $Port is still held inside WSL after stopping openroomd; free it before running"
 }
 
 @"
@@ -157,7 +157,7 @@ if (-not $SkipBuild) {
   }
 }
 
-$launch = "cd /mnt/c/Zoom-Rust && exec $zoomd $(ToWsl $cfg) >> $(ToWsl $log) 2>&1"
+$launch = "cd $(ToWsl $root) && exec $openroomd $(ToWsl $cfg) >> $(ToWsl $log) 2>&1"
 $server = Start-Process wsl -PassThru -WindowStyle Hidden -ArgumentList @("-d", $Distro, "--", "bash", "-lc", $launch)
 
 $up = $false
@@ -167,31 +167,31 @@ for ($i = 0; $i -lt 60; $i++) {
   Start-Sleep -Milliseconds 400
 }
 if (-not $up) {
-  Write-Host "zoomd did not answer on $baseUrl/healthz. Log tail:"
+  Write-Host "openroomd did not answer on $baseUrl/healthz. Log tail:"
   if (Test-Path $log) { Get-Content $log -Tail 20 | ForEach-Object { Write-Host "  $_" } }
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
   exit 1
 }
-# /healthz alone cannot prove *this* run's server answered (any zoomd answers
+# /healthz alone cannot prove *this* run's server answered (any openroomd answers
 # it), so the bind line only a successful start prints is the proof.
-if (-not (Select-String -Path $log -Pattern "zoomd up \(http \+ ws \+ media\)" -Quiet)) {
+if (-not (Select-String -Path $log -Pattern "openroomd up \(http \+ ws \+ media\)" -Quiet)) {
   Write-Host "the server answering $baseUrl is not the one this run started. Log tail:"
   Get-Content $log -Tail 20 | ForEach-Object { Write-Host "  $_" }
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
   throw "the server answering $baseUrl is not the one this run started"
 }
-Write-Host "zoomd up (pid $($server.Id), log $log)"
+Write-Host "openroomd up (pid $($server.Id), log $log)"
 
 # --- the drill ---------------------------------------------------------------
 
-$env:ZR_BASE_URL = $baseUrl
-$env:ZR_IGNORE_HTTPS_ERRORS = "0"
-$env:ZR_AUDIO_FILE = $Markers
-$env:ZR_LATENCY = "1"
-$env:ZR_LATENCY_CLIENT = $Client
-$env:ZR_LATENCY_WINDOW = "$Window"
-$env:ZR_LATENCY_LABEL = $Label
-$env:ZR_WSL_DISTRO = $Distro
+$env:OPENROOM_BASE_URL = $baseUrl
+$env:OPENROOM_IGNORE_HTTPS_ERRORS = "0"
+$env:OPENROOM_AUDIO_FILE = $Markers
+$env:OPENROOM_LATENCY = "1"
+$env:OPENROOM_LATENCY_CLIENT = $Client
+$env:OPENROOM_LATENCY_WINDOW = "$Window"
+$env:OPENROOM_LATENCY_LABEL = $Label
+$env:OPENROOM_WSL_DISTRO = $Distro
 
 # The client-side knobs the sweep varies. Set here (not in the parent shell) so
 # the value the run used is in the script that started it; the drill forwards
@@ -210,7 +210,7 @@ try {
   $code = $run.code
 } finally {
   Pop-Location
-  Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'zoom[d]'") -Quiet | Out-Null
+  Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'openroom[d]'") -Quiet | Out-Null
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
 }
 

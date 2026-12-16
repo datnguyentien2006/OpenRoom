@@ -16,21 +16,21 @@
 #   bash scripts/audio-repro-input.sh /path/to/clean.wav
 #
 #   # 2. point the browser at it (Windows, one shell) and run the audio gate:
-#   $env:ZR_AUDIO_FILE = "C:\Zoom-Rust\zr-ear\repro-speech.wav"
+#   $env:OPENROOM_AUDIO_FILE = "<checkout>\openroom-ear\repro-speech.wav"
 #   .\scripts\e2e.ps1 -Audio
 #
-#   # 3. for the live native-client run, keep ZR_AUDIO_FILE set and drive the
+#   # 3. for the live native-client run, keep OPENROOM_AUDIO_FILE set and drive the
 #   #    publisher + recorder as in docs/audio-listening-checklist.md 3a:
-#   ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh 5
+#   OPENROOM_ROOM=<room-id> bash scripts/audio-capture-listen.sh 5
 #
-# The output stays in zr-ear/ (gitignored; `sensitive-scan.ps1` rejects *.wav)
+# The output stays in openroom-ear/ (gitignored; `sensitive-scan.ps1` rejects *.wav)
 # and is never committed. `--selftest` just checks the default source exists.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEFAULT_SRC="$ROOT/zr-ear/ear-2026-11-22T05-50-19.wav"
+DEFAULT_SRC="$ROOT/openroom-ear/ear-2026-11-22T05-50-19.wav"
 SRC="${1:-$DEFAULT_SRC}"
-OUT="${OUT:-$ROOT/zr-ear/repro-speech.wav}"
+OUT="${OUT:-$ROOT/openroom-ear/repro-speech.wav}"
 BURST_S="${BURST_S:-10}"
 GAP_S="${GAP_S:-10}"
 SKIP_S="${SKIP_S:-30}"
@@ -83,5 +83,5 @@ PY
 
 echo ""
 echo "repro-input: next"
-echo "  Windows:  \$env:ZR_AUDIO_FILE = \"$(wslpath -w "$OUT" 2>/dev/null || echo "$OUT")\""
+echo "  Windows:  \$env:OPENROOM_AUDIO_FILE = \"$(wslpath -w "$OUT" 2>/dev/null || echo "$OUT")\""
 echo "  then run: .\\scripts\\e2e.ps1 -Audio   (or the live path in audio-listening-checklist.md 3a)"

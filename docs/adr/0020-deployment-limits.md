@@ -4,9 +4,9 @@
 **Decision owner:** the operator (Phase 2a, product review)
 **Related:** ADR-0015 (a room's capacity is its own), ADR-0019 (identity and
 host-chosen IDs, which is what makes an ID a scarce namespace),
-`crates/zoom-app/src/rooms.rs` (`ServiceLimits`, `RoomService::create`,
-`RoomService::tick`), `crates/zoom-http/src/ratelimit.rs`,
-`crates/zoom-http/src/api.rs` (`create_room`, `join_room`).
+`crates/openroom-app/src/rooms.rs` (`ServiceLimits`, `RoomService::create`,
+`RoomService::tick`), `crates/openroom-http/src/ratelimit.rs`,
+`crates/openroom-http/src/api.rs` (`create_room`, `join_room`).
 
 ## Context
 
@@ -101,10 +101,10 @@ expensive, not to keep a ledger.
 
 ## Two kinds of limit, deliberately separate
 
-| | Plan (`zoom-domain::entitle`) | Deployment (`ServiceLimits`) |
+| | Plan (`openroom-domain::entitle`) | Deployment (`ServiceLimits`) |
 |---|---|---|
 | Whose limit | a creator's account | the box |
-| Configured by | the plan table | `zoomd.toml` |
+| Configured by | the plan table | `openroomd.toml` |
 | Refusal | 422 `RoomLimit` | 503 `ServerAtCapacity` |
 | Exists in anonymous mode | no (no creator) | yes |
 
@@ -115,16 +115,16 @@ server at its ceiling are different events and say so.
 
 | rule | test |
 |---|---|
-| the ceiling refuses the (N+1)th live room; ending one frees a slot; `0` is a config error | `zoom-app::rooms::tests::the_deployment_ceiling_refuses_one_more_room_and_an_ended_one_frees_a_slot` |
-| an idle room releases its ID at the window; a seated one never does; a join clears the clock | `zoom-app::rooms::tests::an_idle_room_releases_its_id_at_the_window_and_a_seated_one_never_does`, `zoom-domain::room::tests::an_abandoned_room_ends_after_the_idle_time_and_a_seated_one_does_not` |
-| the idle clock is persisted and survives a restart anchored to the leave | `zoom-app::rooms::tests::the_idle_clock_survives_a_restart_and_legacy_stores_read_as_seated` |
-| a join between ticks cannot enter an overdue room (the admission path enforces the deadline) | `zoom-domain::room::tests::a_join_between_ticks_cannot_enter_an_overdue_room` |
-| an ended room's ID is reclaimed by a new meeting, and the old credentials open nothing | `zoom-app::rooms::tests::an_ended_room_releases_its_id_to_a_new_meeting` |
-| a bucket admits its limit, refuses until the next minute, and endpoints/addresses count separately | `zoom-http::ratelimit::tests::*` |
-| **the strict budget is spent by refusals only and is per room; successes and whole meetings do not touch it** | `zoom-http::ratelimit::tests::the_strict_budget_is_spent_by_refusals_only_and_is_per_room`, `zoom-http::tests::smoke::only_a_refused_join_spends_the_strict_budget` |
-| **429 + `Retry-After` on the real HTTP surface; creates have their own bucket** | `zoom-http::tests::smoke::only_a_refused_join_spends_the_strict_budget` |
-| **the total per-address budget caps successful joins too** | `zoom-http::tests::smoke::the_total_address_budget_caps_every_attempt_not_just_failures` |
-| the uniform join refusal ("no such room, or the room password is wrong") is unchanged by the limit | same test (first attempt) and `zoom-http::tests::smoke::a_passcode_room_admits_by_password_and_refuses_the_wrong_one` |
+| the ceiling refuses the (N+1)th live room; ending one frees a slot; `0` is a config error | `openroom-app::rooms::tests::the_deployment_ceiling_refuses_one_more_room_and_an_ended_one_frees_a_slot` |
+| an idle room releases its ID at the window; a seated one never does; a join clears the clock | `openroom-app::rooms::tests::an_idle_room_releases_its_id_at_the_window_and_a_seated_one_never_does`, `openroom-domain::room::tests::an_abandoned_room_ends_after_the_idle_time_and_a_seated_one_does_not` |
+| the idle clock is persisted and survives a restart anchored to the leave | `openroom-app::rooms::tests::the_idle_clock_survives_a_restart_and_legacy_stores_read_as_seated` |
+| a join between ticks cannot enter an overdue room (the admission path enforces the deadline) | `openroom-domain::room::tests::a_join_between_ticks_cannot_enter_an_overdue_room` |
+| an ended room's ID is reclaimed by a new meeting, and the old credentials open nothing | `openroom-app::rooms::tests::an_ended_room_releases_its_id_to_a_new_meeting` |
+| a bucket admits its limit, refuses until the next minute, and endpoints/addresses count separately | `openroom-http::ratelimit::tests::*` |
+| **the strict budget is spent by refusals only and is per room; successes and whole meetings do not touch it** | `openroom-http::ratelimit::tests::the_strict_budget_is_spent_by_refusals_only_and_is_per_room`, `openroom-http::tests::smoke::only_a_refused_join_spends_the_strict_budget` |
+| **429 + `Retry-After` on the real HTTP surface; creates have their own bucket** | `openroom-http::tests::smoke::only_a_refused_join_spends_the_strict_budget` |
+| **the total per-address budget caps successful joins too** | `openroom-http::tests::smoke::the_total_address_budget_caps_every_attempt_not_just_failures` |
+| the uniform join refusal ("no such room, or the room password is wrong") is unchanged by the limit | same test (first attempt) and `openroom-http::tests::smoke::a_passcode_room_admits_by_password_and_refuses_the_wrong_one` |
 
 ## Consequences
 

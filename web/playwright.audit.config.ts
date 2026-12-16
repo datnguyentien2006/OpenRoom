@@ -12,7 +12,7 @@ import { defineConfig } from "@playwright/test";
 // Same browser and fake-media arguments as the gate, so what is captured is
 // what the gate exercises.
 
-const baseURL = process.env.ZR_BASE_URL ?? "http://localhost:8080";
+const baseURL = process.env.OPENROOM_BASE_URL ?? "http://localhost:8080";
 
 const args = [
   "--use-fake-device-for-media-stream",
@@ -39,7 +39,7 @@ export default defineConfig({
     baseURL,
     channel: "chrome",
     headless: true,
-    ignoreHTTPSErrors: process.env.ZR_IGNORE_HTTPS_ERRORS === "1",
+    ignoreHTTPSErrors: process.env.OPENROOM_IGNORE_HTTPS_ERRORS === "1",
     launchOptions: { args },
     trace: "off",
     screenshot: "only-on-failure",

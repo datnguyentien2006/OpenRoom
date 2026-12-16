@@ -70,7 +70,7 @@ jobs:
         timeout-minutes: 25
         # `--locked`: the checked-in lock file must not move. The Windows graph
         # resolves str0m's `wincrypto` provider, so no OpenSSL is needed.
-        run: cargo check --locked -p zoom-client-core -p zoom-client-media -p zoom-desktop
+        run: cargo check --locked -p openroom-client-core -p openroom-client-media -p openroom-desktop
 
       - name: cargo check (Media Foundation camera adapter)
         timeout-minutes: 15
@@ -79,7 +79,7 @@ jobs:
         # SDK headers (`x86_64-pc-windows-gnu` is what the local gate can reach).
         # It builds, nothing opens a device - `docs/desktop-manual-checklist.md`
         # §1 owns that, and this runner has no camera.
-        run: cargo check --locked -p zoom-client-media --features camera-mf --all-targets
+        run: cargo check --locked -p openroom-client-media --features camera-mf --all-targets
 
       - name: cargo check (Windows Graphics Capture screen adapter)
         timeout-minutes: 15
@@ -88,11 +88,11 @@ jobs:
         # real SDK headers. It builds, nothing opens a display - this runner has
         # no interactive desktop, so the device run stays with the operator
         # (`docs/desktop-manual-checklist.md` §5).
-        run: cargo check --locked -p zoom-client-media --features screen-wgc --all-targets
+        run: cargo check --locked -p openroom-client-media --features screen-wgc --all-targets
 
       - name: cargo test (headless)
         timeout-minutes: 30
         # The desktop UI tests use iced_test's off-screen `Simulator` and the
         # media tests run the client against the real SFU over loopback UDP, so
         # the job needs no window, no display and no sound card.
-        run: cargo test --locked -p zoom-client-core -p zoom-client-media -p zoom-desktop
+        run: cargo test --locked -p openroom-client-core -p openroom-client-media -p openroom-desktop

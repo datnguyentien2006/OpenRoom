@@ -2,11 +2,11 @@
 """Attribute the audio jitter of one run to its SFU and to the encoder/transport
 legs, from the two logs a run already writes.
 
-    scripts/audio-jitter-attribution.py <zoomd.log> <client.log> [--label NAME]
+    scripts/audio-jitter-attribution.py <openroomd.log> <client.log> [--label NAME]
 
 Inputs (both are plain text):
 
-  * `zoomd.log`  - the media thread's once-a-minute
+  * `openroomd.log`  - the media thread's once-a-minute
     `sfu audio residence (udp receive to send turn) p50_us=... p95_us=...`
     line: the residence **inside the SFU**, from the UDP receive of an audio
     access unit to the subscriber's send turn, and its `handoff_*` sub-leg
@@ -57,12 +57,12 @@ def strip_ansi(line):
 
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=False)
-    ap.add_argument("zoomd_log")
+    ap.add_argument("openroomd_log")
     ap.add_argument("client_log")
     ap.add_argument("--label", default="run")
     args, _ = ap.parse_known_args()
 
-    zd = read(args.zoomd_log)
+    zd = read(args.openroomd_log)
     cl = read(args.client_log)
     if zd is None and cl is None:
         print(f"{args.label}: neither log found", file=sys.stderr)
@@ -92,14 +92,14 @@ def main() -> int:
     print("# leg                            p50_ms   p95_ms   p99_ms   how")
     if res:
         print(f"  SFU residence (recv->send)     {res[1]/1000:7.2f} {res[2]/1000:8.2f} "
-              f"{res[3]/1000:8.2f}   zoomd 'sfu audio residence', n={int(res[0])}")
+              f"{res[3]/1000:8.2f}   openroomd 'sfu audio residence', n={int(res[0])}")
         print(f"    of which recv->hand-off      {res[5]/1000:7.2f} {res[6]/1000:8.2f} "
-              f"{'':>8}   zoomd handoff_* (same line)")
+              f"{'':>8}   openroomd handoff_* (same line)")
         print(f"  SFU added spread (p95-p50)     {(res[2]-res[1])/1000:7.2f} "
               f"{(res[4]-res[1])/1000:8.2f} {'':>8}   the residence's own variation")
     else:
         print("  SFU residence (recv->send)           -        -        -   "
-              "no 'sfu audio residence' line in the zoomd log")
+              "no 'sfu audio residence' line in the openroomd log")
     if arr:
         print(f"  client inter-arrival dev.      {med(j50):7.2f} {med(j95):8.2f} "
               f"{med(j99):8.2f}   client 'audio path' jitter_*_ms, median over {len(arr)} per-minute lines")

@@ -10,9 +10,9 @@ import { t } from "./i18n";
 export type DeviceKind = "audioinput" | "videoinput" | "audiooutput";
 
 const KEYS: Record<DeviceKind, string> = {
-  audioinput: "zr.mic",
-  videoinput: "zr.cam",
-  audiooutput: "zr.speaker",
+  audioinput: "or.mic",
+  videoinput: "or.cam",
+  audiooutput: "or.speaker",
 };
 
 export function getPreferred(kind: DeviceKind): string | undefined {

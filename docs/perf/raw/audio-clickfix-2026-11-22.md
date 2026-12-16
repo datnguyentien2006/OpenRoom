@@ -2,7 +2,7 @@
 
 Spec 2.6. The fixes in this round (`conceal.rs`, the jitter tail, the mixer's
 soft knee, the device callback) are each proven by a virtual-time scenario in
-`crates/zoom-client-media/tests/click_scenarios.rs`. This file is the other half:
+`crates/openroom-client-media/tests/click_scenarios.rs`. This file is the other half:
 the same speech through the **real** path, to check that the product path is not
 grossly clicking and to put the calibrated metric on a real capture. What it
 shows — and what it cannot — is stated first, because the result is a null one.
@@ -76,7 +76,7 @@ it.
 
 ## What the fixes rest on instead
 
-`crates/zoom-client-media/tests/click_scenarios.rs` — seven virtual-time runs of
+`crates/openroom-client-media/tests/click_scenarios.rs` — seven virtual-time runs of
 the real `Mixer`, jitter buffer and `BoundaryConceal`, measured with the same
 metric: each concealed case is **0 events**, and the same case with the old zero
 fill is **> 0**, so the zero is not vacuous. Alongside them, the per-mechanism

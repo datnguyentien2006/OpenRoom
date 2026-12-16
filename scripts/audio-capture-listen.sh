@@ -13,9 +13,9 @@
 #   # 2. In Chrome: register, start/join a meeting, allow the microphone, and
 #   #    copy the room id out of the URL.
 #   # 3. In WSL: record that room while you speak in bursts.
-#   ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh           # default
-#   ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=40 bash scripts/audio-capture-listen.sh
-#   ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=60 bash scripts/audio-capture-listen.sh
+#   OPENROOM_ROOM=<room-id> bash scripts/audio-capture-listen.sh           # default
+#   OPENROOM_ROOM=<room-id> PULSE_LATENCY_MSEC=40 bash scripts/audio-capture-listen.sh
+#   OPENROOM_ROOM=<room-id> PULSE_LATENCY_MSEC=60 bash scripts/audio-capture-listen.sh
 #
 # PULSE_LATENCY_MSEC is applied to the **client only**; `parec` is launched with
 # `env -u PULSE_LATENCY_MSEC` so the recorder's buffer is constant across runs.
@@ -26,25 +26,25 @@
 # prints the Windows path when it is done.
 #
 #   OUT=/some/dir   override the output directory
-#   ZR_SERVER       the server the client joins (default http://127.0.0.1:8080)
+#   OPENROOM_SERVER       the server the client joins (default http://127.0.0.1:8080)
 set -uo pipefail
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/openroom-target}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
-BIN="$CARGO_TARGET_DIR/release/zoom-desktop"
-LOG="/tmp/zr-ear"
+BIN="$CARGO_TARGET_DIR/release/openroom-desktop"
+LOG="/tmp/openroom-ear"
 MINUTES="${1:-5}"
 RATE=48000
 CHANNELS=2
 
-server="${ZR_SERVER:-http://127.0.0.1:8080}"
-room="${ZR_ROOM:-}"
+server="${OPENROOM_SERVER:-http://127.0.0.1:8080}"
+room="${OPENROOM_ROOM:-}"
 if [ -z "$room" ]; then
-  echo "audio-capture-listen: ZR_ROOM is unset." >&2
+  echo "audio-capture-listen: OPENROOM_ROOM is unset." >&2
   echo "  1) on Windows:  .\\scripts\\e2e.ps1 -Serve" >&2
   echo "  2) in Chrome:   join a meeting, allow the microphone, copy the room id" >&2
-  echo "  3) in WSL:      ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh" >&2
+  echo "  3) in WSL:      OPENROOM_ROOM=<room-id> bash scripts/audio-capture-listen.sh" >&2
   exit 2
 fi
 if ! command -v parec >/dev/null 2>&1 || ! command -v pactl >/dev/null 2>&1; then
@@ -62,7 +62,7 @@ default_out() {
   # `wslpath -u ""` answers `.`, which would put the voice in the repo; only
   # convert a real Windows path.
   if [ -n "$p" ]; then u="$(wslpath -u "$p" 2>/dev/null)"; fi
-  if [ -n "${u:-}" ] && [ -d "$u" ]; then echo "$u/zr-ear"; else echo "$HOME/zr-ear"; fi
+  if [ -n "${u:-}" ] && [ -d "$u" ]; then echo "$u/openroom-ear"; else echo "$HOME/openroom-ear"; fi
 }
 OUT="${OUT:-$(default_out)}"
 mkdir -p "$OUT" "$LOG"
@@ -72,29 +72,29 @@ wav="$OUT/ear-$stamp.wav"
 events="$OUT/ear-$stamp.events.txt"
 pulse="${PULSE_LATENCY_MSEC:-default}"
 
-# Record mode (spec 2.3): off unless ZR_RECORD is set. On, the client taps every
+# Record mode (spec 2.3): off unless OPENROOM_RECORD is set. On, the client taps every
 # audio stage plus the received RTP payloads into a run directory, and the
 # verdict runs on the way out. The taps are bounded (a fixed ring per stage and
 # a per-stage byte cap), so a long meeting cannot fill the disk.
 rec=0
-case "${ZR_RECORD:-}" in 1|on|true|yes) rec=1 ;; esac
+case "${OPENROOM_RECORD:-}" in 1|on|true|yes) rec=1 ;; esac
 if [ "$rec" = 1 ]; then
-  ZR_RECORD=1
-  ZR_RECORD_DIR="${ZR_RECORD_DIR:-$OUT/rec-$stamp}"
-  export ZR_RECORD ZR_RECORD_DIR
-  mkdir -p "$ZR_RECORD_DIR"
+  OPENROOM_RECORD=1
+  OPENROOM_RECORD_DIR="${OPENROOM_RECORD_DIR:-$OUT/rec-$stamp}"
+  export OPENROOM_RECORD OPENROOM_RECORD_DIR
+  mkdir -p "$OPENROOM_RECORD_DIR"
 fi
 
 echo "audio-capture-listen: $MINUTES min, Pulse=$pulse, room=$room"
 echo "  out: $OUT  (play the WAV on Windows with headphones)"
 if [ "$rec" = 1 ]; then
-  echo "  record: $ZR_RECORD_DIR (stage taps, RTP, offline reference, verdict)"
+  echo "  record: $OPENROOM_RECORD_DIR (stage taps, RTP, offline reference, verdict)"
 fi
 echo "  speak in 10 s bursts with 10 s silences, at least six bursts" >&2
 
 # --- build the client with the device backend --------------------------------
 cd "$ROOT" || exit 1
-cargo build --release -p zoom-desktop --features audio-device || exit 1
+cargo build --release -p openroom-desktop --features audio-device || exit 1
 [ -x "$BIN" ] || { echo "audio-capture-listen: $BIN missing" >&2; exit 3; }
 
 # --- capture the sink monitor and run the client -----------------------------
@@ -125,17 +125,17 @@ parec_pid=$!
 # where the recorder inherited it too, and the ear reported "buzzy" on a run whose
 # recorder was as tight as the client. The client env below is the only place the
 # variable is applied.
-client_env=(ZR_SERVER="$server" ZR_ROOM="$room" ZR_NAME="Listen"
-            ZR_AUDIO_JITTER="${ZR_AUDIO_JITTER:-mean}"
-            ZR_RECORD="${ZR_RECORD:-0}" ZR_RECORD_DIR="${ZR_RECORD_DIR:-}"
+client_env=(OPENROOM_SERVER="$server" OPENROOM_ROOM="$room" OPENROOM_NAME="Listen"
+            OPENROOM_AUDIO_JITTER="${OPENROOM_AUDIO_JITTER:-mean}"
+            OPENROOM_RECORD="${OPENROOM_RECORD:-0}" OPENROOM_RECORD_DIR="${OPENROOM_RECORD_DIR:-}"
             # The app joins a room from the environment only in measurement
             # mode. Without the probe gate it sits on the welcome screen, opens
             # no speaker, and the monitor records silence — the client log then
             # has no "audio output device opened" line and the record taps stay
-            # empty. `ZR_BUDGET_SECONDS` ends the run at the listening window, so
+            # empty. `OPENROOM_BUDGET_SECONDS` ends the run at the listening window, so
             # the app exits through its own path (which finalizes the recorder).
-            ZR_BUDGET_PROBE="$LOG/probe.json" ZR_BUDGET_SCREEN="meeting"
-            ZR_BUDGET_SECONDS="$((MINUTES * 60))")
+            OPENROOM_BUDGET_PROBE="$LOG/probe.json" OPENROOM_BUDGET_SCREEN="meeting"
+            OPENROOM_BUDGET_SECONDS="$((MINUTES * 60))")
 if [ -n "${PULSE_LATENCY_MSEC:-}" ]; then
   client_env+=(PULSE_LATENCY_MSEC="$PULSE_LATENCY_MSEC")
 fi
@@ -149,8 +149,8 @@ echo "audio-capture-listen: client exited $rc (124 = its own window closed first
 if [ "$rec" = 1 ]; then
   echo "" >&2
   echo "--- record-mode verdict ---" >&2
-  python3 "$ROOT/scripts/audio-record-verdict.py" "$ZR_RECORD_DIR" || true
-  du -sh "$ZR_RECORD_DIR" 2>/dev/null | sed 's/^/  record disk: /' >&2
+  python3 "$ROOT/scripts/audio-record-verdict.py" "$OPENROOM_RECORD_DIR" || true
+  du -sh "$OPENROOM_RECORD_DIR" 2>/dev/null | sed 's/^/  record disk: /' >&2
 fi
 
 # --- WAV, so the operator can play it on Windows -----------------------------

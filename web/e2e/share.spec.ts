@@ -88,7 +88,7 @@ test("the share QR decodes to the invitation link, which round-trips back into t
     const guest = await guestCtx.newPage();
     try {
       await guest.goto(link!);
-      await guest.waitForFunction(() => typeof window.__zr === "object");
+      await guest.waitForFunction(() => typeof window.__or === "object");
       await expect(guest.locator("#view-welcome")).toBeVisible();
       await expect(guest.locator("#f-room")).toHaveValue(host.room);
       await expect(guest.locator("#f-join-passcode")).toHaveValue(host.passcode);
@@ -141,8 +141,8 @@ test("an anonymous boot asks for no account and keeps the credential in sessionS
 
     // The credential is a tab-scoped secret: sessionStorage, never localStorage.
     const held = await page.evaluate(() => ({
-      session: sessionStorage.getItem("zr.participant"),
-      local: localStorage.getItem("zr.participant"),
+      session: sessionStorage.getItem("or.participant"),
+      local: localStorage.getItem("or.participant"),
     }));
     expect(held.local, "a room credential must not outlive the tab").toBeNull();
     const cred = JSON.parse(held.session ?? "{}") as { room_id?: string; token?: string };
@@ -153,7 +153,7 @@ test("an anonymous boot asks for no account and keeps the credential in sessionS
   }
 });
 
-test("the signalling socket offers zr.v1 and the credential, and the server answers zr.v1", async ({
+test("the signalling socket offers or.v1 and the credential, and the server answers or.v1", async ({
   browser,
 }) => {
   const host = await toShareScreen(browser);
@@ -171,14 +171,14 @@ test("the signalling socket offers zr.v1 and the credential, and the server answ
     const result = await host.page.evaluate(
       ([roomId]) =>
         new Promise<{ protocol: string; token: string }>((resolve, reject) => {
-          const cred = JSON.parse(sessionStorage.getItem("zr.participant") ?? "{}") as {
+          const cred = JSON.parse(sessionStorage.getItem("or.participant") ?? "{}") as {
             token?: string;
           };
           const token = cred.token ?? "";
           const scheme = location.protocol === "https:" ? "wss" : "ws";
           const ws = new WebSocket(`${scheme}://${location.host}/api/rooms/${encodeURIComponent(roomId!)}/ws`, [
-            "zr.v1",
-            `zr.auth.${token}`,
+            "or.v1",
+            `or.auth.${token}`,
           ]);
           const timer = setTimeout(() => reject(new Error("the socket never opened")), 15_000);
           ws.onopen = () => {
@@ -195,7 +195,7 @@ test("the signalling socket offers zr.v1 and the credential, and the server answ
       [room],
     );
     expect(result.token, "there was a credential to offer").toBeTruthy();
-    expect(result.protocol, "the server selects the family protocol").toBe("zr.v1");
+    expect(result.protocol, "the server selects the family protocol").toBe("or.v1");
     expect(result.protocol, "and never the credential").not.toContain(result.token);
   } finally {
     await host.close();

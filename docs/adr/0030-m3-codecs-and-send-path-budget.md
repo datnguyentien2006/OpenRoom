@@ -3,7 +3,7 @@
 **Status:** accepted (2026-11-23) for the codecs, the dependencies and the budget;
 the echo-canceller half was *decided by measurement* and then updated by the
 **Track 1B acceptance (2026-11-27)**: the pure-Rust **AEC3** (`sonora` 0.3.0) is
-now the **shipped default** (`ZR_AEC` unset), with `ZR_AEC=off`/`headset-only`
+now the **shipped default** (`OPENROOM_AEC` unset), with `OPENROOM_AEC=off`/`headset-only`
 opting back to `NoCanceller` and its visible warning (§"Decision — echo
 cancellation", and the acceptance update at the end of that section). The **send
 path is implemented** (`5741360` + the pass recorded in
@@ -61,7 +61,7 @@ no bundled ffmpeg.
   same crate (or, in a later round, use Media Foundation's hardware encoder). No
   `cfg(windows)` binary had ever *executed* here when this was written
   ([ADR-0023](0023-native-desktop-client.md)); the 2026-11-26 native bring-up gave
-  the MSVC toolchain a venue and `zoom-desktop` — which links OpenH264 — built and
+  the MSVC toolchain a venue and `openroom-desktop` — which links OpenH264 — built and
   ran ([receipt](../perf/raw/windows-native-2026-11-26.txt)). The MSVC *compile* is
   therefore verified; an actual encode in a meeting is not, and Media Foundation's
   hardware encoder is not built. Both carry a row in
@@ -181,7 +181,7 @@ approval**; none is taken here.
 ## Decision — echo cancellation: pure-Rust NLMS, decided by measurement
 
 **The measured candidate is a pure-Rust NLMS filter with a fast-attack double-talk
-detector (`crates/zoom-client-media/src/aec.rs`). It is an *experimental* canceller
+detector (`crates/openroom-client-media/src/aec.rs`). It is an *experimental* canceller
 available in the library — [`SendPath`] takes any canceller — but **the shipped
 client wires `NoCanceller` and exposes no switch**, so "opt-in" describes the API,
 not something a participant can select: the default stays headset-only (as of
@@ -196,7 +196,7 @@ construction — so **`webrtc-audio-processing` (AEC3) is not taken.**
 The directive's test: on a synthetic echo path (delay 50–200 ms, gain, noise, a
 double-talk segment) reach **ERLE ≥ 20 dB** with no damage to near-end speech, *or*
 adopt headset-only with a visible warning. The measurement
-(`cargo run -p zoom-client-media --example aec_measure`; receipt
+(`cargo run -p openroom-client-media --example aec_measure`; receipt
 [`perf/raw/m3-aec-2026-11-23.txt`](../perf/raw/m3-aec-2026-11-23.txt)) clears it:
 
 | background noise | delay sweep | ERLE | near-end preservation |
@@ -281,7 +281,7 @@ taken.
 path — an exactly-known delay and a short tail — not a real acoustic loop, and this
 host's only audio venue (WSLg, ~1 s output buffering) cannot represent one (the note
 in [`../m3-plan.md`](../m3-plan.md) says why). **`Nlms` is therefore UNVERIFIED on
-real acoustics** and is not the shipped *default*: under the `ZR_AEC=off`/
+real acoustics** and is not the shipped *default*: under the `OPENROOM_AEC=off`/
 `headset-only` opt-out no UI text, README or document claims echo *is* cancelled for
 it — the dock says the opposite, that echo cancellation is **off**. (The wiring
 below changes only the path a selected canceller takes.) The send path now reads the **device-layer** delay at open — the
@@ -290,7 +290,7 @@ capture callback's `InputCallbackInfo` gap plus the output stream's
 reference, and tracks the play-to-capture delay live by cross-correlating that
 reference against the capture (`crate::aec::DelayEstimator`), logging
 `aec_dev_delay_ms`/`aec_est_delay_ms` and handing a settled estimate to a
-canceller (`ZR_AEC=nlms` at this point; AEC3 became the default at the acceptance
+canceller (`OPENROOM_AEC=nlms` at this point; AEC3 became the default at the acceptance
 update below). The acoustic-path component and any
 real-room behaviour are **not** measured here; the number is **not**
 `mouth_to_ear_ms`, which is the network/jitter/device latency of *other people's*
@@ -299,14 +299,14 @@ the [`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §3 rows
 (9–11).
 
 **Wiring (Track 1B, 2026-11-27) — the switch the sentence above said did not
-exist.** The client exposes it: `ZR_AEC=nlms` selects the experimental `Nlms`,
-and `ZR_AEC=aec3` selects the pure-Rust `sonora` 0.3.0 AEC3
-(`crates/zoom-client-media/src/aec3.rs`, built behind the `EchoCanceller` seam and
-chosen once in `crates/zoom-desktop/src/media.rs`). **This paragraph was written
+exist.** The client exposes it: `OPENROOM_AEC=nlms` selects the experimental `Nlms`,
+and `OPENROOM_AEC=aec3` selects the pure-Rust `sonora` 0.3.0 AEC3
+(`crates/openroom-client-media/src/aec3.rs`, built behind the `EchoCanceller` seam and
+chosen once in `crates/openroom-desktop/src/media.rs`). **This paragraph was written
 while AEC3 was opt-in; it is the shipped default as of the acceptance update
 below.** The dock's "echo cancellation off — use headphones" warning is hidden
 while AEC3 or `nlms` is active, because the path is no longer the un-cancelled
-`NoCanceller`; it shows only under the explicit `ZR_AEC=off`/`headset-only`
+`NoCanceller`; it shows only under the explicit `OPENROOM_AEC=off`/`headset-only`
 opt-out. AEC3's gate-venue cost, dependency `unsafe` audit and send-path timing
 are in
 [`../perf/raw/track1b-sonora-audit-2026-11-27.txt`](../perf/raw/track1b-sonora-audit-2026-11-27.txt).
@@ -332,9 +332,9 @@ carried loud echo). Measured, 15 s rounds:
 clipping. Receipt:
 [`../perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](../perf/raw/track1b-aec3-ear-check-2026-11-27.txt).
 
-**Decision:** `ZR_AEC` unset now selects `Aec3Canceller` (`sonora` 0.3.0, AEC3
-only; NS and AGC2 off). `ZR_AEC=off` / `headset-only` selects the un-cancelled
-`NoCanceller` and shows the dock warning; `ZR_AEC=nlms` is unchanged.
+**Decision:** `OPENROOM_AEC` unset now selects `Aec3Canceller` (`sonora` 0.3.0, AEC3
+only; NS and AGC2 off). `OPENROOM_AEC=off` / `headset-only` selects the un-cancelled
+`NoCanceller` and shows the dock warning; `OPENROOM_AEC=nlms` is unchanged.
 
 **Honest scope:** the harness exercises the product's own WASAPI +
 `Fade-in -> AEC3 -> RNNoise` send path on one machine. It is **not** a two-device

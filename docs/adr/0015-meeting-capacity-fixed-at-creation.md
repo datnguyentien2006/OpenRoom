@@ -6,7 +6,7 @@
 implementation (`capacity_comes_from_the_callers_limits`,
 `the_entitlement_add_on_admits_the_101st`), which this ADR replaces; both tests
 were rewritten and the change is logged in their replacements.
-**Related:** ADR-0011 (where the rule lives: zoom-domain), Phase 2a
+**Related:** ADR-0011 (where the rule lives: openroom-domain), Phase 2a
 (architecture §10).
 
 ## Context
@@ -73,12 +73,12 @@ Automated, no manual testing required:
 
 | rule | test |
 |---|---|
-| free host ⇒ 101st refused even with a large joiner | `zoom-app::rooms::tests::a_free_hosts_room_refuses_the_101st_even_if_the_joiner_has_the_add_on` |
-| host on the add-on ⇒ 101st admitted | `zoom-app::rooms::tests::a_host_with_the_add_on_opens_a_room_the_101st_can_enter` |
-| free-plan guest joins a large room with seats spare | `zoom-app::rooms::tests::a_free_plan_guest_joins_a_large_room_while_seats_remain` |
-| cap fixed at creation, joiner plan absent from the signature | `zoom-domain::room::tests::capacity_is_the_meetings_own_fixed_at_creation` |
-| transfer keeps the cap | `zoom-domain::room::tests::host_transfer_keeps_the_meetings_cap` |
-| corrupt store with `cap: 0` refused | `zoom-app::rooms::tests::a_corrupt_or_inconsistent_store_is_refused_not_trusted` |
+| free host ⇒ 101st refused even with a large joiner | `openroom-app::rooms::tests::a_free_hosts_room_refuses_the_101st_even_if_the_joiner_has_the_add_on` |
+| host on the add-on ⇒ 101st admitted | `openroom-app::rooms::tests::a_host_with_the_add_on_opens_a_room_the_101st_can_enter` |
+| free-plan guest joins a large room with seats spare | `openroom-app::rooms::tests::a_free_plan_guest_joins_a_large_room_while_seats_remain` |
+| cap fixed at creation, joiner plan absent from the signature | `openroom-domain::room::tests::capacity_is_the_meetings_own_fixed_at_creation` |
+| transfer keeps the cap | `openroom-domain::room::tests::host_transfer_keeps_the_meetings_cap` |
+| corrupt store with `cap: 0` refused | `openroom-app::rooms::tests::a_corrupt_or_inconsistent_store_is_refused_not_trusted` |
 
 The old tests were removed, not kept green: they asserted the reversed rule by
 name as well as by content.

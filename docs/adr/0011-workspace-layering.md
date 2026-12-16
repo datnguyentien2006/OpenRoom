@@ -25,15 +25,15 @@ binaries  →  adapters  →  app  →  domain
 
 | Layer | Crates | May know about |
 |---|---|---|
-| domain | `zoom-domain` | nothing else in the tree — no tokio, no axum, no str0m, no sockets |
-| app | `zoom-app` | `zoom-domain` |
-| adapters | `zoom-http`, `zoom-media` | `zoom-app`, `zoom-domain`, and their own transport |
-| binaries | `zoomd` | everything below it |
+| domain | `openroom-domain` | nothing else in the tree — no tokio, no axum, no str0m, no sockets |
+| app | `openroom-app` | `openroom-domain` |
+| adapters | `openroom-http`, `openroom-media` | `openroom-app`, `openroom-domain`, and their own transport |
+| binaries | `openroomd` | everything below it |
 
-- **Every authorisation decision lives in `zoom-app` or `zoom-domain`.** The HTTP
+- **Every authorisation decision lives in `openroom-app` or `openroom-domain`.** The HTTP
   layer authenticates the session and delegates; it never decides policy. The
   WebSocket adapter and the media adapter both ask the same app service.
-- **`zoom-media` owns transport, not policy.** Room membership and who may
+- **`openroom-media` owns transport, not policy.** Room membership and who may
   publish are app decisions; the SFU owns UDP, DTLS/SRTP, RTP forwarding and the
   layer policy measured in S5.
 - **Phase 1 runs one media thread** (`shards = 1`). The sharded design in
@@ -61,10 +61,10 @@ binaries  →  adapters  →  app  →  domain
 - More crates and more plumbing than one flat workspace: a request crosses
   adapter → app → domain, and the types at each boundary have to be converted.
 - The rule is social as well as mechanical: nothing stops an adapter from
-  reaching around `zoom-app` into `zoom-domain` for a shortcut. Reviews are what
-  hold the line, and `zoom-http`'s module docs restate it where it is easiest to
+  reaching around `openroom-app` into `openroom-domain` for a shortcut. Reviews are what
+  hold the line, and `openroom-http`'s module docs restate it where it is easiest to
   break.
-- `zoom-app` must stay transport-free, which sometimes means defining a
+- `openroom-app` must stay transport-free, which sometimes means defining a
   transport-neutral error and mapping it per adapter instead of reusing an HTTP
   status.
 

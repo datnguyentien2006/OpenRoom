@@ -13,9 +13,9 @@
 // own bundle. Both come from the browser itself, via CDP.
 //
 // Run it:
-//   $env:ZR_CLIENTLOAD="1"; .\scripts\e2e.ps1 -Spec clientload.spec.ts
+//   $env:OPENROOM_CLIENTLOAD="1"; .\scripts\e2e.ps1 -Spec clientload.spec.ts
 //
-// It is skipped unless ZR_CLIENTLOAD is set, because ten minutes of tracing
+// It is skipped unless OPENROOM_CLIENTLOAD is set, because ten minutes of tracing
 // has no business inside the ordinary gate.
 import { expect, test, CDPSession } from "@playwright/test";
 import { spawn, ChildProcess } from "node:child_process";
@@ -24,15 +24,20 @@ import path from "node:path";
 
 import { accountId, createRoom, poll, roster, signIn, tiles } from "./helpers";
 
-const ENABLED = process.env.ZR_CLIENTLOAD === "1";
-const PUBLISHERS = Number(process.env.ZR_CLIENTLOAD_PEERS ?? 19);
-const MINUTES = Number(process.env.ZR_CLIENTLOAD_MINUTES ?? 10);
-const TRACE_SECONDS = Number(process.env.ZR_CLIENTLOAD_TRACE_SECONDS ?? 60);
-const LOADER = "/mnt/c/Zoom-Rust/spikes/s6-load/target/release/s6-load";
-const ASSETS = "/mnt/c/Zoom-Rust/spikes/s6-load/assets";
-const DISTRO = process.env.ZR_WSL_DISTRO ?? "Ubuntu-24.04";
+const ENABLED = process.env.OPENROOM_CLIENTLOAD === "1";
+const PUBLISHERS = Number(process.env.OPENROOM_CLIENTLOAD_PEERS ?? 19);
+const MINUTES = Number(process.env.OPENROOM_CLIENTLOAD_MINUTES ?? 10);
+const TRACE_SECONDS = Number(process.env.OPENROOM_CLIENTLOAD_TRACE_SECONDS ?? 60);
+const ROOT_WSL = (() => {
+  const w = path.resolve(process.cwd(), "..").replace(/\\/g, "/");
+  const m = w.match(/^([A-Za-z]):\/(.*)$/);
+  return m ? "/mnt/" + m[1].toLowerCase() + "/" + m[2] : w;
+})();
+const LOADER = `${ROOT_WSL}/spikes/s6-load/target/release/s6-load`;
+const ASSETS = `${ROOT_WSL}/spikes/s6-load/assets`;
+const DISTRO = process.env.OPENROOM_WSL_DISTRO ?? "Ubuntu-24.04";
 
-test.skip(!ENABLED, "set ZR_CLIENTLOAD=1 to run the 10-minute client-load audit");
+test.skip(!ENABLED, "set OPENROOM_CLIENTLOAD=1 to run the 10-minute client-load audit");
 test.setTimeout((MINUTES + 6) * 60_000);
 
 type Metrics = Record<string, number>;
@@ -299,7 +304,7 @@ test("20-person meeting: where the browser spends its CPU", async ({ page, conte
     const raw = await readStream(cdp, stream as string);
     // Debugging hook: keep the raw trace when asked. It is tens to hundreds of
     // megabytes, so it is never written by default.
-    const traceFile = process.env.ZR_CLIENTLOAD_TRACE;
+    const traceFile = process.env.OPENROOM_CLIENTLOAD_TRACE;
     if (traceFile) {
       fs.writeFileSync(traceFile, raw);
       console.log(`raw trace: ${traceFile} (${(raw.length / 1e6).toFixed(1)} MB)`);

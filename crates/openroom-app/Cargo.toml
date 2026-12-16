@@ -1,0 +1,16 @@
+[package]
+name = "openroom-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+openroom-domain = { workspace = true }
+openroom-proto = { workspace = true }
+tokio = { workspace = true }
+argon2 = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }

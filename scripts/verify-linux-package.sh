@@ -129,7 +129,7 @@ check_version() {
   line="${line%%$'\n'*}"
   note "  version: $line"
   case "$line" in
-    zoom-desktop\ *) : ;;
+    openroom-desktop\ *) : ;;
     *) fail "$bin: unexpected --version line: $line" ;;
   esac
   # build.rs stamps a bare `git rev-parse HEAD` today, so this marker would only
@@ -187,10 +187,10 @@ cd "$DIR"
 sha256sum -c SHA256SUMS >/dev/null || fail "sha256sum -c SHA256SUMS failed"
 note "SHA256SUMS: PASS ($(wc -l < SHA256SUMS | tr -d ' ') artifact(s))"
 
-deb="$(ls -1 zoom-desktop_*_"$DEB_ARCH".deb 2>/dev/null | head -1 || true)"
-[ -n "$deb" ] || fail "no .deb (zoom-desktop_*_$DEB_ARCH.deb) in $DIR"
-tbz="$(ls -1 zoom-desktop-*-linux-"$TAR_ARCH".tar.gz 2>/dev/null | head -1 || true)"
-[ -n "$tbz" ] || fail "no portable tarball (zoom-desktop-*-linux-$TAR_ARCH.tar.gz) in $DIR"
+deb="$(ls -1 openroom-desktop_*_"$DEB_ARCH".deb 2>/dev/null | head -1 || true)"
+[ -n "$deb" ] || fail "no .deb (openroom-desktop_*_$DEB_ARCH.deb) in $DIR"
+tbz="$(ls -1 openroom-desktop-*-linux-"$TAR_ARCH".tar.gz 2>/dev/null | head -1 || true)"
+[ -n "$tbz" ] || fail "no portable tarball (openroom-desktop-*-linux-$TAR_ARCH.tar.gz) in $DIR"
 
 # 2. control metadata
 pkg="$(dpkg-deb -f "$deb" Package)"
@@ -198,7 +198,7 @@ ver="$(dpkg-deb -f "$deb" Version)"
 arch="$(dpkg-deb -f "$deb" Architecture)"
 depends="$(dpkg-deb -f "$deb" Depends 2>/dev/null || true)"
 recommends="$(dpkg-deb -f "$deb" Recommends 2>/dev/null || true)"
-[ "$pkg" = "zoom-desktop" ] || fail "control Package=$pkg (want zoom-desktop)"
+[ "$pkg" = "openroom-desktop" ] || fail "control Package=$pkg (want openroom-desktop)"
 [ -n "$ver" ] || fail "control Version empty"
 [ "$arch" = "$DEB_ARCH" ] || fail "control Architecture=$arch (want $DEB_ARCH)"
 case "$depends" in *libpipewire*|*libdbus*) fail "Depends hard-links a dlopen runtime: $depends" ;; esac
@@ -211,7 +211,7 @@ note "  Recommends: $recommends"
 # 3. contents + ownership/permissions. Skip symlinks when testing the write bit:
 #    `lrwxrwxrwx` has an 11-char mode field whose 9th char is not a file write bit.
 deb_contents="$(dpkg-deb --contents "$deb")" || fail "dpkg-deb --contents failed"
-for want in './usr/bin/zoom-desktop' './usr/share/applications/zoom-desktop.desktop' './usr/share/icons/hicolor/scalable/apps/zoom-desktop.svg'; do
+for want in './usr/bin/openroom-desktop' './usr/share/applications/openroom-desktop.desktop' './usr/share/icons/hicolor/scalable/apps/openroom-desktop.svg'; do
   grep -qF -- " ${want}" <<<"$deb_contents" || fail "deb missing ${want}"
 done
 badperm="$(dpkg-deb -c "$deb" | awk 'substr($1,1,1)!="l" && substr($1,9,1)=="w" {print $6}')"
@@ -224,11 +224,11 @@ note "deb contents/ownership/permissions: PASS"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 dpkg-deb -x "$deb" "$TMP/deb" || fail "dpkg-deb -x failed"
-debbin="$TMP/deb/usr/bin/zoom-desktop"
+debbin="$TMP/deb/usr/bin/openroom-desktop"
 mkdir -p "$TMP/tar"
 tar -xzf "$tbz" -C "$TMP/tar" || fail "tar extraction failed"
-tarbin="$(find "$TMP/tar" -type f -name zoom-desktop -perm -u+x -print -quit)"
-[ -n "$tarbin" ] || fail "no executable zoom-desktop inside $tbz"
+tarbin="$(find "$TMP/tar" -type f -name openroom-desktop -perm -u+x -print -quit)"
+[ -n "$tarbin" ] || fail "no executable openroom-desktop inside $tbz"
 
 note "deb binary --version:"
 check_version "$debbin" "$head"
@@ -256,18 +256,18 @@ else
 fi
 
 # 6. desktop + icon + AppDir
-check_desktop_file "$TMP/deb/usr/share/applications/zoom-desktop.desktop"
-check_desktop_file "$DIR/zoom-desktop.AppDir/zoom-desktop.desktop"
-svg="$DIR/zoom-desktop.AppDir/zoom-desktop.svg"
-[ -f "$svg" ] || svg="$TMP/deb/usr/share/icons/hicolor/scalable/apps/zoom-desktop.svg"
+check_desktop_file "$TMP/deb/usr/share/applications/openroom-desktop.desktop"
+check_desktop_file "$DIR/openroom-desktop.AppDir/openroom-desktop.desktop"
+svg="$DIR/openroom-desktop.AppDir/openroom-desktop.svg"
+[ -f "$svg" ] || svg="$TMP/deb/usr/share/icons/hicolor/scalable/apps/openroom-desktop.svg"
 python3 - "$svg" <<'PY' || fail "icon is not well-formed XML: $svg"
 import sys, xml.etree.ElementTree as ET
 ET.parse(sys.argv[1])
 print("verify-linux-package: svg: PASS (" + sys.argv[1] + ")")
 PY
 
-[ -x "$DIR/zoom-desktop.AppDir/AppRun" ] || fail "AppDir/AppRun is not executable"
-[ -x "$DIR/zoom-desktop.AppDir/usr/bin/zoom-desktop" ] || fail "AppDir/usr/bin/zoom-desktop missing/not executable"
+[ -x "$DIR/openroom-desktop.AppDir/AppRun" ] || fail "AppDir/AppRun is not executable"
+[ -x "$DIR/openroom-desktop.AppDir/usr/bin/openroom-desktop" ] || fail "AppDir/usr/bin/openroom-desktop missing/not executable"
 note "AppDir layout: PASS"
 
 echo "verify-linux-package: PASS ($DIR: $deb, $tbz, AppDir)"

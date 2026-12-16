@@ -18,15 +18,15 @@ automated can substitute for.
 
 Two desktop-side gaps were found when confirming the clean state on 2026-11-23
 and are the operator's to close: the revert left **two inbound firewall rules**
-(`ZoomRS LAN TCP 8443`, `ZoomRS LAN UDP 7000`) in the standard store (removal
+(`OpenRoom LAN TCP 8443`, `OpenRoom LAN UDP 7000`) in the standard store (removal
 needs an **elevated** shell), and the dev leaf still carries the LAN address in
-its SAN (`%LOCALAPPDATA%\mkcert\zoomrs\dev.pem`; a pre-LAN backup exists).
+its SAN (`%LOCALAPPDATA%\mkcert\openroom\dev.pem`; a pre-LAN backup exists).
 
 ## 1. What must be true first (both of these)
 
 | # | Requirement | Why | Where it is written |
 |---|---|---|---|
-| B1 | The phone can **route** to the server | Option A (WSL mirrored networking) was applied on 2026-11-23 and made `zoomd` share this machine's LAN address, with `hostAddressLoopback` making that same address work from this PC's own browser. It is a **prerequisite, currently reverted**: re-apply `lan-setup.ps1` (and `wsl --shutdown`), then §3 confirms the route from the phone itself | `docs/network/second-device.md` — Option A; runbook in [`network/lan-setup-howto.md`](network/lan-setup-howto.md) |
+| B1 | The phone can **route** to the server | Option A (WSL mirrored networking) was applied on 2026-11-23 and made `openroomd` share this machine's LAN address, with `hostAddressLoopback` making that same address work from this PC's own browser. It is a **prerequisite, currently reverted**: re-apply `lan-setup.ps1` (and `wsl --shutdown`), then §3 confirms the route from the phone itself | `docs/network/second-device.md` — Option A; runbook in [`network/lan-setup-howto.md`](network/lan-setup-howto.md) |
 | B2 | The page is a **secure context** | `getUserMedia` (camera + microphone) is refused on a plain `http://` page except on `localhost`. A phone opening `http://192.168.100.189:8080` is **not** `localhost`, so Chrome/Safari will block the prompt and the phone joins with no A/V | [`network/lan-setup-howto.md`](network/lan-setup-howto.md) §"The phone side" — serve the room over the repo's TLS on 8443 with the leaf whose SAN carries the LAN address (`scripts/dev-cert.ps1`), and install the mkcert `rootCA.pem` as a profile on the phone; the Android plain-HTTP flag is the no-certificate alternative |
 
 If B1 is unmet the link loads nothing; if only B2 is unmet the link loads, the
@@ -38,7 +38,7 @@ B2 first when "the call connects but I can't be heard".
 
 | # | Do | Expect |
 |---|---|---|
-| 1 | Start the server so the phone's link names the **reachable** host, not loopback: `ZR_SERVER=https://192.168.100.189:8443` (or whatever `advertise` is after B1 is fixed) | The client's share screen shows a link beginning with that host, not `127.0.0.1` |
+| 1 | Start the server so the phone's link names the **reachable** host, not loopback: `OPENROOM_SERVER=https://192.168.100.189:8443` (or whatever `advertise` is after B1 is fixed) | The client's share screen shows a link beginning with that host, not `127.0.0.1` |
 | 2 | In the native client, **Start a meeting** | The share screen appears: room ID, passcode, link, and a **200 px QR code** on the right |
 | 3 | Point the desktop's own camera at the QR (or use any QR *reader* that shows the decoded text) and read the string **without opening it** | It must read `<base>/#join=<room>&passcode=<pass>`, with the room and passcode matching the two fields on screen, byte for byte. A room ID containing `#`, `?`, `/`, `&` or a space is percent-encoded (`%23`, `%3F`, …) — that is correct, not a corruption (`link.rs`) |
 

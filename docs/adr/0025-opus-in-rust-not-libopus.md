@@ -1,8 +1,8 @@
 # ADR-0025 — Opus in Rust, not libopus
 
 **Status:** accepted (2026-11-20), implemented the same day in
-`crates/zoom-client-media/src/audio.rs` and proven end to end against the SFU by
-`crates/zoom-client-media/tests/receive.rs`.
+`crates/openroom-client-media/src/audio.rs` and proven end to end against the SFU by
+`crates/openroom-client-media/tests/receive.rs`.
 **Decision owner:** operator model of the M2 milestone
 ([`../desktop-architecture.md`](../desktop-architecture.md) §4 names Opus decode
 as M2 work).

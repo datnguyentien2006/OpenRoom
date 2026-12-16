@@ -27,7 +27,7 @@ RATE=48000
 VECTORS="01 02 03 04 05 06 07 08 09 10 11 12"
 
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/openroom-target}"
 
 mkdir -p "$WORK"
 cd "$WORK" || exit 1
@@ -86,7 +86,7 @@ echo "  compiled: $WORK/opus_compare"
 # --- 3. decode the vectors with our decoder ----------------------------------
 
 echo "== decode (pure-Rust decoder) =="
-(cd "$ROOT" && cargo run --release -q -p zoom-client-media --example opus_vectors -- \
+(cd "$ROOT" && cargo run --release -q -p openroom-client-media --example opus_vectors -- \
   "$VECDIR" "$WORK/out") || { echo "FAIL: decode"; exit 1; }
 
 # --- 4. compare, exactly as run_vectors.sh does ------------------------------

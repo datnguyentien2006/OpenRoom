@@ -16,7 +16,7 @@
 // where the prototype draws a placeholder — are masked in both images and
 // listed in docs/ui/parity.md with the reason. Nothing else is masked.
 //
-// Run: npm run parity   (needs a live zoomd; scripts/e2e.ps1 -Parity owns it)
+// Run: npm run parity   (needs a live openroomd; scripts/e2e.ps1 -Parity owns it)
 
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -38,7 +38,7 @@ import { appendRun, BASELINE, OUT } from "./report";
 import { UI_INPUT } from "../ui-out";
 
 const PROTO_DIR = join(UI_INPUT, "prototype");
-const WRITE_BASELINE = process.env.ZR_PARITY_BASELINE === "write";
+const WRITE_BASELINE = process.env.OPENROOM_PARITY_BASELINE === "write";
 /** A run may drift by this much and still be the same build; more is a change. */
 const PIXEL_SLACK = 0.02;
 /** Attribution grid, in CSS px. */
@@ -445,7 +445,7 @@ for (const screen of SCREENS) {
         if (!WRITE_BASELINE) {
           const base = baseline()[tag];
           if (base === undefined) {
-            failures.push(`${tag} regression: no baseline entry (run with ZR_PARITY_BASELINE=write)`);
+            failures.push(`${tag} regression: no baseline entry (run with OPENROOM_PARITY_BASELINE=write)`);
           } else if (ratio.ratio > base + PIXEL_SLACK) {
             failures.push(
               `${tag} regression: ${pct.toFixed(2)}% differs, baseline ${(base * 100).toFixed(2)}% ` +

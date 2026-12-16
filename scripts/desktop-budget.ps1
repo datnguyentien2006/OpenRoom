@@ -3,8 +3,8 @@
     Measure the desktop client against its budgets and print a verdict table.
 
 .DESCRIPTION
-    Builds `crates/zoom-desktop` in release, runs it under WSLg with
-    ZR_BUDGET_PROBE set, and evaluates the probe JSON against
+    Builds `crates/openroom-desktop` in release, runs it under WSLg with
+    OPENROOM_BUDGET_PROBE set, and evaluates the probe JSON against
     docs/perf/desktop-budgets.md. Exits non-zero if a budget is missed, so a
     report cannot cite this script and be wrong.
 
@@ -17,8 +17,8 @@
 
 .PARAMETER Screen
     Which screen to measure: welcome (default), share, prejoin, grid, meeting.
-    Passed to the app as ZR_BUDGET_SCREEN. `meeting` is the live run: it starts
-    zoomd and N publishers on loopback, then joins the client to the room (see
+    Passed to the app as OPENROOM_BUDGET_SCREEN. `meeting` is the live run: it starts
+    openroomd and N publishers on loopback, then joins the client to the room (see
     scripts/desktop-meeting-run.sh). It needs the room stack, so it is slower.
 
 .PARAMETER Renderer
@@ -101,7 +101,7 @@ function Get-Field($obj, [string]$path) {
 }
 
 $wslRoot = "/mnt/" + $root.Substring(0, 1).ToLower() + ($root.Substring(2) -replace '\\', '/')
-# A meeting run is a different machine: it brings up zoomd and N publishers
+# A meeting run is a different machine: it brings up openroomd and N publishers
 # itself, so it has its own runner and its own argument shape. The plain
 # screens keep the runner that only knows how to launch the app.
 $isMeeting = $Screen -eq "meeting"
@@ -110,7 +110,7 @@ $runner = if ($isMeeting) {
 } else {
     "$wslRoot/scripts/desktop-budget-run.sh"
 }
-$probe = "/tmp/zr-desktop-probe-$([guid]::NewGuid().ToString('N').Substring(0,8)).json"
+$probe = "/tmp/openroom-desktop-probe-$([guid]::NewGuid().ToString('N').Substring(0,8)).json"
 
 # The renderer is pinned the way the runners document. `sw` is software
 # (Vulkan -> lavapipe, this host's default); `hw` adds Mesa's D3D12 gallium
@@ -118,8 +118,8 @@ $probe = "/tmp/zr-desktop-probe-$([guid]::NewGuid().ToString('N').Substring(0,8)
 # `env` inside WSL because WSL does not hand arbitrary Windows environment
 # variables to the Linux process (see the note on the commit label below).
 $rendererEnv = switch ($Renderer) {
-    "hw" { @("WGPU_BACKEND=gl", "GALLIUM_DRIVER=d3d12", "ZR_BUDGET_MACHINE=wsl2-d3d12") }
-    "sw" { @("WGPU_BACKEND=vulkan", "ZR_BUDGET_MACHINE=wsl2-lavapipe") }
+    "hw" { @("WGPU_BACKEND=gl", "GALLIUM_DRIVER=d3d12", "OPENROOM_BUDGET_MACHINE=wsl2-d3d12") }
+    "sw" { @("WGPU_BACKEND=vulkan", "OPENROOM_BUDGET_MACHINE=wsl2-lavapipe") }
     default { @() }
 }
 
@@ -136,7 +136,7 @@ $treeDirty = @(& git status --porcelain -- crates Cargo.toml Cargo.lock).Count -
 $commitLabel = if ($treeDirty) { "$commit+dirty" } else { $commit }
 # The label is passed to the runner as an argument, not through the
 # environment: WSL only crosses the variables listed in WSLENV, so an exported
-# ZR_BUDGET_COMMIT never reached the probe and every raw file said "unknown".
+# OPENROOM_BUDGET_COMMIT never reached the probe and every raw file said "unknown".
 
 Write-Host "commit: $commitLabel"
 Write-Host "screen: $Screen"

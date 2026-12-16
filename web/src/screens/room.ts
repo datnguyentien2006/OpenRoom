@@ -173,7 +173,7 @@ export function initRoom(): void {
   });
 
   // Dynamic control labels follow the language.
-  document.addEventListener("zr:lang", () => {
+  document.addEventListener("or:lang", () => {
     paintMicCam();
     paintShareControls();
     // `paintStage` also repaints the layout and the stage tools.
@@ -1038,7 +1038,7 @@ function renderRoster(): void {
 }
 
 /**
- * The moderation matrix, read-side (ADR: the full matrix lives in zoom-domain
+ * The moderation matrix, read-side (ADR: the full matrix lives in openroom-domain
  * and is enforced there; this mirror only decides which buttons render):
  * the host may act on everyone but themself; a co-host may act on guests
  * only. Role changes re-render the roster, so the buttons follow promotions

@@ -8,7 +8,7 @@
     and screen-portal here, camera-mf/screen-wgc/audio-device against the mingw
     target and `dlltool` when both are installed), the
     audio-latency and audio-detector
-    steps, the doc-reference check, a `zoomd` build (the desktop e2e test boots
+    steps, the doc-reference check, a `openroomd` build (the desktop e2e test boots
     that binary), test --workspace twice (once per auth mode),
     deny and audit inside WSL, plus the hard KPI gate step (W2-L14:
     scripts/kpi_gate.py against docs/perf/kpi-thresholds.json), and
@@ -19,25 +19,25 @@
       - start and end timestamps, and each step's duration
       - every command as it was actually run, and its real exit code
       - the test counts (passed/failed/ignored), summed across test binaries,
-        **separately per auth mode** (`ZR_AUTH_MODE=anonymous` and `accounts`)
+        **separately per auth mode** (`OPENROOM_AUTH_MODE=anonymous` and `accounts`)
       - the output: full for the short steps, the result lines plus any
         failure lines for the test steps
 
     The suite is run in both deployment modes because the deployment mode is a
     variable of the product, not of the test: the smoke harness boots whichever
-    mode `ZR_AUTH_MODE` names, so "green" means green in either one. The
-    real-process labs (`zoomd`) pin their own config in the generated file and
+    mode `OPENROOM_AUTH_MODE` names, so "green" means green in either one. The
+    real-process labs (`openroomd`) pin their own config in the generated file and
     are counted in both runs.
 
     A report that claims a gate result cites this file. The script exits
     non-zero if any step fails, so it cannot print a receipt for a red gate.
 
     Two tiers. The default is the fast Rust gate and runs **no browser tests**
-    (the receipt says so). `-Full` first builds the release `zoomd` and
-    `zoom-desktop` (the latter with `--features audio-device`, so the microphone
+    (the receipt says so). `-Full` first builds the release `openroomd` and
+    `openroom-desktop` (the latter with `--features audio-device`, so the microphone
     the native and send-latency specs publish from is compiled in) the browser
     steps boot and proves each binary's embedded git SHA is HEAD's *and* that
-    `zoom-desktop` carries `audio-device` (`scripts/binary-sha.sh`), then adds
+    `openroom-desktop` carries `audio-device` (`scripts/binary-sha.sh`), then adds
     e2e plain, `-Audio -Repeat 3`, `-Drill -Repeat 3`, `-Tls -Repeat 3`,
     `-Native`, `-Parity` and `-Audit`. Every browser step runs its Playwright
     JSON report through `scripts/skip-classify.py`; a `venue-missing` skip fails
@@ -47,8 +47,8 @@
     though `N x 3` still divides evenly.
 
     The HD steps run on the native loopback venue. `e2e-plain` and `e2e-drill`
-    boot the native Windows `zoomd.exe` (`scripts/e2e.ps1 -NativeServer`), built
-    and HEAD-proved by `scripts/build-native-zoomd.ps1`, not the WSL binary: the
+    boot the native Windows `openroomd.exe` (`scripts/e2e.ps1 -NativeServer`), built
+    and HEAD-proved by `scripts/build-native-openroomd.ps1`, not the WSL binary: the
     WSL2 NAT hop pins a publisher's `availableOutgoingBitrate` at ~114 kbps
     (`docs/perf/raw/bwe-native-ab-2026-11-29.txt`), and `web/e2e/ridswitch.spec.ts`
     asserts a >=1000 px baseline a pinned publisher cannot feed. The WSL venue
@@ -61,7 +61,7 @@
 
 .PARAMETER Full
     Also run the browser gates. Slow (they build the web shell and start a real
-    `zoomd`), and one at a time.
+    `openroomd`), and one at a time.
 
 .PARAMETER Only
     Run only the named steps (a debugging aid; e.g. the classifier's negative
@@ -125,13 +125,13 @@ Set-Location $root
 # Native tools (wsl, cargo, git) write progress to stderr; that is not an error
 # here — the exit code is. Same PATH gate.sh uses, so the toolchain resolved is
 # the one the receipts have always been produced with.
-$envPrefix = 'export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; export CARGO_TARGET_DIR="$HOME/zoomrs-target"; '
+$envPrefix = 'export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; export CARGO_TARGET_DIR="$HOME/openroom-target"; '
 
 # -- steps: name, command, env ------------------------------------------------
 # The commands match scripts/gate.sh, so a claim recorded here is the same gate
 # a CI job or a human runs by hand. The test step runs twice: the deployment
 # mode (anonymous | accounts) is a product variable, and the harness reads it
-# from ZR_AUTH_MODE.
+# from OPENROOM_AUTH_MODE.
 $steps = @(
     @{ name = "fmt";           cmd = "cargo fmt --all -- --check";                      env = "" },
     @{ name = "clippy";        cmd = "cargo clippy --workspace --all-targets -- -D warnings"; env = "" },
@@ -147,8 +147,8 @@ $steps = @(
     # No `$` in these commands: gate.ps1 pastes them into double-quoted
     # PowerShell strings, which would interpolate a shell variable away. So each
     # is one `&&` chain, not a script with an `rc` accumulator.
-    @{ name = "camera";        cmd = "cargo clippy -p zoom-client-media --all-targets --features camera-v4l,camera-pipewire -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --features camera-mf -- -D warnings; else echo 'camera: x86_64-pc-windows-gnu + dlltool not installed; the Media Foundation adapter is not checked here'; fi"; env = "" },
-    @{ name = "screen";        cmd = "cargo clippy -p zoom-client-media --all-targets --features screen-portal -- -D warnings && cargo test -p zoom-client-media --features screen-portal && cargo clippy -p zoom-desktop --features screen-portal -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features screen-wgc -- -D warnings; else echo 'screen: x86_64-pc-windows-gnu + dlltool not installed; the Windows Graphics Capture adapter is not checked here'; fi"; env = "" },
+    @{ name = "camera";        cmd = "cargo clippy -p openroom-client-media --all-targets --features camera-v4l,camera-pipewire -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p openroom-client-media --features camera-mf -- -D warnings; else echo 'camera: x86_64-pc-windows-gnu + dlltool not installed; the Media Foundation adapter is not checked here'; fi"; env = "" },
+    @{ name = "screen";        cmd = "cargo clippy -p openroom-client-media --all-targets --features screen-portal -- -D warnings && cargo test -p openroom-client-media --features screen-portal && cargo clippy -p openroom-desktop --features screen-portal -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p openroom-client-media --all-targets --features screen-wgc -- -D warnings; else echo 'screen: x86_64-pc-windows-gnu + dlltool not installed; the Windows Graphics Capture adapter is not checked here'; fi"; env = "" },
     # The audio backends are behind non-default features, so the plain clippy step
     # never compiles them. The Linux system-audio loopback (`audio-pipewire`,
     # `dlopen`, no dev package) is compile-checked and its probe tests run on the
@@ -158,7 +158,7 @@ $steps = @(
     # build and covered by `test`. Same mingw target + `dlltool` condition as
     # camera/screen for the Windows WASAPI adapter; the command matches
     # `scripts/gate.sh audio-device`.
-    @{ name = "audio-device";  cmd = "cargo clippy -p zoom-client-media --all-targets --features audio-pipewire -- -D warnings && cargo test -p zoom-client-media --features audio-pipewire && ( if pkg-config --exists alsa; then cargo clippy -p zoom-client-media --all-targets --features audio-device,audio-pipewire -- -D warnings && cargo clippy -p zoom-desktop --features audio-device,audio-pipewire -- -D warnings; else echo 'audio-device: ALSA dev headers not installed; the Linux cpal backend is not checked here'; fi ) && ( if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features audio-device -- -D warnings; else echo 'audio-device: x86_64-pc-windows-gnu + dlltool not installed; the WASAPI process-loopback adapter is not checked here'; fi )"; env = "" },
+    @{ name = "audio-device";  cmd = "cargo clippy -p openroom-client-media --all-targets --features audio-pipewire -- -D warnings && cargo test -p openroom-client-media --features audio-pipewire && ( if pkg-config --exists alsa; then cargo clippy -p openroom-client-media --all-targets --features audio-device,audio-pipewire -- -D warnings && cargo clippy -p openroom-desktop --features audio-device,audio-pipewire -- -D warnings; else echo 'audio-device: ALSA dev headers not installed; the Linux cpal backend is not checked here'; fi ) && ( if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p openroom-client-media --all-targets --features audio-device -- -D warnings; else echo 'audio-device: x86_64-pc-windows-gnu + dlltool not installed; the WASAPI process-loopback adapter is not checked here'; fi )"; env = "" },
     # The virtual-time latency bound, run alone so the receipt carries the
     # measured max/p95 lines rather than only a pass inside the test step.
     @{ name = "audio-latency"; cmd = "bash scripts/audio-latency.sh";                  env = "" },
@@ -168,32 +168,32 @@ $steps = @(
     # Every repository path a doc/README/ADR names must exist. This is the
     # doc-reference check; the same script also checks a report (`claims-check`).
     @{ name = "doc-refs";     cmd = "python3 scripts/claims-check.py";                  env = "" },
-    # `crates/zoom-desktop/src/e2e.rs` boots the real `zoomd` that sits beside the
+    # `crates/openroom-desktop/src/e2e.rs` boots the real `openroomd` that sits beside the
     # test binary, and `cargo test --workspace` does not build another package's
     # binary into this target dir. Without this step a clean clone's first gate
-    # run is red on a missing binary (`no zoomd binary near ...`), and a warm one
-    # boots whatever `zoomd` was last built here. Build it, so the gate tests the
+    # run is red on a missing binary (`no openroomd binary near ...`), and a warm one
+    # boots whatever `openroomd` was last built here. Build it, so the gate tests the
     # binary it just compiled.
-    @{ name = "build-zoomd";   cmd = "cargo build -p zoomd";                             env = "" },
-    @{ name = "test-anon";     cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=anonymous" },
-    @{ name = "test-accounts"; cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=accounts" },
+    @{ name = "build-openroomd";   cmd = "cargo build -p openroomd";                             env = "" },
+    @{ name = "test-anon";     cmd = "cargo test --workspace";                          env = "OPENROOM_AUTH_MODE=anonymous" },
+    @{ name = "test-accounts"; cmd = "cargo test --workspace";                          env = "OPENROOM_AUTH_MODE=accounts" },
     @{ name = "kpi";           cmd = "python3 scripts/kpi_gate.py --profile debug --platform wsl"; env = "" },
     @{ name = "deny";          cmd = "cargo deny --workspace check";                    env = "" },
     @{ name = "audit";         cmd = "cargo audit";                                     env = "" }
 )
 
-# The browser tier is opt-in: it builds the web shell and starts a real `zoomd`
+# The browser tier is opt-in: it builds the web shell and starts a real `openroomd`
 # for each gate, so the default receipt can honestly say it ran none of it.
 if ($Full) {
     $steps += @(
         # Build what the browser tier boots, then prove the binary is HEAD's: a
-        # warm target dir can hold a zoomd from an older commit, and a "green
+        # warm target dir can hold a openroomd from an older commit, and a "green
         # gate" must describe the committed code.
-        @{ name = "build-release"; cmd = "cargo build --release -p zoomd -p zoom-desktop --features zoom-desktop/audio-device"; env = "" },
-        # The HD browser steps boot the native MSVC `zoomd.exe` (`-NativeServer`),
+        @{ name = "build-release"; cmd = "cargo build --release -p openroomd -p openroom-desktop --features openroom-desktop/audio-device"; env = "" },
+        # The HD browser steps boot the native MSVC `openroomd.exe` (`-NativeServer`),
         # which `binary-sha.sh` cannot see (it is not under `$HOME`); this builds it
         # and proves its embedded SHA is HEAD's before any `-NativeServer` step runs.
-        @{ name = "build-native"; win = $true; file = "scripts/build-native-zoomd.ps1"; args = @() },
+        @{ name = "build-native"; win = $true; file = "scripts/build-native-openroomd.ps1"; args = @() },
         @{ name = "binary-sha";    cmd = "bash scripts/binary-sha.sh";                     env = "" },
         # Plain and drill run on the native loopback venue: the nil-hop path the
         # drill's HD premise needs. `-Audio`/`-Tls`/`-Native` stay on WSL below.
@@ -216,7 +216,7 @@ if ($Full -and $Perf) {
 
 # The classifier's switches ride every browser step, so one `-Full` receipt shows
 # the same skip policy for every tier. Only `scripts/e2e.ps1` accepts them; the
-# `build-native` step is also a `win` step but is `scripts/build-native-zoomd.ps1`,
+# `build-native` step is also a `win` step but is `scripts/build-native-openroomd.ps1`,
 # which would reject `-AllowSkippedBrowser`/`-InjectVenueSkip`/`-UpdateDocs` and
 # fail the run before any browser step.
 $browserArgs = @()
@@ -231,11 +231,11 @@ if ($browserArgs.Count -gt 0) {
 
 if ($Only.Count -gt 0) {
     $steps = @($steps | Where-Object { $Only -contains $_.name })
-    if ($steps.Count -eq 0) { throw "-Only matched no step; names are: fmt, clippy, camera, screen, audio-device, audio-latency, audio-detector, doc-refs, build-zoomd, test-anon, test-accounts, kpi, deny, audit, and (with -Full) build-release, build-native, binary-sha, e2e-*" }
+    if ($steps.Count -eq 0) { throw "-Only matched no step; names are: fmt, clippy, camera, screen, audio-device, audio-latency, audio-detector, doc-refs, build-openroomd, test-anon, test-accounts, kpi, deny, audit, and (with -Full) build-release, build-native, binary-sha, e2e-*" }
 }
 
 function ToWslPath([string]$p) {
-    # C:\Zoom-Rust -> /mnt/c/Zoom-Rust
+    # C:\OpenRoom -> /mnt/c/OpenRoom
     $full = (Resolve-Path $p).Path
     $drive = $full.Substring(0, 1).ToLower()
     "/mnt/$drive" + ($full.Substring(2) -replace '\\', '/')
@@ -252,11 +252,11 @@ $dirty = $porcelain.Count -gt 0
 
 # A docs-only commit moves HEAD without touching Rust, so a warm `cargo build`
 # keeps the previous commit's stamp and `binary-sha` fails — correctly, but for a
-# non-code change. Setting `ZR_GIT_SHA` (build.rs reruns on an env-value change)
+# non-code change. Setting `OPENROOM_GIT_SHA` (build.rs reruns on an env-value change)
 # forces the restamp, so the binary the browser tier boots is stamped with the
 # HEAD this receipt names. The receipt's `command:` line records the env.
 foreach ($s in $steps) {
-    if ($s.name -eq "build-release") { $s.env = "ZR_GIT_SHA=$head" }
+    if ($s.name -eq "build-release") { $s.env = "OPENROOM_GIT_SHA=$head" }
 }
 
 $lines = New-Object System.Collections.Generic.List[string]
@@ -267,7 +267,7 @@ Add "======================"
 Add "started:   $($started.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
 Add "repo:      $($root -replace '\\', '/')"
 Add "wsl:       $Distro  ($wslRoot)"
-if ($Full) { Add "venue:     e2e-plain/e2e-drill on the native loopback zoomd.exe (no WSL NAT hop); audio/tls/native on WSL $Distro" }
+if ($Full) { Add "venue:     e2e-plain/e2e-drill on the native loopback openroomd.exe (no WSL NAT hop); audio/tls/native on WSL $Distro" }
 Add "branch:    $branch"
 Add "head:      $head"
 Add "subject:   $subject"

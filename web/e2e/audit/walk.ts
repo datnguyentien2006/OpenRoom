@@ -54,7 +54,7 @@ export async function newContext(
   await ctx.addInitScript(
     (t: string) => {
       try {
-        localStorage.setItem("zr.theme", t);
+        localStorage.setItem("or.theme", t);
       } catch {
         /* ignore */
       }

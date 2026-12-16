@@ -8,7 +8,7 @@
 **Environment:** Windows 11 host, i7-13620H, 16 vCPU visible to WSL2, Intel UHD
 graphics (ANGLE/D3D11 — hardware, not SwiftShader). Chrome 157.0.8103.79,
 headless, the same `channel: "chrome"` binary the rest of the browser gate uses.
-`zoomd` on the host, publishers inside WSL2 Ubuntu 24.04, all traffic on loopback.
+`openroomd` on the host, publishers inside WSL2 Ubuntu 24.04, all traffic on loopback.
 
 ## 1. The question
 
@@ -190,10 +190,10 @@ participants on an Intel UHD laptop, of which no part is ours to optimise.
 cd web; node e2e/fixtures/make-video.mjs
 
 # the audit: 19 publishers + the browser, 10 minutes, one 60 s trace
-$env:ZR_CLIENTLOAD="1"; .\scripts\e2e.ps1 -Spec clientload.spec.ts
+$env:OPENROOM_CLIENTLOAD="1"; .\scripts\e2e.ps1 -Spec clientload.spec.ts
 ```
 
-Useful knobs: `ZR_CLIENTLOAD_PEERS` (default 19), `ZR_CLIENTLOAD_MINUTES` (10),
-`ZR_CLIENTLOAD_TRACE_SECONDS` (60), `ZR_CLIENTLOAD_TRACE=<path>` to keep the raw
+Useful knobs: `OPENROOM_CLIENTLOAD_PEERS` (default 19), `OPENROOM_CLIENTLOAD_MINUTES` (10),
+`OPENROOM_CLIENTLOAD_TRACE_SECONDS` (60), `OPENROOM_CLIENTLOAD_TRACE=<path>` to keep the raw
 trace (tens of MB, off by default). The result JSON lands in
 `docs/perf/raw/clientload-<stamp>.json`; every number above is read from it.

@@ -92,7 +92,7 @@ def render() -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Design parity - Zoom Rust</title>
+<title>Design parity - OpenRoom</title>
 <style>
   :root {{ color-scheme: light dark; --bg: #f7f7f8; --fg: #1b1b1f; --mut: #5c5c66; --line: #d8d8dd; --bad: #b3261e; --ok: #1e6f3e; }}
   @media (prefers-color-scheme: dark) {{ :root {{ --bg: #141417; --fg: #ececf1; --mut: #a0a0ab; --line: #33333a; --bad: #ff8a80; --ok: #7fd39b; }} }}
