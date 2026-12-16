@@ -25,6 +25,9 @@ and screen maps back to that evidence is in
 - **Live meeting** — camera and microphone, **simulcast H.264 + Opus** forwarded
   by the SFU, per-receiver layer choice with rid-scoped keyframe requests, a
   roster with mute/camera state, gallery and speaker layouts.
+- **50 participants** — the shipped default plan admits 50 seats per room (a 100-seat add-on plan is included in the example config); the 51st seat is refused cleanly with the room unaffected.
+- **1080p screen share** — hardware H.264 (Media Foundation / Intel QSV) at 1920x1080 with a 4 Mbps tier for crisp text/UI; the software fallback stays at the proven 720p ceiling.
+- **Clean voice** — AEC3 echo cancellation running at 48 kHz, RNNoise noise suppression (gain-domain blend), an always-on DC blocker and soft limiter, and Opus at 64 kbps / 20 ms frames.
 - **A real pre-join step** — preview, device choice, mute-before-entry; a window
   without a camera joins as a receiver instead of failing silently.
 - **Two languages** — English and Vietnamese, per browser.
@@ -46,6 +49,7 @@ WebRTC DTLS. No cmake and no vendored OpenSSL are needed.
 
 ```sh
 cargo build --release          # server → target/release/openroomd
+cargo build --release -p openroom-desktop --features openroom-desktop/audio-device,openroom-desktop/camera-mf,openroom-desktop/screen-wgc   # desktop client (Windows, target/release/openroom-desktop.exe)
 cd web
 npm install
 npm run build                  # UI → web/dist/{index.html,main.js,main.css}
@@ -56,13 +60,12 @@ The UI build is `esbuild` + TypeScript, no framework (ADR-0013); it also writes
 then type-checks; `npm run size` prints the shipped bytes (currently **19.8 KB
 gzip**).
 
-**What is actually Rust.** Our backend code is Rust: six crates, ~13 400 lines,
-no `unsafe` and no non-Rust source. Its dependencies include two crates that
+**What is actually Rust.** Our backend code is Rust: nine workspace crates, all Rust. Its dependencies include two crates that
 bring native code — `openssl-sys`, which links the **system** OpenSSL 3 for
 WebRTC DTLS, and `ring`, which compiles its own C and assembly for TLS. The
 browser UI is TypeScript in `web/`; `esbuild` and Node are build and test
-tooling only. A Rust **desktop client** (iced, no web runtime) is being built
-beside the browser one — three more crates, ~1 700 lines at M0
+tooling only. The Rust **desktop client** (`openroom-desktop`, iced/WGPU, no web runtime)
+ships beside the browser one
 ([ADR-0023](docs/adr/0023-native-desktop-client.md)). The measured inventory,
 including the numbers and the commands that produce them, is
 [`docs/rust-inventory.md`](docs/rust-inventory.md).
