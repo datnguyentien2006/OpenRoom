@@ -129,9 +129,17 @@ pub const SCREEN_FPS_MAX: u32 = 30;
 pub const SCREEN_FPS_DEFAULT: u32 = 24;
 
 /// Target bitrate for the 1080p screen tier, in bits per second.
-pub const SCREEN_1080P_BPS: u32 = 3_000_000;
-/// The ceiling a 1080p screen layer may borrow to: the target is
-/// [`SCREEN_1080P_BPS`], and a scene dense with text may ride up to this cap.
+///
+/// Phase 2 sharpness tuning promotes the hardware 1080p target from
+/// 3 Mbps to the former 4 Mbps borrow cap: a true 1920x1080 hardware box
+/// is now sent at 4 Mbps (pinned by the desktop tier tests).
+/// [`SCREEN_1080P_CAP_BPS`] remains the named ceiling that value was
+/// promoted from.
+pub const SCREEN_1080P_BPS: u32 = 4_000_000;
+/// The ceiling a 1080p screen layer may borrow to. Phase 2 promotes the
+/// target ([`SCREEN_1080P_BPS`]) to this cap, so target and ceiling
+/// coincide at 4 Mbps today (no borrow headroom above target); the cap
+/// stays a named constant because the desktop tier clamp reads it.
 pub const SCREEN_1080P_CAP_BPS: u32 = 4_000_000;
 /// Target bitrate for the 720p screen tier, in bits per second.
 pub const SCREEN_720P_BPS: u32 = 1_750_000;
@@ -683,6 +691,13 @@ mod tests {
                 "{w}x{h} at {bps} bps spent {kbps:.0} kbps: unbounded, as with skip off"
             );
         }
+    }
+
+    #[test]
+    fn the_1080p_screen_tier_targets_4mbps() {
+        // Phase 2: the HW 1080p target is the former 4 Mbps cap.
+        assert_eq!(SCREEN_1080P_BPS, 4_000_000);
+        assert_eq!(SCREEN_1080P_CAP_BPS, 4_000_000);
     }
 
     /// The search effort no longer tracks the tier: every screen size takes

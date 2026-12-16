@@ -850,4 +850,60 @@ mod tests {
         assert_eq!(at, 1_021, "the gaps no longer sum to a second");
         assert_eq!(span, at * 90, "the clock drifted from elapsed time");
     }
+
+    /// The millisecond stamp is a u64, so the media clock it builds does not
+    /// wrap where the 32-bit RTP timestamp does: 2^32 ticks is 13.25 h at
+    /// 90 kHz and 24.85 h at 48 kHz, both inside the 30-hour meeting cap.
+    /// Past either point the rebased numerator must keep counting elapsed
+    /// milliseconds exactly, never restart near zero. Pure arithmetic at
+    /// the boundary offsets — no clock is waited out.
+    #[test]
+    fn the_millisecond_media_clock_stays_monotonic_past_both_rtp_wrap_periods() {
+        use str0m::media::Frequency;
+
+        let ticks_at = |rtp_ms: u64, freq: Frequency, per_ms: u64| {
+            let ticks = media_clock(rtp_ms).rebase(freq).numer();
+            assert_eq!(ticks, rtp_ms * per_ms, "the clock drifted at {rtp_ms} ms");
+            ticks
+        };
+
+        // First whole millisecond at or past 2^32 ticks, per rate.
+        let wrap_ms = |rate: u64| ((1u64 << 32) * 1000).div_ceil(rate);
+        let (video_wrap_ms, audio_wrap_ms) = (wrap_ms(90_000), wrap_ms(48_000));
+        let thirty_hours_ms = 30 * 3600 * 1000u64;
+        assert!(video_wrap_ms < audio_wrap_ms);
+        assert!(audio_wrap_ms < thirty_hours_ms);
+
+        // One millisecond either side of each wrap period, and the 30-hour
+        // cap itself, strictly increase at both rates.
+        for &(freq, per_ms) in &[
+            (Frequency::NINETY_KHZ, 90u64),
+            (Frequency::FORTY_EIGHT_KHZ, 48u64),
+        ] {
+            let mut prev = ticks_at(0, freq, per_ms);
+            for ms in [
+                video_wrap_ms - 1,
+                video_wrap_ms,
+                video_wrap_ms + 1,
+                audio_wrap_ms - 1,
+                audio_wrap_ms,
+                audio_wrap_ms + 1,
+                thirty_hours_ms,
+            ] {
+                let now = ticks_at(ms, freq, per_ms);
+                assert!(now > prev, "the clock stopped increasing at {ms} ms");
+                prev = now;
+            }
+            // A single millisecond across a wrap boundary is still exactly
+            // one millisecond of ticks, not a restart from zero.
+            assert_eq!(
+                ticks_at(video_wrap_ms + 1, freq, per_ms) - ticks_at(video_wrap_ms, freq, per_ms),
+                per_ms
+            );
+            assert_eq!(
+                ticks_at(audio_wrap_ms + 1, freq, per_ms) - ticks_at(audio_wrap_ms, freq, per_ms),
+                per_ms
+            );
+        }
+    }
 }

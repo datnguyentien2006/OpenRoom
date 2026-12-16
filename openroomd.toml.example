@@ -24,7 +24,11 @@ advertise = "127.0.0.1:7000"
 # public_base_url = "https://192.168.1.20:8443/"
 
 [auth]
-session_ttl_secs = 86400
+# 30 hours (108000): an accounts session must outlive the longest meeting
+# its plan can host (the free plan's 30-hour cap below), so a login never
+# expires mid-meeting before the hard meeting cap. The session cookie's
+# Max-Age follows this TTL (its remaining lifetime at login).
+session_ttl_secs = 108000
 password_min_len = 8
 password_max_len = 128
 user_id_min_len = 3
@@ -79,15 +83,15 @@ grants = {}
 
 [[entitlements.plans]]
 id = "free"
-# The product's default cap: a meeting of about 20. Nothing in the code knows
-# this number.
-max_room_participants = 20
+# The product's default plan: 50 seats and a 30-hour limit, the shipped
+# meeting size. Nothing in the code knows these numbers.
+max_room_participants = 50
 max_live_rooms_per_user = 2
-# 0 = no server-enforced cap, so the default meeting has no time limit.
-max_meeting_duration_secs = 0
+# 30 hours, server-enforced; 0 = no cap.
+max_meeting_duration_secs = 108000
 
 # The large-meeting add-on: the same binary and the same rules with a bigger
-# configured cap and a 30-hour limit. An add-on is a grant of a plan, not a
+# configured cap and the same 30-hour limit. An add-on is a grant of a plan, not a
 # code path; it stays here so the entitlement mechanism is exercised.
 [[entitlements.plans]]
 id = "large-meeting-100"

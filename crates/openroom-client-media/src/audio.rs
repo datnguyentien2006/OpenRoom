@@ -43,7 +43,10 @@
 //! packet as concealment and returns samples, not an error. The caller's job is
 //! to notice the gap (the session reports `contiguous`) and pass `&[]`.
 
-use opus_pure::{Application, Error as PureError, OpusDecoder as Pure, OpusEncoder as PureEncoder};
+use opus_pure::{
+    Application, Bandwidth, Error as PureError, OpusDecoder as Pure, OpusEncoder as PureEncoder,
+    RateControl, Signal,
+};
 
 /// The largest packet an Opus encoder can produce. A send-path packet buffer is
 /// allocated at this size once and reused, so the hot path never grows a `Vec`.
@@ -159,6 +162,22 @@ pub trait AudioDecoder {
     /// path does not allocate at 50 packets a second per participant.
     fn decode(&mut self, packet: &[u8], out: &mut Pcm) -> Result<usize, AudioError>;
 
+    /// Recover the packet *before* `packet` from `packet`'s in-band FEC, into
+    /// `out`, returning the frames per channel produced.
+    ///
+    /// `packet` is the first packet received after a loss, not the lost one:
+    /// an Opus packet may carry a low-rate copy of the previous frame, and
+    /// decoding that copy reconstructs the lost frame far better than
+    /// concealment extrapolates it. The following [`decode`](Self::decode) of
+    /// the same `packet` then yields its own frame, exactly as libopus's
+    /// `opus_decode_fec` + `opus_decode` pairing does. A packet with no
+    /// redundant copy (CELT-only, or FEC not coded) falls back to concealment
+    /// inside the codec, so this is always safe to attempt after a loss. The
+    /// default implementation conceals, for a decoder with no FEC path.
+    fn decode_fec(&mut self, _packet: &[u8], out: &mut Pcm) -> Result<usize, AudioError> {
+        self.decode(&[], out)
+    }
+
     /// Drop the codec's history, as at a new talkspurt after a long silence.
     ///
     /// Concealment is extrapolation: it is right for the 20 ms after a lost
@@ -193,6 +212,68 @@ impl OpusPure {
             last_frame_size: CONCEAL_FRAMES,
         })
     }
+
+    /// Shared decode path for `decode` (`fec == false`) and `decode_fec`
+    /// (`fec == true`): same shape checks, buffer handling and error mapping,
+    /// differing only in which codec entry point runs and what frame size is
+    /// requested. FEC asks for one packet (the lost frame's size, as PLC
+    /// does); a normal packet asks for the ceiling and is trimmed to what
+    /// the codec produced.
+    fn decode_inner(
+        &mut self,
+        packet: &[u8],
+        fec: bool,
+        out: &mut Pcm,
+    ) -> Result<usize, AudioError> {
+        if out.sample_rate != self.sample_rate || out.channels != self.channels {
+            return Err(AudioError::Shape(format!(
+                "buffer is {} Hz/{}ch, decoder is {} Hz/{}ch",
+                out.sample_rate, out.channels, self.sample_rate, self.channels
+            )));
+        }
+        // The decoder is handed the *ceiling* and returns the packet's real
+        // duration; the buffer is trimmed to that afterwards, so a caller that
+        // reuses one `Pcm` sees a correct `frames()` every time. An empty packet
+        // is concealment and carries no duration, so the request is one packet:
+        // asking for the ceiling would synthesise 120 ms for a 20 ms hole. FEC
+        // likewise asks for exactly the lost frame (`last_frame_size`).
+        let want = MAX_FRAME_SAMPLES * self.channels as usize;
+        let frame_size = if packet.is_empty() || fec {
+            self.last_frame_size
+        } else {
+            MAX_FRAME_SAMPLES
+        };
+        out.samples.resize(want, 0.0);
+        let decoded = if fec {
+            self.inner.decode_fec(packet, frame_size, &mut out.samples)
+        } else {
+            self.inner.decode(packet, frame_size, &mut out.samples)
+        };
+        let frames = match decoded {
+            Ok(frames) => frames,
+            Err(e) => {
+                // A rejected packet leaves no samples behind: a caller
+                // reusing this buffer must never read the resized garbage
+                // as audio.
+                out.samples.clear();
+                return Err(match e {
+                    // A channel or rate mismatch is a construction fault on
+                    // our side, not a bad packet; everything else is the wire.
+                    PureError::InvalidArgument(m) => AudioError::Shape(m.to_string()),
+                    other => AudioError::Packet(other.to_string()),
+                });
+            }
+        };
+        // The codec returns frames per channel (see the truncate below), so
+        // a successful real packet sizes the next concealment. An FEC frame
+        // sizes nothing: the packet it came from still has its own decode to
+        // come, and that decode updates the size.
+        if !fec && !packet.is_empty() && frames > 0 {
+            self.last_frame_size = frames;
+        }
+        out.samples.truncate(frames * self.channels as usize);
+        Ok(frames)
+    }
 }
 
 impl AudioDecoder for OpusPure {
@@ -211,46 +292,11 @@ impl AudioDecoder for OpusPure {
     }
 
     fn decode(&mut self, packet: &[u8], out: &mut Pcm) -> Result<usize, AudioError> {
-        if out.sample_rate != self.sample_rate || out.channels != self.channels {
-            return Err(AudioError::Shape(format!(
-                "buffer is {} Hz/{}ch, decoder is {} Hz/{}ch",
-                out.sample_rate, out.channels, self.sample_rate, self.channels
-            )));
-        }
-        // The decoder is handed the *ceiling* and returns the packet's real
-        // duration; the buffer is trimmed to that afterwards, so a caller that
-        // reuses one `Pcm` sees a correct `frames()` every time. An empty packet
-        // is concealment and carries no duration, so the request is one packet:
-        // asking for the ceiling would synthesise 120 ms for a 20 ms hole.
-        let want = MAX_FRAME_SAMPLES * self.channels as usize;
-        let frame_size = if packet.is_empty() {
-            self.last_frame_size
-        } else {
-            MAX_FRAME_SAMPLES
-        };
-        out.samples.resize(want, 0.0);
-        let frames = match self.inner.decode(packet, frame_size, &mut out.samples) {
-            Ok(frames) => frames,
-            Err(e) => {
-                // A rejected packet leaves no samples behind: a caller
-                // reusing this buffer must never read the resized garbage
-                // as audio.
-                out.samples.clear();
-                return Err(match e {
-                    // A channel or rate mismatch is a construction fault on
-                    // our side, not a bad packet; everything else is the wire.
-                    PureError::InvalidArgument(m) => AudioError::Shape(m.to_string()),
-                    other => AudioError::Packet(other.to_string()),
-                });
-            }
-        };
-        // The codec returns frames per channel (see the truncate below), so
-        // a successful real packet sizes the next concealment.
-        if !packet.is_empty() && frames > 0 {
-            self.last_frame_size = frames;
-        }
-        out.samples.truncate(frames * self.channels as usize);
-        Ok(frames)
+        self.decode_inner(packet, false, out)
+    }
+
+    fn decode_fec(&mut self, packet: &[u8], out: &mut Pcm) -> Result<usize, AudioError> {
+        self.decode_inner(packet, true, out)
     }
 
     fn reset(&mut self) -> Result<(), AudioError> {
@@ -292,11 +338,12 @@ pub struct EncodeConfig {
 }
 
 impl Default for EncodeConfig {
-    /// The product's starting point: 32 kbit/s mono, DTX off, FEC on, 20 ms
-    /// frames — what a speech frame needs to stay intelligible under 1 % loss.
+    /// The product's starting point: 64 kbit/s mono, DTX off, FEC on, 20 ms
+    /// frames — Phase 2 "clean audio": double the previous target so speech
+    /// detail is not starved at the encoder, still intelligible under loss.
     fn default() -> Self {
         Self {
-            bitrate_bps: 32_000,
+            bitrate_bps: 64_000,
             dtx: false,
             fec: true,
             frame_samples: ENCODE_FRAME_SAMPLES,
@@ -379,22 +426,39 @@ fn apply(enc: &mut PureEncoder, config: EncodeConfig) {
     enc.bitrate_bps = config.bitrate_bps;
     enc.use_dtx = config.dtx;
     enc.use_inband_fec = config.fec;
+    // Phase 2 clean-audio pins, set explicitly on the codec's public fields
+    // (opus-pure 0.2.3, encoder.rs): `signal_type` biases mode selection to
+    // speech (SILK/hybrid, where in-band FEC exists) instead of leaving the
+    // content analysis to decide; `complexity` 9 is opus-pure's own default,
+    // pinned so a future library default change cannot silently narrow the
+    // coded bandwidth; constrained VBR holds a reservoir so short windows
+    // stay near the target rate on a metered network; and the bandwidth cap
+    // stays at fullband (the encoder still chooses per packet below it).
+    // `force_bandwidth` is deliberately left `None` (automatic).
+    enc.signal_type = Some(Signal::Voice);
+    enc.complexity = 9;
+    enc.rate_control = RateControl::ConstrainedVbr;
+    enc.max_bandwidth = Bandwidth::Fullband;
     // In-band FEC in opus-pure 0.2.3 (inspected in the cargo-registry source:
     // encoder.rs decide_fec, config.rs Application): decide_fec returns
     // false when packet_loss_perc == 0, regardless of use_inband_fec or
     // Application, and FEC only exists in SILK/hybrid packets, never
     // CeltOnly. The encoder also defaults packet_loss_perc to 0, so
     // use_inband_fec alone previously coded no redundant copy at all.
-    // Pairing the flag with a nonzero expected-loss estimate (10 percent,
-    // the value opus-pure's own multistream example uses) lets decide_fec
-    // spend bits on LBRR when the rate affords it. The Voip application in
-    // new()/reset() completes this: its mode threshold is 8000 bit/s higher
+    // Pairing the flag with a nonzero expected-loss estimate lets decide_fec
+    // spend bits on LBRR when the rate affords it. The estimate is 3 percent
+    // (Phase 2): at 64 kbit/s the LBRR threshold is comfortably cleared, and
+    // the receiver now actually recovers the copy (`decode_fec`, wired in
+    // the pipeline loss path), so 3 percent is spent on recoverable bits
+    // rather than padding an unrecoverable claim. opus-pure's docs warn an
+    // estimate far above the real loss rate is not a safe default. The Voip
+    // application in new()/reset() completes this: its mode threshold is 8000 bit/s higher
     // and its default voice estimate is 115 against Audio's 48
     // (compute_mode_threshold / compute_voice_est), so at voice bitrates
     // speech stays SILK/hybrid -- where FEC exists -- instead of crossing
     // into CeltOnly. Audio does not gate decide_fec directly; the
     // packet-loss gate above was the unconditional suppressor.
-    enc.packet_loss_perc = if config.fec { 10 } else { 0 };
+    enc.packet_loss_perc = if config.fec { 3 } else { 0 };
 }
 
 impl AudioEncoder for OpusPureEncoder {
@@ -453,7 +517,7 @@ impl AudioEncoder for OpusPureEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opus_pure::{Application, MAX_PACKET_BYTES, OpusEncoder};
+    use opus_pure::{Application, Bandwidth, MAX_PACKET_BYTES, OpusEncoder, RateControl, Signal};
 
     /// A sine at `hz`: the one thing a lossy codec must not lose is the pitch,
     /// and a zero-crossing count measures pitch without needing the encoder's
@@ -661,9 +725,10 @@ mod tests {
         };
         let encoder = OpusPureEncoder::new(OPUS_RATE, 1, config).expect("encoder");
         assert_eq!(encoder.config(), config);
-        // The product default is the directive's: DTX off, FEC on.
+        // The product default is the directive's: DTX off, FEC on, 64 kbit/s.
         assert!(!EncodeConfig::default().dtx);
         assert!(EncodeConfig::default().fec);
+        assert_eq!(EncodeConfig::default().bitrate_bps, 64_000);
     }
 
     #[test]
@@ -783,5 +848,203 @@ mod tests {
             };
             OpusPureEncoder::new(OPUS_RATE, 1, config).expect("legal frame size");
         }
+    }
+
+    #[test]
+    fn the_encoder_pins_voice_complexity_vbr_and_bandwidth() {
+        // Phase 2 clean-audio pins on the codec's public fields: the test
+        // module is inside the audio module, so it can read the built
+        // encoder's fields directly and pin what apply set.
+        let encoder = OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder");
+        assert_eq!(encoder.inner.signal_type, Some(Signal::Voice));
+        assert_eq!(encoder.inner.complexity, 9);
+        assert_eq!(encoder.inner.rate_control, RateControl::ConstrainedVbr);
+        assert_eq!(encoder.inner.max_bandwidth, Bandwidth::Fullband);
+        assert_eq!(encoder.inner.force_bandwidth, None);
+        assert_eq!(encoder.inner.packet_loss_perc, 3);
+        assert_eq!(encoder.inner.bitrate_bps, 64_000);
+        // FEC off must not leave a stale loss estimate behind: with no
+        // redundant copy coded, a nonzero estimate would only dull the
+        // quantiser for packets that do arrive.
+        let no_fec = OpusPureEncoder::new(
+            OPUS_RATE,
+            1,
+            EncodeConfig {
+                fec: false,
+                ..EncodeConfig::default()
+            },
+        )
+        .expect("encoder");
+        assert!(!no_fec.inner.use_inband_fec);
+        assert_eq!(no_fec.inner.packet_loss_perc, 0);
+    }
+
+    /// A speech-like chirp: a sweeping fundamental with harmonics under a slow
+    /// amplitude envelope, so no two frames are alike and a lag search has an
+    /// unambiguous best alignment.
+    fn chirp(frames: usize) -> Vec<f32> {
+        let mut phase = 0.0f32;
+        let mut out = Vec::with_capacity(frames * ENCODE_FRAME_SAMPLES);
+        for i in 0..frames * ENCODE_FRAME_SAMPLES {
+            let t = i as f32 / OPUS_RATE as f32;
+            let f = 120.0 + 700.0 * t;
+            phase += 2.0 * std::f32::consts::PI * f / OPUS_RATE as f32;
+            let env = 0.7 + 0.3 * (2.0 * std::f32::consts::PI * 3.0 * t).sin();
+            out.push(
+                env * (0.35 * phase.sin()
+                    + 0.15 * (2.0 * phase).sin()
+                    + 0.07 * (3.0 * phase).sin()),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn a_multitone_round_trip_at_64k_is_clean_and_exact() {
+        // Phase 2 round trip: a multi-tone speech-like signal through the
+        // 64 kbit/s default encoder and back. Exact 960-sample frames, no
+        // clipping, and a time-domain SNR (best-lag aligned, since the codec
+        // delay is not caller-visible) above 15 dB in the measured window.
+        let source = chirp(50);
+        let mut encoder =
+            OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder");
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        let mut packets = Vec::new();
+        for frame in source.as_chunks::<ENCODE_FRAME_SAMPLES>().0 {
+            let n = encoder.encode(frame, &mut packet).expect("encode");
+            assert!(n > 0, "a voiced frame must not be DTX'd away");
+            packets.push(packet[..n].to_vec());
+        }
+        assert_eq!(packets.len(), 50);
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let mut out = Pcm::new(OPUS_RATE, 1);
+        let mut decoded = Vec::with_capacity(source.len());
+        for p in &packets {
+            assert_eq!(
+                decoder.decode(p, &mut out).expect("decode"),
+                ENCODE_FRAME_SAMPLES,
+                "every packet must decode to exactly one 20 ms frame"
+            );
+            decoded.extend_from_slice(&out.samples);
+        }
+        assert_eq!(decoded.len(), source.len());
+        let peak = decoded.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak < 0.99, "decoded signal clipped: peak {peak}");
+
+        // Best-lag SNR over a settled window (past encoder warm-up): the
+        // codec's lookahead shifts the signal, and a sample-aligned SNR
+        // would measure that shift, not the coding error.
+        let seg_start = 9_600usize;
+        let seg_len = 9_600usize;
+        let sig_energy: f64 = source[seg_start..seg_start + seg_len]
+            .iter()
+            .map(|s| f64::from(*s) * f64::from(*s))
+            .sum();
+        let mut best_snr = f32::NEG_INFINITY;
+        for lag in 0..=1_920usize {
+            let err: f64 = (0..seg_len)
+                .map(|i| {
+                    let d = f64::from(decoded[seg_start + lag + i]);
+                    let s = f64::from(source[seg_start + i]);
+                    (d - s) * (d - s)
+                })
+                .sum();
+            let snr = 10.0 * (sig_energy / err.max(1e-18)).log10() as f32;
+            if snr > best_snr {
+                best_snr = snr;
+            }
+        }
+        assert!(
+            best_snr > 15.0,
+            "round-trip SNR {best_snr:.1} dB is at or below the 15 dB bar"
+        );
+    }
+
+    #[test]
+    fn decode_fec_recovers_a_lost_frame_better_than_concealment() {
+        // The receiver half of in-band FEC: encode with the product default
+        // (FEC on, 3 percent loss estimate), drop one frame, and recover it
+        // from the next packet's redundant copy. Aggregated over three loss
+        // positions so a single frame's coding luck cannot decide the
+        // verdict; the FEC error energy must beat concealment's.
+        let source = chirp(32);
+        let mut encoder =
+            OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder");
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        let mut packets = Vec::new();
+        for frame in source.as_chunks::<ENCODE_FRAME_SAMPLES>().0 {
+            let n = encoder.encode(frame, &mut packet).expect("encode");
+            packets.push(packet[..n].to_vec());
+        }
+        // Clean reference: what each frame decodes to with nothing lost.
+        let mut clean = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let mut out = Pcm::new(OPUS_RATE, 1);
+        let mut reference = Vec::new();
+        for p in &packets {
+            assert_eq!(
+                clean.decode(p, &mut out).expect("decode"),
+                ENCODE_FRAME_SAMPLES
+            );
+            reference.push(out.samples.clone());
+        }
+
+        let energy = |xs: &[f32]| -> f64 { xs.iter().map(|s| f64::from(*s) * f64::from(*s)).sum() };
+        let (mut sig_e, mut fec_e, mut plc_e) = (0.0f64, 0.0f64, 0.0f64);
+        for &lost in &[8usize, 16, 24] {
+            // FEC path: decode the prefix, recover the lost frame from the
+            // next packet, then decode that packet for its own frame.
+            let mut fec_dec = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+            for p in &packets[..lost] {
+                fec_dec.decode(p, &mut out).expect("prefix");
+            }
+            assert_eq!(
+                fec_dec
+                    .decode_fec(&packets[lost + 1], &mut out)
+                    .expect("fec recovery"),
+                ENCODE_FRAME_SAMPLES
+            );
+            let fec_frame = out.samples.clone();
+            assert_eq!(
+                fec_dec
+                    .decode(&packets[lost + 1], &mut out)
+                    .expect("decode after fec"),
+                ENCODE_FRAME_SAMPLES,
+                "the packet carrying the FEC copy must still decode its own frame"
+            );
+            // PLC path: same prefix, then concealment for the lost frame.
+            let mut plc_dec = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+            for p in &packets[..lost] {
+                plc_dec.decode(p, &mut out).expect("prefix");
+            }
+            assert_eq!(
+                plc_dec.decode(&[], &mut out).expect("concealment"),
+                ENCODE_FRAME_SAMPLES
+            );
+            let plc_frame = out.samples.clone();
+
+            let want = &reference[lost];
+            sig_e += energy(want);
+            let err_energy = |got: &[f32]| -> f64 {
+                got.iter()
+                    .zip(want.iter())
+                    .map(|(g, w)| {
+                        let d = f64::from(*g) - f64::from(*w);
+                        d * d
+                    })
+                    .sum()
+            };
+            fec_e += err_energy(&fec_frame);
+            plc_e += err_energy(&plc_frame);
+        }
+        let fec_snr = 10.0 * (sig_e / fec_e.max(1e-18)).log10();
+        let plc_snr = 10.0 * (sig_e / plc_e.max(1e-18)).log10();
+        assert!(
+            fec_e < plc_e,
+            "FEC recovery (SNR {fec_snr:.1} dB) did not beat concealment ({plc_snr:.1} dB)"
+        );
+        assert!(
+            fec_snr > 10.0,
+            "FEC recovery SNR {fec_snr:.1} dB is at or below the 10 dB bar"
+        );
     }
 }

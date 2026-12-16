@@ -13,7 +13,7 @@
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use openroom_media::{Config, MediaHandle, Role};
+use openroom_media::{Config, MediaHandle, Role, VideoKind};
 use str0m::format::Codec;
 use str0m::media::{
     Direction, KeyframeRequestKind, MediaKind, Mid, Rid, Simulcast, SimulcastLayer,
@@ -949,6 +949,97 @@ async fn a_subscriber_offer_that_does_not_match_its_wanted_list_is_refused() {
         0,
         "a refused offer left a session behind"
     );
+}
+
+/// A subscriber offer for `publishers` wanted participants in the
+/// camera+screen shape: camera then screen video per participant, then one
+/// audio m-line per participant — the offer one member of a 50-seat room
+/// makes for the other 49.
+fn offer_camera_screen_audio(publishers: usize) -> openroom_media::sfu::SdpOffer {
+    let mut rtc = Rtc::builder().build();
+    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
+    let mut change = rtc.sdp_api();
+    for _ in 0..publishers {
+        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    }
+    for _ in 0..publishers {
+        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    }
+    change.apply().expect("offer changes").0
+}
+
+/// The 50-seat room's largest subscriber offer, against the section cap.
+///
+/// One subscriber wanting the other 49 publishers in the camera+screen
+/// shape carries 49 x (camera + screen) + 49 audio = 147 media sections.
+/// The SFU's parser refuses an offer over its private cap (2048 sections,
+/// `sfu.rs`), so acceptance through the real media thread is the
+/// product-path proof the shape fits; the count assertion is the
+/// arithmetic. This is deliberately not a live 50-peer DTLS run: spinning
+/// 50 real str0m endpoints (each a handshake, an 8 MB socket, and a 1 ms
+/// recv-timeout pump pass) in a unit gate is neither cheap nor
+/// deterministic, and the dedicated `spikes/s6-load` harness is the scale
+/// vehicle — the live 50-peer proof rides its Phase-3 run. The room-level
+/// 50/51 seat rule is pinned separately in `openroom-app`'s room tests.
+///
+/// The promotion half is the documented default only: with no egress
+/// budget configured, `apply_policy` promotes `top_h.min(routes)` streams,
+/// so at 49 routes the count is the default `top_h` however the routes
+/// rank. (The ranking itself is private and pinned by the layer-policy
+/// tests in this crate; a live promoted-stream count at 50 peers is part
+/// of the same Phase-3 load run.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fifty_seat_subscriber_offer_fits_the_media_section_cap() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+
+    let wanted: Vec<String> = (0..49).map(|i| format!("p{i}")).collect();
+    let offer = offer_camera_screen_audio(wanted.len());
+    let sections = offer
+        .to_sdp_string()
+        .lines()
+        .filter(|l| l.starts_with("m="))
+        .count();
+    assert_eq!(sections, 49 * 3, "49 camera + 49 screen + 49 audio");
+    assert!(sections < 2048, "{sections} sections over the 2048 cap");
+
+    let video_kinds: Vec<VideoKind> = wanted
+        .iter()
+        .flat_map(|_| [VideoKind::Camera, VideoKind::Screen])
+        .collect();
+    handle
+        .accept_kinds(offer, Role::Sub, "s50".into(), wanted.clone(), video_kinds)
+        .await
+        .expect("the 49-publisher camera+screen offer was refused");
+
+    // The stats snapshot refreshes on the media thread's 500 ms cadence, so
+    // poll briefly for the 49 routes to land in it.
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let stats = handle.stats();
+        if stats.receiver_streams == wanted.len() {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "routes never landed in stats (subscribers={}, receiver_streams={})",
+            stats.subscribers,
+            stats.receiver_streams
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stats = handle.stats();
+    assert_eq!(stats.subscribers, 1);
+    assert_eq!(stats.receiver_streams, 49);
+
+    let cfg = Config::default();
+    assert_eq!(cfg.budget_bps, 0, "the no-budget branch is what ships");
+    for _ in 0..3 {
+        assert_eq!(cfg.top_h.min(wanted.len()), 6);
+    }
+    assert_eq!(cfg.top_h, 6, "the documented promoted-stream default");
 }
 
 /// Drive the peers on a fixed media cadence, the way `spikes/s6-load` does:

@@ -74,6 +74,62 @@ const REFERENCE_QUEUE_CAP: usize = 2 * OPUS_RATE as usize;
 /// drained in one call, and the ring behind it is bounded anyway.
 const READ_CHUNK: usize = 4096;
 
+/// Pole radius of the always-on capture DC blocker: `exp(-2*pi*80/48000)`
+/// for a 1-pole high-pass at fc = 80 Hz on the 48 kHz mono stream. The
+/// one-pole form `y = x - x_prev + R*y_prev` removes DC and sub-80 Hz rumble
+/// while passing speech (lowest fundamental ~85 Hz and up) essentially
+/// untouched: about -0.1 dB at 440 Hz, far less at 1 kHz.
+const DC_BLOCKER_R: f32 = 0.989_58;
+
+/// The capture DC blocker: one pole of state, carried between reads so the
+/// filter is continuous across read boundaries (the resampler already keeps
+/// its own between-read phase the same way). Applied to every drained
+/// sample regardless of which echo canceller is wired in.
+#[derive(Clone, Copy, Debug, Default)]
+struct DcBlocker {
+    x_prev: f32,
+    y_prev: f32,
+}
+
+impl DcBlocker {
+    fn process(&mut self, x: f32) -> f32 {
+        let y = x - self.x_prev + DC_BLOCKER_R * self.y_prev;
+        self.x_prev = x;
+        self.y_prev = y;
+        y
+    }
+}
+
+/// Ceiling of the send-path soft limiter: the rational shoulder from
+/// `crate::mixer::soft_limit` (knee at [`crate::mixer::LIMIT_KNEE`], 0.9),
+/// additionally capped just below 0.99 so a hot 2.0-amplitude sum lands
+/// strictly below 0.99 rather than at the shoulder's 0.9917 creep.
+/// `soft_limit` itself is private to the mixer, so the pattern is reused
+/// here at the same knee instead of widening that module's API for one
+/// caller.
+const SEND_LIMIT_CEILING: f32 = 0.989;
+
+/// One sample through the send soft limiter: identity at or below the 0.9
+/// knee, the mixer's rational shoulder above it, symmetric and capped at
+/// [`SEND_LIMIT_CEILING`].
+fn send_soft_limit(v: f32) -> f32 {
+    let knee = crate::mixer::LIMIT_KNEE;
+    let a = v.abs();
+    if a <= knee {
+        return v;
+    }
+    let over = (a - knee) / (1.0 - knee);
+    let shaped = knee + (1.0 - knee) * (over / (1.0 + over));
+    shaped.min(SEND_LIMIT_CEILING).copysign(v)
+}
+
+/// Bend every sample of `frame` through [`send_soft_limit`].
+fn apply_send_limiter(frame: &mut [f32]) {
+    for s in frame.iter_mut() {
+        *s = send_soft_limit(*s);
+    }
+}
+
 /// One encoded video access unit on its way to the wire: the layer it belongs
 /// to, the Annex-B bytes, its place on the 90 kHz video clock, and whether it is
 /// a keyframe (for the PLI accounting the encoder thread keeps).
@@ -211,6 +267,9 @@ pub struct SendPath {
     suppressor: Box<dyn Suppressor>,
     /// The startup fade, applied to the capture as it is drained.
     fade: StartupFade,
+    /// The always-on DC blocker state, reset with the device on a capture
+    /// swap (a new device has a new offset).
+    dc_blocker: DcBlocker,
     /// Samples left in the resume ramp after a mute; `0` in steady state.
     resume_ramp: usize,
     /// Whether the previous frame was sent, so the first frame after a mute is
@@ -314,6 +373,7 @@ impl SendPath {
             canceller,
             suppressor: Box::new(NoSuppressor),
             fade: StartupFade::new(),
+            dc_blocker: DcBlocker::default(),
             resume_ramp: 0,
             was_sending: false,
             mic,
@@ -432,6 +492,7 @@ impl SendPath {
         self.canceller = canceller;
         self.resampler = Resampler::new(channels as usize);
         self.fade = StartupFade::new();
+        self.dc_blocker = DcBlocker::default();
         self.resume_ramp = 0;
         self.was_sending = false;
         self.mono.clear();
@@ -752,6 +813,13 @@ impl SendPath {
                 continue;
             }
 
+            // Post-NS soft limiting (Phase 2): after the canceller, the
+            // suppressor and any system-audio mix, immediately before the
+            // recorder tap and the encoder, so a hot sum bends at the 0.9
+            // knee instead of clipping inside Opus. Transparent below the
+            // knee, so a well-levelled frame is bit-identical.
+            apply_send_limiter(&mut self.frame);
+
             // The recorder tap carries the exact frame the far end hears: the
             // microphone burst plus (while sharing) the system audio.
             if let Some(r) = &self.recorder {
@@ -819,6 +887,19 @@ impl SendPath {
                 // instant; a frame tagged here can be aged at its write.
                 self.stamps
                     .push_back((self.mono_front_index + before as u64, Instant::now()));
+                // Always-on DC blocker (Phase 2): every appended sample passes
+                // the one-pole 80 Hz high-pass before the fade and long before
+                // the canceller, so a device DC offset never reaches the
+                // encoder whatever canceller is wired in (`NoCanceller`
+                // included). Unlike the fade loop below this runs on every
+                // sample forever; it is two multiplies of state per sample.
+                {
+                    let len = self.mono.len();
+                    for i in before..len {
+                        let y = self.dc_blocker.process(self.mono[i]);
+                        self.mono[i] = y;
+                    }
+                }
                 // The startup fade: attenuate the samples this read just
                 // appended, before the queue can trim them. Skipped once the fade
                 // is done, so the steady state does no per-sample work.
@@ -1744,15 +1825,18 @@ mod tests {
         let mut sink = Counter::default();
         p.pump(&mut sink);
 
-        // The last frame is past the 500 ms fade, so it is the constant 0.1.
+        // The last frame is past the 500 ms fade. The capture is a constant
+        // 0.1, which the always-on DC blocker (Phase 2) has removed by then,
+        // so the canceller sees ~0 before NS (this assertion was 0.1 before
+        // the blocker existed; a constant is exactly what it removes).
         let pre = *canceller_seen
             .lock()
             .expect("not poisoned")
             .last()
             .expect("the canceller ran");
         assert!(
-            (pre - 0.1).abs() < 1e-6,
-            "the canceller saw {pre} before NS, want 0.1"
+            pre.abs() < 1e-3,
+            "the canceller saw {pre} before NS, want the DC-blocked constant ~0"
         );
 
         let post = *ns_seen
@@ -1761,26 +1845,36 @@ mod tests {
             .last()
             .expect("the suppressor ran");
         assert!(
-            (post - 0.35).abs() < 1e-6,
-            "the suppressor saw {post} after the AEC added 0.25, want 0.35"
+            (post - 0.25).abs() < 1e-6,
+            "the suppressor saw {post} after the AEC added 0.25 to ~0, want 0.25"
         );
 
         let calls = ns_seen.lock().expect("not poisoned").len() as u64;
         assert_eq!(calls, p.stats().frames, "one suppressor call per frame");
     }
 
-    /// Past the startup fade a constant capture passes through the no-op
-    /// canceller and suppressor bit for bit: the steady state is untouched.
+    /// Past the startup fade a tone passes through the no-op canceller and
+    /// suppressor untouched in level: the steady state is preserved. (A
+    /// constant capture no longer qualifies as "untouched" since Phase 2:
+    /// the always-on DC blocker removes it by design, which the DC tests
+    /// below pin directly.)
     #[test]
     fn the_steady_state_passes_through_untouched() {
-        let mut p = pipeline(vec![0.5; 30_000], 1, MicPolicy::new());
+        let samples: Vec<f32> = (0..30_000)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / OPUS_RATE as f32).sin())
+            .collect();
+        let mut p = pipeline(samples, 1, MicPolicy::new());
         let mut sink = Counter::default();
         p.pump(&mut sink);
         assert_eq!(p.frame.len(), ENCODE_FRAME_SAMPLES);
+        let rms = (p.frame.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>()
+            / p.frame.len() as f64)
+            .sqrt();
+        let want = 0.5 / std::f64::consts::SQRT_2;
+        let ratio_db = 20.0 * (rms / want).log10();
         assert!(
-            p.frame.iter().all(|&s| s == 0.5),
-            "the last frame drifted from the capture: {:?}",
-            &p.frame[..4]
+            ratio_db.abs() <= 1.0,
+            "the last frame drifted from the capture level: {ratio_db:+.2} dB (rms {rms:.4}, want {want:.4})"
         );
         assert!(
             p.fadein_done(),
@@ -2142,6 +2236,101 @@ mod tests {
         assert!(
             p.frame.iter().any(|&s| s.is_finite() && s.abs() > 1e-6),
             "the last frame is silent: the signal did not survive the chain"
+        );
+    }
+
+    #[test]
+    fn the_dc_blocker_removes_dc_and_preserves_a_1khz_tone() {
+        // DC offset: after the one-pole settles (tau is ~95 samples at
+        // 80 Hz / 48 kHz), the tail must be down more than 20 dB.
+        let mut dc = DcBlocker::default();
+        let dc_out: Vec<f32> = (0..4_800).map(|_| dc.process(0.25)).collect();
+        let tail_rms = |xs: &[f32]| -> f64 {
+            (xs.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / xs.len() as f64).sqrt()
+        };
+        let tail = tail_rms(&dc_out[3_840..]);
+        assert!(
+            tail < 0.025,
+            "DC tail rms {tail:.5} is not down 20 dB from the 0.25 offset"
+        );
+        // 1 kHz tone: settled RMS within 1 dB of the input sine RMS.
+        let mut tone = DcBlocker::default();
+        let tone_out: Vec<f32> = (0..4_800)
+            .map(|i| {
+                let s = 0.3
+                    * (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / OPUS_RATE as f32).sin();
+                tone.process(s)
+            })
+            .collect();
+        let got = tail_rms(&tone_out[2_400..]);
+        let want = 0.3 / std::f64::consts::SQRT_2;
+        let ratio_db = 20.0 * (got / want).log10();
+        assert!(
+            ratio_db.abs() < 1.0,
+            "1 kHz tone moved {ratio_db:+.2} dB through the DC blocker"
+        );
+    }
+
+    #[test]
+    fn drain_capture_dc_blocks_regardless_of_the_canceller() {
+        // Through the real drain with the headset-only canceller (the
+        // helper pipeline): a DC offset under a 1 kHz tone must come out
+        // as the tone alone in the settled tail. The startup fade is
+        // over by then, so what remains is the blocker's doing.
+        let samples: Vec<f32> = (0..OPUS_RATE as usize + ENCODE_FRAME_SAMPLES)
+            .map(|i| {
+                0.25 + 0.3
+                    * (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / OPUS_RATE as f32).sin()
+            })
+            .collect();
+        let mut p = pipeline(samples, 1, MicPolicy::new());
+        p.drain_capture();
+        let len = p.mono.len();
+        let tail: Vec<f32> = p.mono.iter().skip(len - 960).copied().collect();
+        let mean: f32 = tail.iter().sum::<f32>() / tail.len() as f32;
+        assert!(mean.abs() < 0.02, "DC survived the drain: mean {mean:.4}");
+        let rms =
+            (tail.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / tail.len() as f64).sqrt();
+        let want = 0.3 / std::f64::consts::SQRT_2;
+        let ratio_db = 20.0 * (rms / want).log10();
+        assert!(
+            ratio_db.abs() < 1.0,
+            "the tone under the DC offset moved {ratio_db:+.2} dB in the drain"
+        );
+    }
+
+    #[test]
+    fn the_send_limiter_bends_hot_signals_and_leaves_speech_untouched() {
+        // Function level: a 2.0-amplitude hot signal must come back below
+        // 0.99 in magnitude, and a speech-level signal below the knee
+        // must be bit-identical.
+        let mut hot = vec![2.0f32, -2.0, 1.5, -1.2];
+        apply_send_limiter(&mut hot);
+        assert!(
+            hot.iter().all(|s| s.abs() < 0.99),
+            "hot samples not limited below 0.99: {hot:?}"
+        );
+        let speech = vec![0.0f32, 0.5, -0.5, 0.9, -0.9];
+        let mut untouched = speech.clone();
+        apply_send_limiter(&mut untouched);
+        assert_eq!(untouched, speech, "below-knee samples must be identity");
+
+        // Pump level: a hot 440 Hz capture reaches the encoder limited.
+        // The last frame is past the startup fade, at full hot amplitude.
+        let samples: Vec<f32> = (0..OPUS_RATE as usize + ENCODE_FRAME_SAMPLES)
+            .map(|i| 2.0 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / OPUS_RATE as f32).sin())
+            .collect();
+        let mut p = pipeline(samples, 1, MicPolicy::new());
+        let mut sink = Counter::default();
+        p.pump(&mut sink);
+        let peak = p.frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(
+            peak < 0.99,
+            "the frame handed to the encoder peaked at {peak} past the limiter"
+        );
+        assert!(
+            peak > 0.9,
+            "the limiter gutted the hot frame instead of bending it: peak {peak}"
         );
     }
 }

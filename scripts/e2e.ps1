@@ -258,7 +258,7 @@ web_dir = "web/dist"
 advertise = ${advertiseToml}
 
 [auth]
-session_ttl_secs = 86400
+session_ttl_secs = 108000
 password_min_len = 8
 password_max_len = 128
 user_id_min_len = 3

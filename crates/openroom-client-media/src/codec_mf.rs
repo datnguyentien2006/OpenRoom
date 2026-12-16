@@ -82,21 +82,22 @@ use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncVideoForceKeyFrame,
-    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl,
-    IMFAsyncResult, IMFAttributes, IMFCollection, IMFDXGIDeviceManager, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFShutdown, IMFTransform, METransformHaveOutput,
-    METransformNeedInput, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_Main,
+    CODECAPI_AVEncVideoMaxKeyframeDistance, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFCollection,
+    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
+    IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_NV12, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile,
+    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -1026,10 +1027,43 @@ fn begin_streaming(
     Ok(())
 }
 
+/// H.264 profile preference for encoder output-type negotiation, best
+/// first: High (100) sharpens text edges at a given bitrate, then Main
+/// (77), then Baseline (66) as the compatibility fallback every WebRTC
+/// receiver decodes. Both negotiation sites try the profiles in this
+/// order via [`encoder_profile_order`]; a transform that refuses High
+/// keeps working exactly as before on Main/Baseline.
+const ENCODER_PROFILE_ORDER: [eAVEncH264VProfile; 3] = [
+    eAVEncH264VProfile_High,
+    eAVEncH264VProfile_Main,
+    eAVEncH264VProfile_Base,
+];
+
+/// The profile preference list, as a value (the type is `Copy`).
+fn encoder_profile_order() -> [eAVEncH264VProfile; 3] {
+    ENCODER_PROFILE_ORDER
+}
+
+/// The explicit intra-frame period for an encoder at `fps`: one I-frame
+/// every two seconds of frames (`fps * 2`, so 60 at 30 fps), matching the
+/// software encoder's GOP floor (`IntraFramePeriod` in `encode.rs`).
+fn mf_intra_frame_period_frames(fps: u32) -> u32 {
+    fps.max(1) * 2
+}
+
 /// Best-effort encoder ICodecAPI tuning: low latency, common low latency,
-/// CBR rate control and zero default B-pictures, probed and set through the
-/// shared loop below. Failures never reject a candidate (see that loop).
-fn tune_codec_api(codec_api: &ICodecAPI) {
+/// CBR rate control, zero default B-pictures, and an explicit keyframe
+/// distance of [`mf_intra_frame_period_frames`], probed and set through
+/// the shared loop below. Failures never reject a candidate (see it).
+///
+/// GOP note (Phase 2): the pinned `windows` 0.62.2 exposes no
+/// `CODECAPI_AVEncVideoIntraFramePeriod` GUID. The exposed codec-API
+/// keyframe-distance cap is `CODECAPI_AVEncVideoMaxKeyframeDistance`,
+/// set here (best-effort, `IsSupported`-probed like its neighbours) to
+/// the same `fps * 2` period, so encoders that advertise it get the
+/// explicit GOP floor the software path already has and the rest keep
+/// their defaults. No raw GUID is invented.
+fn tune_codec_api(codec_api: &ICodecAPI, fps: u32) {
     tune_codec_api_settings(
         codec_api,
         &[
@@ -1040,6 +1074,10 @@ fn tune_codec_api(codec_api: &ICodecAPI) {
                 variant_i4(eAVEncCommonRateControlMode_CBR.0),
             ),
             (&CODECAPI_AVEncMPVDefaultBPictureCount, variant_i4(0)),
+            (
+                &CODECAPI_AVEncVideoMaxKeyframeDistance,
+                variant_ui4(mf_intra_frame_period_frames(fps)),
+            ),
         ],
     );
 }
@@ -1447,7 +1485,7 @@ fn configure_encoder_attempt(
     // afterwards (the previous order) left the pipeline deep and silent.
     let codec_api = transform.cast::<ICodecAPI>().ok();
     if let Some(api) = &codec_api {
-        tune_codec_api(api);
+        tune_codec_api(api, fps);
     }
     let size = pack_size(width, height);
     let rate = pack_rate(fps);
@@ -1469,7 +1507,7 @@ fn configure_encoder_attempt(
                 Ok(guid) if guid == MFVideoFormat_H264 => {}
                 _ => continue,
             }
-            for profile in [eAVEncH264VProfile_Main, eAVEncH264VProfile_Base] {
+            for profile in encoder_profile_order() {
                 let _ = unsafe { out_type.SetUINT64(&MF_MT_FRAME_SIZE, size) };
                 let _ = unsafe { out_type.SetUINT64(&MF_MT_FRAME_RATE, rate) };
                 let _ = unsafe { out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps) };
@@ -1486,7 +1524,7 @@ fn configure_encoder_attempt(
         Err(last_err.unwrap_or_else(|| {
             windows::core::Error::new(
                 HRESULT(0x8000_4005u32 as i32),
-                "SetOutputType refused Main and Baseline H.264 profiles",
+                "SetOutputType refused High, Main and Baseline H.264 profiles",
             )
         }))
     };
@@ -1764,7 +1802,7 @@ impl MfH264Encoder {
                 Ok(t) => t,
                 Err(_) => break,
             };
-            for profile in [eAVEncH264VProfile_Main, eAVEncH264VProfile_Base] {
+            for profile in encoder_profile_order() {
                 let _ = unsafe { out_type.SetUINT64(&MF_MT_FRAME_SIZE, size) };
                 let _ = unsafe { out_type.SetUINT64(&MF_MT_FRAME_RATE, rate) };
                 let _ = unsafe { out_type.SetUINT32(&MF_MT_AVG_BITRATE, self.bitrate_bps) };
@@ -3202,6 +3240,28 @@ mod tests {
     // Accepted gap: injecting a live E_UNEXPECTED needs a hardware MFT.
     // The mf_hw_* MSVC tests below cover the pumps live on the bench host;
     // the classification and strike helpers are pinned purely here.
+    #[test]
+    fn mf_profile_order_prefers_high_then_main_then_baseline() {
+        let order = encoder_profile_order();
+        assert_eq!([order[0].0, order[1].0, order[2].0], [100, 77, 66]);
+        assert_eq!(
+            [
+                ENCODER_PROFILE_ORDER[0].0,
+                ENCODER_PROFILE_ORDER[1].0,
+                ENCODER_PROFILE_ORDER[2].0
+            ],
+            [100, 77, 66],
+            "High (100) first, then Main (77), then Baseline (66)"
+        );
+    }
+
+    #[test]
+    fn mf_intra_frame_period_is_twice_the_fps() {
+        assert_eq!(mf_intra_frame_period_frames(30), 60);
+        assert_eq!(mf_intra_frame_period_frames(24), 48);
+        assert_eq!(mf_intra_frame_period_frames(0), 2, "fps is floored at 1");
+    }
+
     #[test]
     fn transient_feed_refusal_classifies_startup_codes_only() {
         assert!(

@@ -34,7 +34,9 @@
 //!
 //! [`process`]: crate::aec::EchoCanceller::process
 
-use sonora::config::EchoCanceller as SonoraEchoCanceller;
+use sonora::config::{
+    EchoCanceller as SonoraEchoCanceller, MaxProcessingRate, Pipeline as SonoraPipeline,
+};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::aec::EchoCanceller;
@@ -82,6 +84,17 @@ impl Aec3Canceller {
         let mut apm = AudioProcessing::builder()
             .config(Config {
                 echo_canceller: Some(SonoraEchoCanceller::default()),
+                // Phase 2: run the internal pipeline at the full 48 kHz
+                // capture rate instead of sonora's 32 kHz default
+                // (`Pipeline::default`): the product stream is 48 kHz end
+                // to end, and the 32 kHz internal cap discards the top band
+                // AEC3 could use for echo estimation. Verified against
+                // sonora 0.3.0 `config.rs`: `Pipeline` has a manual
+                // `Default` (32 kHz), so only this field is overridden.
+                pipeline: SonoraPipeline {
+                    maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
+                    ..Default::default()
+                },
                 // Everything else stays off: the product's suppressor is
                 // `crate::ns`, and AGC2 is not this crate's job.
                 ..Default::default()
@@ -423,5 +436,86 @@ mod tests {
                 "internal delay estimate {ms} ms outside sonora range"
             );
         }
+    }
+
+    /// Phase 2 AEC bar on a speech-like far end: a rich harmonic stack
+    /// (plus consonant noise bursts) echoed at 25 ms and -6 dB into a
+    /// silent near end must
+    /// show ERLE above 10 dB after convergence, and a near-end tone talking
+    /// over the continuing echo must keep its level within 3 dB. The delay
+    /// (1200 samples) and gain (0.5) are the task's synthetic path.
+    #[test]
+    fn aec3_erle_and_double_talk_with_a_harmonic_speech_far_end_at_25ms() {
+        let n = RATE as usize * 4;
+        let two_pi = std::f32::consts::TAU;
+        let noise_floor = noise(n, 0x70A1_2026_0BAD_F00D, 0.01);
+        let mut far = vec![0.0f32; n];
+        for (i, s) in far.iter_mut().enumerate() {
+            let t = i as f32 / RATE as f32;
+            // Speech-like excitation: a glottal-pulse-style rich harmonic
+            // stack (pitch wobble, formant emphasis) under a syllabic
+            // envelope, plus short noise bursts (consonants). Measured
+            // against simpler far ends, AEC3's delay estimator aliases on
+            // static sine stacks (ERLE ~3 dB at a true 25 ms) while a
+            // broadband harmonic signal converges (>20 dB) -- voiced
+            // speech is the latter, so this bar uses it.
+            let f0 = 120.0 + 8.0 * (two_pi * 0.7 * t).sin();
+            let env = 0.6 + 0.4 * (two_pi * 3.0 * t).sin();
+            let mut v = 0.0f32;
+            for k in 1..40usize {
+                let f = f0 * k as f32;
+                if f > 8000.0 {
+                    break;
+                }
+                let form = (-((f - 700.0) / 400.0).powi(2)).exp()
+                    + 0.6 * (-((f - 1800.0) / 600.0).powi(2)).exp();
+                v += (1.0 / k as f32) * (0.5 + form) * (two_pi * f * t + 1.7 * k as f32).sin();
+            }
+            let burst = if (t * 4.0).fract() < 0.15 { 1.0 } else { 0.0 };
+            *s = env * 0.05 * v + burst * 0.4 * noise_floor[i];
+        }
+        let path = EchoPath {
+            delay: 1_200,
+            gain: 0.5,
+            tail: vec![1.0],
+            noise: 0.002,
+        };
+        let echo = path.render(&far, 17);
+        let dt_start = n / 2;
+        let mut near = vec![0.0f32; n];
+        let mut mic = echo;
+        for t in dt_start..n {
+            let x = (t - dt_start) as f32 / RATE as f32;
+            let s = 0.08 * (two_pi * 180.0 * x).sin()
+                + 0.04 * (two_pi * 360.0 * x).sin()
+                + 0.02 * (two_pi * 540.0 * x).sin();
+            near[t] = s;
+            mic[t] += s;
+        }
+
+        let mut c = Aec3Canceller::new(path.delay);
+        let out = run(&mut c, &mic, &far);
+
+        // Echo-only, converged: the second before double-talk starts.
+        let erle_seg = dt_start - RATE as usize..dt_start;
+        let erle = erle_db(&mic[erle_seg.clone()], &out[erle_seg]);
+        assert!(
+            erle > 10.0,
+            "ERLE {erle:.1} dB after convergence is at or below the 10 dB bar"
+        );
+
+        // Double-talk: the near-end tone's RMS in the last second must
+        // survive within 3 dB (the residual echo only adds energy, so a
+        // breach here means the canceller gated the near end).
+        let rms = |xs: &[f32]| -> f64 {
+            let p: f64 = xs.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            (p / xs.len() as f64).sqrt()
+        };
+        let tail = n - RATE as usize..;
+        let ratio_db = 20.0 * (rms(&out[tail.clone()]) / rms(&near[tail])).log10();
+        assert!(
+            ratio_db.abs() <= 3.0,
+            "double-talk near end moved {ratio_db:+.1} dB from its input RMS"
+        );
     }
 }

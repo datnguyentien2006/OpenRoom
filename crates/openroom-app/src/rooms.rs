@@ -2028,10 +2028,10 @@ mod tests {
     }
 
     #[test]
-    fn a_default_plan_room_admits_the_twentieth_and_refuses_the_twenty_first() {
-        // The shipped default plan: 20 seats, the host included. The cap is the
-        // plan's, not the code's — the same rule as the 100-seat room below,
-        // with the number the default configuration names.
+    fn a_twenty_seat_room_admits_the_twentieth_and_refuses_the_twenty_first() {
+        // A 20-seat room, the host included. The cap is the plan's, not the
+        // code's — the same rule as the 100-seat room above and the shipped
+        // 50-seat room below, at a smaller number.
         let s = svc();
         let room = create(&s, Some("host"), None, &limits(20, 10), MuteMode::Strict, 0);
         for i in 0..19u32 {
@@ -2051,6 +2051,55 @@ mod tests {
             Err(RoomServiceError::Domain(RoomError::RoomFull { cap: 20 }))
         ));
         assert_eq!(s.roster(room.room_id.as_str()).unwrap().1.len(), 20);
+    }
+
+    #[test]
+    fn a_fifty_seat_room_admits_fifty_and_refuses_the_fifty_first() {
+        // The shipped default plan's seat count (openroomd.toml.example):
+        // 50 seats including the host. The 51st join is refused with the cap
+        // named, and the first 50 stay seated. Join latency is measured and
+        // reported (visible with --nocapture) and bounded only generously:
+        // the bound catches a pathological blow-up, it is not a perf gate.
+        let s = svc();
+        let room = create(&s, Some("host"), None, &limits(50, 10), MuteMode::Strict, 0);
+        let mut seated = vec![room.participant_id.clone()];
+        let started = std::time::Instant::now();
+        for i in 0..49u32 {
+            let (id, _) = join(&s, room.room_id.as_str(), &format!("u{i}"), None, 1);
+            seated.push(id);
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "50-seat room: {} joins in {elapsed:?} ({:.3} ms/join)",
+            seated.len(),
+            elapsed.as_secs_f64() * 1000.0 / seated.len() as f64
+        );
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "49 joins took {elapsed:?}, expected at most seconds"
+        );
+        assert_eq!(
+            s.roster(room.room_id.as_str()).unwrap().0,
+            RoomState::Active
+        );
+        assert_eq!(s.roster(room.room_id.as_str()).unwrap().1.len(), 50);
+        assert!(matches!(
+            s.issue(
+                room.room_id.as_str(),
+                DisplayName::new("u49").unwrap(),
+                None,
+                None,
+                t(2)
+            )
+            .and_then(|ticket| s.attach(room.room_id.as_str(), &ticket.token, t(2))),
+            Err(RoomServiceError::Domain(RoomError::RoomFull { cap: 50 }))
+        ));
+        let (_, roster) = s.roster(room.room_id.as_str()).unwrap();
+        assert_eq!(roster.len(), 50, "the refused 51st join displaced nobody");
+        assert!(
+            seated.iter().all(|id| roster.iter().any(|p| &p.id == id)),
+            "every one of the first 50 is still seated"
+        );
     }
 
     #[test]
@@ -2491,6 +2540,67 @@ mod tests {
             ),
             Err(RoomServiceError::Domain(RoomError::RoomEnded))
         ));
+    }
+
+    #[test]
+    fn a_thirty_hour_room_is_alive_one_second_before_and_expired_at_the_deadline() {
+        // The shipped free plan's duration (108000 s), at second precision:
+        // alive at 29h59m59s, ended Expired at exactly 30h00m00s, and the
+        // expiry warning emitted exactly once, before the end.
+        let s = svc();
+        let room = create(
+            &s,
+            Some("host"),
+            None,
+            &timed(10, 108_000),
+            MuteMode::Strict,
+            0,
+        );
+        let id = room.room_id.as_str();
+        let warn = Duration::from_secs(600);
+        let mut warnings = 0u64;
+
+        // 29h50m00s: 600 s left, inside the warning window — the one warning.
+        let events = s.tick(t(29 * 3600 + 50 * 60), warn);
+        for event in &events {
+            if matches!(event, RoomEvent::ExpiryWarning { .. }) {
+                warnings += 1;
+            }
+        }
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            RoomEvent::ExpiryWarning { seconds_left, .. } if *seconds_left == 600
+        ));
+
+        // 29h59m59s: one second left. Still active, and no second warning.
+        let events = s.tick(t(29 * 3600 + 59 * 60 + 59), warn);
+        for event in &events {
+            if matches!(event, RoomEvent::ExpiryWarning { .. }) {
+                warnings += 1;
+            }
+        }
+        assert!(
+            events.is_empty(),
+            "an early end or a second warning at 29h59m59s: {events:?}"
+        );
+        assert_eq!(s.roster(id).unwrap().0, RoomState::Active);
+
+        // 30h00m00s exactly: the deadline. Expired, once.
+        let events = s.tick(t(30 * 3600), warn);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            RoomEvent::Ended {
+                reason: EndReason::Expired,
+                ..
+            }
+        ));
+        assert_eq!(s.roster(id).unwrap().0, RoomState::Ended);
+        assert_eq!(warnings, 1, "the warning was not emitted exactly once");
+
+        // And it stays ended: no further warning or end after the deadline.
+        assert!(s.tick(t(30 * 3600 + 1), warn).is_empty());
     }
 
     #[test]
