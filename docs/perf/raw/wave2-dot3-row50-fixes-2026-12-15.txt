@@ -423,3 +423,150 @@ Overall verdict: PARTIAL (B1/B2/C PASS, A FAIL). Row 51 remains
 UNVERIFIED. This docs commit is to be created by the primary
 (no docs commit hash is claimed here); this
 addendum is a live-verification record.
+
+## 9. Row 51 run-3 live closure (2026-12-16, row51-run-3 + supplement-b) - VERIFIED
+Run-3 tested the same frozen d0dd6fb2 binaries as run-2 (zoomd
+10639872B sha256
+FAC422739599BCCFB696FEA472C25D1941CFBD0C506A3DA21AB82857A04C5EE6;
+zoom-desktop 20126208B sha256
+9F6B7E266D12945A500B7964ACE328BEF9F39F3983F30EEC6DE4A825DEFE45EC),
+hashes verified unchanged at run start and end. Venue:
+scripts\e2e.ps1 -NativeServer -Serve (WSL zoomd absent probe, as
+run-1/run-2), with the deviation that the server HEAD-SHA check
+against the docs HEAD threw, so the same zoomd.exe was launched
+directly with the e2e config (same binary, both runs and the
+supplement). RUST_LOG=info+debug as in the prior runs. Counts below
+were independently recounted by the primary; evidence under
+.opencode/zr-cua-loop/row51-run-3/ (supplement-b/ inside it).
+
+Phase 1 forensic summary (honest):
+- Q1: server "dropping on request" is Path 1 - the ws receive loop
+  breaks on EOF/Close/Err at crates/zoom-http/src/ws.rs:347 and the
+  disconnect path then leaves and calls drop_label at :392. That
+  fires for dead processes too, so the server line alone never
+  proved a clean leave; this retroactively clarifies Row50's
+  s5-opus20 (its server line was never proof of a graceful exit -
+  the client lines are the proof, which run-1/run-3 now supply).
+- Q2 (Desktop A, run-2 final minutes): screen-send cadence normal
+  to 00:37:01.022993Z, the 00:37:11 heartbeat missing (17s gap),
+  video-send delayed to 00:37:18.106630Z, the anomalous audio line
+  at 00:37:18.107187Z (period_frames=96 period_ms=2.0
+  dev_delay_measured=true vs 480/10.0/false everywhere else),
+  snapshot 00:37:18.116618Z, then the 0xC0000374 abort; server
+  sharing=false + dropping-on-request followed +105ms (WS EOF
+  detection on the dead socket).
+- Q3 (audio trace): period_frames is the cpal callback block size
+  (store at crates/zoom-client-media/src/device.rs:1571);
+  dev_delay_measured flips only when the backend reports a
+  capture instant (crates/zoom-client-media/src/device.rs:1581). The flip occurred with NO
+  app-level reopen or error logged (errors=0 at the 00:37:07 ring
+  line; no audio-device-error lines), consistent with a WASAPI
+  final partial packet on invalidation - causation NOT proven.
+- Static audit: Ring is mask-bounded (crates/zoom-client-media/src/device.rs:456), the
+  callback block is bounded (crates/zoom-client-media/src/device.rs:1554), MF sample paths
+  are bounds-checked (max_len guard at
+  crates/zoom-client-media/src/codec_mf.rs:1112; RowPitch readback
+  saturating at crates/zoom-client-media/src/screen_wgc.rs:1009),
+  MMCSS/Drop sound, conceal bounded - no proven culprit in our
+  unsafe code. The WER event faults the ntdll heap-check (victim
+  thread); no stack was retained (the run-2 dump was lost to
+  hygiene - disclosed).
+
+Reproduction: attempt 1 (mic switches x3 verified reopen + mute x5 +
+share cycles + leave/rejoin x2 on the B-held-camera topology)
+NOT-REPRODUCED, period never flipped. Attempt 2 (exact run-2
+conditions: A-first Running camera + PRIMARY mf-hw + B Paused mf-hw
+decode + 300s sustain + the exact (748,958)/(708,958)/(222,960)
+clicks + mic Alt<->Default x2 + Stop/Start x2) NOT-REPRODUCED,
+dumps 0==baseline throughout. The run-3 trigger stress on A (same
+clicks + verified Alt->Default mic switch + Stop/Start x2, Gate
+A-Stress below) SURVIVED with heartbeats continuing. The root
+cause of the run-2 heap corruption remains UNPROVEN (no dump
+captured in either attempt either; cpal/WASAPI-internal restart or
+Intel driver write remain hypotheses, NOT asserted). NO code fix
+was made for Track A in this mission (binary freeze + no proven
+cause); the B2 fix is d0dd6fb from the prior mission.
+
+Gate A (silent-exit attribution) PASS: exits A/B/B-rejoin/S5 all 0;
+close chains in verbatim order x4 (`window close requested` INFO at
+crates/zoom-desktop/src/app.rs:1559 -> server `dropping on
+request` -> `iced application exited (normal termination)` INFO at
+crates/zoom-desktop/src/main.rs:203) - A 02:38:55.400387Z ->
+02:38:55.918867Z -> 02:38:55.973133Z; B 02:35:32.433055Z ->
+02:35:32.521873Z -> 02:35:32.565244Z; B-rejoin 02:38:41.449504Z ->
+02:38:41.639600Z -> 02:38:41.692083Z; S5 02:44:30.663432Z ->
+02:44:31.121521Z -> 02:44:31.179755Z. S5 sustained publishing:
+joined/publishing 02:43:04.847166Z (driver ledger, DeskS5) -> close
+02:44:30.663432Z, liveness 13/13 polls 02:43:12.713Z-02:44:17.981Z
+(sustained >=60s via liveness polls + close). No run-3 S5 opus line
+is quoted here: the 02:51:24 / 02:52:01 times in the driver return
+are run-2's and are not reused for run-3.
+
+Gate A-Stress (Desktop A trigger survival) PASS: triggers fired on
+A while sharing - clicks (748,958) 02:29:25.796Z, (708,958)
+02:29:45.101Z, (222,960) 02:30:03.082Z - A alive after each (probes
+02:29:38.607Z / 02:29:56.716Z / 02:30:15.097Z / 02:30:58.079Z),
+post-trigger audio heartbeats 02:31:00.933179Z + 02:32:00.935308Z at
+period_frames 480 and screen sends continuing. Mic Alt switch
+verified 02:32:38.734025Z (settings wasapi:{0.0.1...7324d566...})
+-> Default 02:33:07.079503Z, audio heartbeats 02:33:00.936578Z /
+02:34:00.937248Z / 02:35:00.941281Z all pf480. Stop1 02:33:41.925704Z
+Start1 mf-hw 02:34:11.765562Z, Stop2 02:34:44.838438Z Start2 mf-hw
+02:34:56.258106Z. Audio gaps >12s ONLY at the intentional stops
+(47.6s / 24.4s listed). Dumps 0 throughout (baseline==final).
+
+Gate B2 (MF first-frame transient, Auto mode) PASS: env
+ZR_HW_VIDEO UNSET + ZR_HW_DECODE=1 (process meta
+zr_hw_video=[] zr_hw_decode=[1]); `0x8000FFFF` at
+ERROR/WARN/INFO/DEBUG and in TOTAL = 0 in all logs; `falling back`
+= 0; `screen encode failed` = 0. Steady mf-hw sends: A=62 (first
+.opencode/zr-cua-loop/row51-run-3/s2-2-desktop-a.log:188 at
+02:25:43.315279Z encoded 299 -> last :3208 at 02:36:46.495060Z
+301), B-rejoin=9
+(.opencode/zr-cua-loop/row51-run-3/s2-2-desktop-b-rejoin.log:442 at
+02:37:18.628612Z 299 -> :1034 at 02:38:38.800800Z 300), B-initial=0
+sends (share rejected while A was presenting - presenter policy;
+B mf-hw DECODE x98 receive lines, e.g.
+.opencode/zr-cua-loop/row51-run-3/s2-2-desktop-b.log:239 at
+02:27:12.381403Z frames=279 errors=0). Supplement-b: B presenter=8
+sends (02:55:58.819182Z 299 -> 02:56:18.856160Z 301 ... last
+02:57:08.951Z) + A2 mf-hw decode x9 errors=0. Primary recounts:
+A mfhw_send=62, B=0 (never presented in main), B-rejoin=9, supp-B=8.
+
+Gate B1 (NVIDIA candidate rejection) PASS: single-hex rejections
+A (.opencode/zr-cua-loop/row51-run-3/s2-2-desktop-a.log:180-:181,
+02:25:33.036405Z) latency 269.808ms, B-rejoin
+(.opencode/zr-cua-loop/row51-run-3/s2-2-desktop-b-rejoin.log:365-:366,
+02:37:08.345228Z) latency 263.457ms, supp-B 02:55:48.528392Z
+latency 281.88ms; duplicate-hex 0; <=1 rejection per encoder
+selection (A restarts were cache-hit direct mf-hw selections).
+
+Gate C (server clock prime) PASS: `Time went backwards` 0 in both
+server logs; Pub Completed s2 x3 (02:25:00.930700Z /
+02:26:59.747734Z / 02:36:35.787898Z) media added x9; s5 x2
+(02:41:36.470470Z / 02:43:04.856069Z) media x5; panics/ERROR/
+SessionError 0.
+
+Sweep: WARN fontdb x4 + COM-already-initialized x4 + server [tls]
+x2 = 10; ERROR 0; panic 0; `0x80004002` x2+x2 decoder-drop DEBUG
+notes (best-effort IMFShutdown absent, benign); camera Paused
+contention in B/B-rejoin.
+
+Deviations recorded: server HEAD-SHA throw -> direct zoomd launch
+of the same binary (both runs + supplement); Chrome#2 fake-media
+companion in S5 (desktop evidence unaffected); B share rejected
+while A was presenting (single-presenter policy); A stopped its
+share before B-rejoin presented (policy).
+
+Boundaries: panic-hook firing remains unit-tested only; forced
+wedged-MFT escalation remains unit-tested only (the live healthy
+path was exercised); the NVIDIA adapter rejection is driver-level
+(FnF-6). The Desktop A run-2 heap-corruption mechanism is UNPROVEN
+(see the forensic section) - Row 51 VERIFIED is behavioral closure
+on run-3 evidence (survival under trigger stress + all gates), not
+a root-cause claim for the run-2 abort.
+
+Verdict: Row 51 VERIFIED (all 5 gates PASS on run-3 + supplement,
+same binary SHA d0dd6fb). No docs commit hash is claimed here (the
+primary creates it after audit); this section is a
+live-verification record.
