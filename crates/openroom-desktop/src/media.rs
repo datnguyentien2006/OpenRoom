@@ -74,14 +74,13 @@ use crate::video::{
     CameraPreviewSlot, VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup, retire_camera_preview,
 };
 
-/// The shared data-channel readiness the two session legs report into:
+/// The shared data-channel readiness the publisher leg reports into:
 /// `[realtime, reliable, files]`, one slot per kind in
-/// `openroom_client_media::session::DATA_CHANNEL_KINDS` order. Both the send
-/// thread (publisher leg) and the media loop (subscriber leg, through the
-/// pipeline's shared inbox) update the same slots and emit the merged
-/// snapshot, so the UI never sees a leg-local lie. A close on either leg
-/// clears its slot; the write path stays authoritative (it refuses on a
-/// closed channel regardless of this snapshot).
+/// `openroom_client_media::session::DATA_CHANNEL_KINDS` order. The send
+/// thread updates the slots and emits the snapshot, so the UI follows the one
+/// leg that owns the application m-line (the subscriber offers no data
+/// channels). A close clears its slot; the write path stays authoritative (it
+/// refuses on a closed channel regardless of this snapshot).
 pub(crate) type ChannelReadyState = Arc<Mutex<[bool; 3]>>;
 
 /// Fold one channel happening (open/close) into the shared readiness and
@@ -306,9 +305,6 @@ fn report_camera_state(
 /// The shared transport-statistics snapshot the media loop and the UI read
 /// through one lock (a single writer, many readers).
 type SharedTransportStats = std::sync::Arc<std::sync::Mutex<TransportStats>>;
-/// The data-channel event inbox the sub/publisher threads push into and the
-/// media loop drains.
-type SharedChannelInbox = std::sync::Arc<std::sync::Mutex<Vec<ChannelEvent>>>;
 
 /// How often the media loop re-reads the screen-control file.
 const SCREEN_CONTROL_POLL: Duration = Duration::from_millis(100);
@@ -825,8 +821,9 @@ pub struct Start {
 /// A measurement run names a source whose level is known, which is exactly what
 /// the smoke gate needs a receiver to check. An unset `OPENROOM_PUBLISH` is the
 /// product's interactive meeting, which opens [`Publish::Product`] when it can
-/// back a screen share (see `run_inner`); a measurement client stays
-/// subscribe-only only when it has nothing to share. The product's own audio
+/// back a screen share and [`Publish::DataOnly`] otherwise (see `publish_for`):
+/// every meeting has a publisher leg, because that is the leg carrying the
+/// room's data channels. The product's own audio
 /// m-line carries the machine's microphone, so the dock's Mute/PTT control and
 /// its level meter act on real voice.
 #[derive(Clone, Debug)]
@@ -844,33 +841,46 @@ pub enum Publish {
     ///
     /// It publishes the camera when one is configured, a `Screen`-tagged m-line
     /// the user can start, and the machine's own microphone on its audio m-line,
-    /// which every publisher offer carries. The dock's Mute/PTT control and its
+    /// which every media publisher offer carries. The dock's Mute/PTT control and its
     /// level meter act on that capture; when no device can be opened the audio
     /// falls back to a silent track, so a share never fails for want of a
     /// microphone. That is what makes a launched meeting able to share and to
     /// speak with one click, with no variable to set.
     Product,
+    /// The data-only publisher: no capture, no media m-line, only the three
+    /// data channels.
+    ///
+    /// A meeting always has a publisher leg so the room's data channels exist
+    /// (reactions ride them), even when there is nothing to send: this is what
+    /// `publish_for` selects when no screen source and no `OPENROOM_PUBLISH`
+    /// source is configured. It opens no device and carries no microphone
+    /// (`carries_microphone` is false), so the dock offers no microphone
+    /// control over it.
+    DataOnly,
 }
 
 impl Publish {
     /// Whether this publisher carries a microphone the dock can mute.
     ///
-    /// Every mode does: the measurement sources are real or generated, and the
-    /// product's interactive meeting opens the machine's microphone (falling back
-    /// to silence only when no device can be opened, which a mute still acts on).
-    /// Written as an exhaustive match so a new variant must decide here.
+    /// Every mode that offers an audio m-line does: the measurement sources are
+    /// real or generated, and the product's interactive meeting opens the
+    /// machine's microphone (falling back to silence only when no device can be
+    /// opened, which a mute still acts on). The data-only publisher is the
+    /// exception - it has no audio m-line at all. Written as an exhaustive match
+    /// so a new variant must decide here.
     fn carries_microphone(&self) -> bool {
         match self {
             Publish::Tone | Publish::Speech(_) | Publish::Mic | Publish::Product => true,
+            Publish::DataOnly => false,
         }
     }
 }
 
 /// Read `OPENROOM_PUBLISH` (`tone`, `speech` or `mic`), or `None` when it is unset.
 ///
-/// Unset is not "subscribe-only" on its own: `run_inner` turns it into
-/// [`Publish::Product`] when the meeting can back a screen share, so a launched
-/// meeting offers one.
+/// Unset is not "subscribe-only" on its own: `publish_for` turns it into
+/// [`Publish::Product`] when the meeting can back a screen share (so a launched
+/// meeting offers one) and [`Publish::DataOnly`] otherwise.
 fn publish_mode() -> Result<Option<Publish>, String> {
     match std::env::var("OPENROOM_PUBLISH").as_deref() {
         Ok("tone") => Ok(Some(Publish::Tone)),
@@ -887,17 +897,21 @@ fn publish_mode() -> Result<Option<Publish>, String> {
     }
 }
 
-/// Whether this meeting publishes at all, and with which source.
+/// Which publisher this meeting opens, from `OPENROOM_PUBLISH` or the defaults.
 ///
 /// `OPENROOM_PUBLISH` names a measurement source and always wins. With it unset, the
 /// product's interactive meeting opens [`Publish::Product`] when it can back a
 /// screen share, so the Share control is pressable from the first tick with no
-/// variable set; a meeting with no screen source stays subscribe-only.
+/// variable set; a meeting with no screen source opens [`Publish::DataOnly`]
+/// instead. It is never `None`: the publisher leg carries the room's data
+/// channels, so it exists even when there is nothing to send.
 fn publish_for(or_publish: Option<Publish>, has_screen: bool) -> Option<Publish> {
     match or_publish {
         Some(mode) => Some(mode),
         None if has_screen => Some(Publish::Product),
-        None => None,
+        // Nothing to send, but the channels still want a leg: reactions ride
+        // the publisher's reliable channel, and the subscriber offers none.
+        None => Some(Publish::DataOnly),
     }
 }
 
@@ -1443,6 +1457,12 @@ const REFERENCE_QUEUE_CAP: usize = 8;
 /// accepts, so the loop is back well inside one 20 ms frame boundary.
 const SEND_TICK: Duration = Duration::from_millis(1);
 
+/// The data-only send loop's tick: it has no capture to pace, so it only has
+/// to keep the socket alive (ICE consent and DTLS retransmits run on the order
+/// of seconds) and answer commands. 20 ms keeps a reaction's write prompt while
+/// waking the thread fifty times less often than the audio loop.
+const DATA_ONLY_TICK: Duration = Duration::from_millis(20);
+
 /// Video access units one audio pass may write.
 ///
 /// The pass exists to keep the microphone's cadence, and every `write_video` on
@@ -1486,14 +1506,23 @@ impl AudioSend {
         let (command_tx, command_rx) = mpsc::channel::<SendCmd>();
         let (reference_tx, reference_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        // A data-only publisher has no capture to cancel, so it runs its own
+        // lighter loop and its handle carries no reference channel.
+        let data_only = matches!(mode, Publish::DataOnly);
         let worker = thread::Builder::new()
             .name("zr-audio-send".into())
-            .spawn(move || send_worker(mode, setup, command_rx, reference_rx, videos, ready_tx))
+            .spawn(move || {
+                if data_only {
+                    data_only_worker(setup, command_rx, ready_tx);
+                } else {
+                    send_worker(mode, setup, command_rx, reference_rx, videos, ready_tx);
+                }
+            })
             .map_err(|e| format!("cannot start the audio send thread: {e}"))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 commands: Some(command_tx),
-                reference: Some(reference_tx),
+                reference: (!data_only).then_some(reference_tx),
                 worker: Some(worker),
             }),
             Ok(Err(e)) => {
@@ -1874,7 +1903,7 @@ where
         state.applied_host_muted = Some(host_muted);
         // Report the room's microphone rule change to the dock so its control
         // follows the policy; only a publisher that carries a microphone reports
-        // one (a subscribe-only meeting has no publisher here at all).
+        // one (the data-only publisher has no audio m-line).
         if report_mic {
             let _ = events.unbounded_send(Event::Mic(mic_reply(path)));
         }
@@ -2039,8 +2068,8 @@ fn send_worker(
 
     // The first microphone reply, once the room's rules are known, so the dock
     // shows a control that matches the policy from its first tick. A publisher
-    // that carries no microphone reports none; a subscribe-only meeting has no
-    // publisher at all.
+    // that carries no microphone reports none; the data-only publisher is the
+    // one such leg.
     if reports_mic(&mode, mic_signals.mode().is_some()) {
         let _ = events.unbounded_send(Event::Mic(mic_reply(&path)));
     }
@@ -2099,6 +2128,81 @@ fn send_worker(
     // stop and on a dead session alike, and `AudioSend`'s own drop joins this
     // thread, so the line is on disk before the meeting's teardown returns.
     log_send(&path, &sender, &output_delay);
+}
+
+/// The only command a data-only publisher can act on: a reaction, written on
+/// the reliable channel. Everything else needs a capture path it does not
+/// have (mute, microphone switch, screen, share audio), so it is ignored -
+/// the dock offers none of those controls over a publisher with no media.
+fn handle_data_only_command(command: SendCmd, sender: &mut AudioSender) {
+    if let SendCmd::Reaction(kind) = command {
+        let _ = sender.send_reaction(kind);
+    }
+}
+
+/// The send thread of a data-only publisher: no capture, no media m-line.
+///
+/// A meeting always carries a publisher leg so the room's data channels exist
+/// (the subscriber offers none; reactions and the rest of the reliable traffic
+/// ride this one). With nothing to send, this offers only the application
+/// m-line (`AudioSender::connect_data_only`) and pumps it: reaction commands
+/// are written here, and the channel happenings are forwarded to the UI exactly
+/// as the media send loop forwards them.
+fn data_only_worker(
+    setup: SendSetup,
+    commands: Receiver<SendCmd>,
+    ready: mpsc::SyncSender<Result<(), String>>,
+) {
+    let SendSetup {
+        base,
+        room,
+        token,
+        events,
+        transport_stats,
+        channel_ready,
+        ..
+    } = setup;
+    let signaller = Http {
+        api: match TcpTransport::parse(&base) {
+            Ok(transport) => Api::new(transport),
+            Err(e) => {
+                let _ = ready.send(Err(e.to_string()));
+                return;
+            }
+        },
+        room,
+        token,
+        server: route(&base),
+        kind: OfferKind::Pub,
+    };
+    let mut sender = match AudioSender::connect_data_only(&signaller) {
+        Ok(sender) => sender,
+        Err(e) => {
+            let _ = ready.send(Err(e.to_string()));
+            return;
+        }
+    };
+    sender.set_transport_stats_handle(transport_stats);
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
+    loop {
+        match commands.recv_timeout(DATA_ONLY_TICK) {
+            Ok(command) => handle_data_only_command(command, &mut sender),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(command) = commands.try_recv() {
+            handle_data_only_command(command, &mut sender);
+        }
+        let happenings = sender.take_channel_events();
+        if !happenings.is_empty() {
+            forward_channel_events(&events, &channel_ready, happenings);
+        }
+        if !sender.pump(DATA_ONLY_TICK).alive {
+            break;
+        }
+    }
 }
 
 /// Turn a share notice into the dock's state. One place, so the started,
@@ -2351,7 +2455,9 @@ fn offer_for(
 ///
 /// A screen source with no `OPENROOM_PUBLISH` selects [`Publish::Product`]; a source
 /// with a publisher also produces the offer that tags a Screen m-line, and the
-/// reply backs the control exactly when that offer exists. It is offered up
+/// reply backs the control exactly when that offer exists. With no source and no
+/// named publisher the meeting still opens a data-only publisher, which offers
+/// no screen m-line and leaves the control disabled. It is offered up
 /// front because the SFU binds a publisher's routes from the offer; a share
 /// cannot appear mid-call without a renegotiation this client does not have, so
 /// the m-line exists for the whole meeting and the control decides whether
@@ -2436,9 +2542,9 @@ impl Floor for HttpFloor {
 
 /// The audio a publisher with no usable microphone sends: silence.
 ///
-/// Every publisher offer carries an audio m-line (the SFU binds a publisher's
-/// routes from its m-lines), so a meeting whose publisher exists for the screen
-/// still needs one. A zero-amplitude tone is exactly silence and keeps the
+/// Every media publisher offer carries an audio m-line (the SFU binds a
+/// publisher's routes from its m-lines), so a meeting whose publisher exists
+/// for the screen still needs one. A zero-amplitude tone is exactly silence and keeps the
 /// real-time pacing a live microphone has, so the send loop's cadence is
 /// unchanged and nothing audible reaches the room. It is the product publisher's
 /// fallback when no capture device can be opened, so a screen share never fails
@@ -2635,6 +2741,10 @@ fn build_publisher(
     transport_stats: &Arc<Mutex<TransportStats>>,
 ) -> Result<BuiltPublisher, String> {
     let (capture, mic_effective): (Box<dyn AudioCapture>, DeviceSelection) = match mode {
+        // The data-only publisher has no capture path: `AudioSend::start` runs
+        // `data_only_worker` for it and never calls here. An error rather than
+        // a panic keeps that dispatch a reportable contract.
+        Publish::DataOnly => return Err("the data-only publisher has no capture path".to_string()),
         Publish::Tone => (Box::new(Paced::new(ToneCapture::a440())), mic_sel.clone()),
         Publish::Speech(path) => {
             let wav = WavReplay::looped(path)
@@ -2782,7 +2892,8 @@ pub enum Command {
     #[allow(dead_code)]
     Gain { slot: usize, gain: f32 },
     /// The participant pressed the microphone control. Ignored when this client
-    /// publishes nothing (a subscribe-only meeting has no microphone to mute).
+    /// has no microphone to mute (a data-only publisher, or a meeting with no
+    /// publisher at all).
     SetMicMuted(bool),
     /// The participant raised or lowered their hand. Forwarded to the room
     /// socket as `ClientMsg::SetHand`; the server's `hand_raised` fan-out is the
@@ -2822,11 +2933,10 @@ pub enum Command {
     RetryReconnect,
     /// The participant picked a reaction in the dock (or pressed its digit
     /// shortcut). Forwarded to the send thread, which writes it on the
-    /// publisher's reliable channel; with no publisher there is no channel
-    /// and the press is a logged no-op — the subscriber pipeline owns its
-    /// session behind a seam with no command path in, so a subscribe-only
-    /// meeting cannot send. The SFU's broadcast is what puts the reaction
-    /// on everyone's overlay, sender included; nothing is echoed here.
+    /// publisher's reliable channel. Every meeting has a publisher leg (a
+    /// data-only one when there is nothing to send), so the press always has
+    /// a channel to reach. The SFU's broadcast is what puts the reaction on
+    /// everyone's overlay, sender included; nothing is echoed here.
     SendReaction(ReactionKind),
 }
 
@@ -2974,9 +3084,9 @@ pub enum Event {
         kind: ReactionKind,
         seq: u32,
     },
-    /// The merged data-channel readiness across both session legs
-    /// (realtime, reliable, files), emitted whenever a leg reports an open
-    /// or a close that changes the merged snapshot.
+    /// The data-channel readiness on the publisher leg (realtime, reliable,
+    /// files), emitted whenever it reports an open or a close that changes
+    /// the snapshot. The subscriber leg has no data channels.
     DataChannelsReady { rt: bool, rel: bool, files: bool },
 }
 
@@ -3407,17 +3517,10 @@ fn purge_camera_slots(
     }
 }
 
-/// An installed receive pipeline plus its transport-stats cache handle and
-/// its data-channel inbox handle (both taken before the pipeline moves the
-/// subscriber, the same FnF-4 shape for both shared caches).
-type InstalledReceive = Result<
-    (
-        Pipeline,
-        Arc<Mutex<TransportStats>>,
-        Arc<Mutex<Vec<ChannelEvent>>>,
-    ),
-    (String, Http),
->;
+/// An installed receive pipeline plus its transport-stats cache handle
+/// (taken before the pipeline moves the subscriber, the FnF-4 shape). The
+/// subscriber owns no data channels, so there is no channel inbox beside it.
+type InstalledReceive = Result<(Pipeline, Arc<Mutex<TransportStats>>), (String, Http)>;
 
 /// Build the receive half: connect the subscriber to `publishers` (in roster
 /// order), wrap it in the pipeline and lay its slots out — rank the slots, size
@@ -3448,7 +3551,6 @@ fn install_receive(
     // Captured before Pipeline::new moves the subscriber: the shared
     // transport-stats handle the media loop polls at the feeder (FnF-4).
     let transport_handle = subscriber.transport_stats_handle();
-    let channel_events = subscriber.channel_events_handle();
     let slot_count = subscriber.slots().len();
     let mut pipeline = match Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores()) {
         Ok(pipeline) => pipeline,
@@ -3490,7 +3592,7 @@ fn install_receive(
     } else {
         return Err(("the frame buffer was poisoned".to_string(), signaller));
     }
-    Ok((pipeline, transport_handle, channel_events))
+    Ok((pipeline, transport_handle))
 }
 
 /// One estimator sample from two snapshots (W2-L16): the decode gaps and
@@ -3575,7 +3677,7 @@ fn rebuild_subscriber(
     frames: &Frames,
     last_stage_slot: Option<usize>,
     hidden_cameras: &[bool],
-) -> Result<(Pipeline, SharedTransportStats, SharedChannelInbox), String> {
+) -> Result<(Pipeline, SharedTransportStats), String> {
     let (token_plain, publishers, room, base) = sub_rebuild;
     if publishers.is_empty() {
         return Err("no publishers to subscribe to".to_string());
@@ -3588,7 +3690,7 @@ fn rebuild_subscriber(
         server: route(base),
         kind: OfferKind::Sub,
     };
-    let (mut pipeline, transport_handle, channel_events) = install_receive(
+    let (mut pipeline, transport_handle) = install_receive(
         signaller,
         publishers,
         names,
@@ -3608,7 +3710,7 @@ fn rebuild_subscriber(
     if let Some(slot) = last_stage_slot {
         pipeline.request_keyframe(slot);
     }
-    Ok((pipeline, transport_handle, channel_events))
+    Ok((pipeline, transport_handle))
 }
 
 /// Why a Tier-2 seat reopen stopped, kept apart so the caller can tell a
@@ -3929,12 +4031,18 @@ fn run_inner(
         None => publish_mode()?,
     };
     let (publish, screen_offer, first_screen_reply) = meeting_offer(env_publish, screen_source);
+    // Whether the publisher leg carries media. A data-only publisher (the
+    // always-up leg when there is nothing to send) has no capture cadence, so
+    // the receive wait stays the long one and no video encoder is started.
+    let media_publisher = publish
+        .as_ref()
+        .is_some_and(|mode| !matches!(mode, Publish::DataOnly));
 
     // The camera: one supervisor on its own thread, built with the meeting's
     // initial on/off state *before* its worker starts, so a meeting that begins
     // camera-off never opens the device. `None` when no source is configured —
     // the headless build's default — and then the dock shows no camera control,
-    // the way a subscribe-only meeting shows no microphone.
+    // the way a publisher without a microphone shows no mic control.
     let camera_source = camera_source_override.unwrap_or_else(crate::camera::source_from_env);
     let mut camera = Camera::start_selected(camera_source, cam, &camera_device);
     if let Some(c) = &camera {
@@ -3977,8 +4085,11 @@ fn run_inner(
     // the slot is dropped only when this local goes.
     let mut video_send: Option<VideoSend> = None;
     let mut video_rx_slot: Option<VideoRxSlot> = None;
+    // The video send path exists only when the publisher can carry video: a
+    // data-only publisher offers no media m-lines, so `media_publisher` is
+    // false and the encoder thread never starts for it.
     let video_offer: Option<Arc<AtomicU64>> = match (&publish, &camera) {
-        (Some(_), Some(c)) if video_enabled() => {
+        (Some(_), Some(c)) if media_publisher && video_enabled() => {
             // The keyframe mask is shared with the publisher *before* its offer,
             // so an incoming PLI can be folded in from the first packet.
             let pli = Arc::new(AtomicU64::new(0));
@@ -4029,8 +4140,9 @@ fn run_inner(
 
     // The audio send path on its own thread (Step 4 safety): the device and the
     // offer come up on that thread, and `start` waits for both so a failure is
-    // still this meeting's to report. `None` when the meeting has no publisher
-    // at all: an instrument run with no `OPENROOM_PUBLISH` and nothing to share.
+    // still this meeting's to report. `publish` is always `Some` now (a
+    // data-only publisher when there is nothing to send), so the `None` arm is
+    // only the impossible empty case, kept for the type.
     // FnF-4 transport-stats caches: the publisher cache is created once
     // here and shared into every SendSetup (the initial start and any
     // Tier-2 restart reuse the same Arc); the subscriber handle is
@@ -4043,9 +4155,6 @@ fn run_inner(
     // the publisher leg into it (through its setup), this loop reports the
     // subscriber leg, and either emits the merged snapshot.
     let channel_ready: ChannelReadyState = Arc::new(Mutex::new([false; 3]));
-    // The live subscriber's data-channel inbox, replaced with the pipeline
-    // at every install/rebuild beside `sub_stats`.
-    let mut sub_channel_events: Option<Arc<Mutex<Vec<ChannelEvent>>>> = None;
     let mut publisher = match publish {
         None => None,
         Some(mode) => Some(AudioSend::start(
@@ -4120,8 +4229,7 @@ fn run_inner(
             events,
             frames,
         ) {
-            Ok((receive, handle, chan_events)) => {
-                sub_channel_events = Some(chan_events);
+            Ok((receive, handle)) => {
                 sub_stats = Some(handle);
                 Some(receive)
             }
@@ -4424,18 +4532,6 @@ fn run_inner(
             Err(mpsc::TryRecvError::Empty) => {}
         }
 
-        // Data-channel happenings on the subscriber leg (the pipeline pumped
-        // them into the shared inbox during its step): forward reactions and
-        // readiness the same way the send thread forwards the publisher leg.
-        if let Some(inbox) = &sub_channel_events {
-            let happenings = match inbox.lock() {
-                Ok(mut guard) => std::mem::take(&mut *guard),
-                Err(_) => Vec::new(),
-            };
-            if !happenings.is_empty() {
-                forward_channel_events(events, &channel_ready, happenings);
-            }
-        }
         // A speaker the backend reported gone (an unplug, or its route moved)
         // must not be written forever: reopen the current pick — which falls
         // back to the OS default — retarget the mixer, and tell the UI. The
@@ -4556,7 +4652,7 @@ fn run_inner(
 
         // A send thread whose RTP session ended has closed its device and
         // stopped. Forget it so the dock stops offering a microphone and the
-        // socket wait below returns to the subscribe-only length.
+        // socket wait below returns to the long subscribe-only length.
         if let Some(p) = &publisher
             && !p.is_alive()
         {
@@ -4668,14 +4764,14 @@ fn run_inner(
         // with or without it.
         let mut pipeline_died = false;
         if let Some(pipeline) = pipeline.as_mut() {
-            // While publishing, park in the socket for less than a frame period:
-            // a 20 ms frame boundary can pass inside a 5 ms wait, and the tail of
-            // the capture delay (`dev_delay_p95`) is spent waiting for the
-            // receive step to return. A shorter wait costs a few more empty polls
-            // per second and lets the send path drain capture sooner.
-            // Subscribe-only keeps the long wait — there is no microphone to keep
-            // up with.
-            let pump_wait = if publisher.is_some() {
+            // While publishing media, park in the socket for less than a frame
+            // period: a 20 ms frame boundary can pass inside a 5 ms wait, and the
+            // tail of the capture delay (`dev_delay_p95`) is spent waiting for
+            // the receive step to return. A shorter wait costs a few more empty
+            // polls per second and lets the send path drain capture sooner.
+            // A data-only publisher has no capture cadence, so it keeps the
+            // long wait like a subscribe-only meeting.
+            let pump_wait = if media_publisher {
                 Duration::from_millis(2)
             } else {
                 PUMP_WAIT
@@ -4927,8 +5023,7 @@ fn run_inner(
                             events,
                             frames,
                         ) {
-                            Ok((receive, handle, chan_events)) => {
-                                sub_channel_events = Some(chan_events);
+                            Ok((receive, handle)) => {
                                 tracing::info!(
                                     publishers = pubs.len(),
                                     "a participant joined; the receive pipeline is up"
@@ -5408,8 +5503,7 @@ fn run_inner(
                         last_stage_slot,
                         &hidden_cameras,
                     ) {
-                        Ok((rebuilt, handle, chan_events)) => {
-                            sub_channel_events = Some(chan_events);
+                        Ok((rebuilt, handle)) => {
                             pipeline = Some(rebuilt);
                             // FnF-4 (additive): fresh subscriber leg.
                             sub_stats = Some(handle);
@@ -5541,8 +5635,7 @@ fn run_inner(
                         _ => Err("no retained subscriber inputs".to_string()),
                     };
                     match result {
-                        Ok((rebuilt, handle, chan_events)) => {
-                            sub_channel_events = Some(chan_events);
+                        Ok((rebuilt, handle)) => {
                             pipeline = Some(rebuilt);
                             // FnF-4 (additive): fresh subscriber leg;
                             // prev_stats is already reset just below.
@@ -6621,22 +6714,24 @@ mod tests {
         assert!(offer.is_some());
         assert!(reply.control);
 
-        // No source: no publisher, no offer, and the dock draws the control
-        // disabled rather than omitting it.
+        // No source: a data-only publisher (the data channels still want a
+        // leg), no screen offer, and the dock draws the control disabled
+        // rather than omitting it.
         let (publish, offer, reply) = meeting_offer(None, None);
-        assert!(publish.is_none());
+        assert!(matches!(publish, Some(Publish::DataOnly)));
         assert!(offer.is_none());
         assert!(!reply.control, "no offer means a disabled control");
     }
 
     #[test]
-    fn a_product_meeting_publishes_only_when_it_has_a_screen_source() {
+    fn a_meeting_always_opens_a_publisher_and_a_screen_selects_the_product_one() {
         // The selection that makes the reported fix work: with `OPENROOM_PUBLISH`
         // unset a meeting that can capture opens the product publisher (and so
-        // offers a screen m-line), and one that cannot stays subscribe-only. A
-        // named measurement source always wins.
+        // offers a screen m-line), and one that cannot still opens the
+        // data-only publisher so the room's channels exist. A named
+        // measurement source always wins.
         assert!(matches!(publish_for(None, true), Some(Publish::Product)));
-        assert!(publish_for(None, false).is_none());
+        assert!(matches!(publish_for(None, false), Some(Publish::DataOnly)));
         assert!(matches!(
             publish_for(Some(Publish::Tone), true),
             Some(Publish::Tone)
@@ -6648,16 +6743,18 @@ mod tests {
     }
 
     #[test]
-    fn every_publisher_carries_a_microphone_now() {
+    fn every_media_publisher_carries_a_microphone() {
         // The product's interactive meeting opens the machine's microphone, so
         // its publisher carries one too and the dock draws a Mute control over
         // it. The measurement sources all carry audio a mute acts on; the
         // exhaustive match in `carries_microphone` makes a new variant a compile
-        // error here rather than a silent "no control".
+        // error here rather than a silent "no control". The data-only publisher
+        // is the exception: it offers no audio m-line.
         assert!(Publish::Product.carries_microphone());
         assert!(Publish::Mic.carries_microphone());
         assert!(Publish::Tone.carries_microphone());
         assert!(Publish::Speech("speech.wav".into()).carries_microphone());
+        assert!(!Publish::DataOnly.carries_microphone());
     }
 
     #[test]
@@ -6669,6 +6766,8 @@ mod tests {
         assert!(reports_mic(&Publish::Tone, true));
         assert!(reports_mic(&Publish::Product, true));
         assert!(!reports_mic(&Publish::Mic, false));
+        // The data-only publisher has no microphone to report.
+        assert!(!reports_mic(&Publish::DataOnly, true));
     }
 
     #[test]
@@ -6676,8 +6775,7 @@ mod tests {
         // A publisher whose capture carries a microphone must report a detected
         // room-rule change so the dock's control follows the policy. This drives
         // the send loop's exact rule-change arm; the suppression case (no
-        // microphone) is a subscribe-only meeting, which has no publisher here
-        // at all.
+        // microphone) is the data-only publisher, whose leg has no audio m-line.
         for mode in [&Publish::Product, &Publish::Mic] {
             let report_mic = mode.carries_microphone();
             let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();

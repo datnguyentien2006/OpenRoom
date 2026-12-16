@@ -521,7 +521,9 @@ fn offer_mids(sdp: &str) -> Result<(Vec<Mid>, Vec<Mid>), String> {
     Ok((video, audio))
 }
 
-/// The data channels this session has open, by kind. The `ChannelId`s are
+/// The data channels this session has open, by kind. Only publisher
+/// sessions register them: a subscriber's channels are accepted by SCTP but
+/// never stored, so nothing can route to or from them. The `ChannelId`s are
 /// str0m's per-session handles, learned from `Event::ChannelOpen` and
 /// forgotten on `Event::ChannelClose`; a kind whose channel the peer never
 /// opened (or has closed) is `None`, and fan-out simply has nowhere to
@@ -586,11 +588,28 @@ impl SfuChannels {
     }
 }
 
-/// Buffered-amount high-water mark for reliable-channel fan-out, in bytes:
-/// past 2 MiB queued on a target's `or-rel` channel the SFU stops writing
-/// reactions to it and marks the session `needs_resync` instead of
-/// unboundedly buffering behind a peer that is not draining.
-const RELIABLE_HIGH_WATER: usize = 2 * 1024 * 1024;
+/// Buffered-amount high-water mark per data-channel kind, in bytes: past it
+/// the SFU stops writing to that channel and drops the payload instead of
+/// unboundedly buffering behind a peer that is not draining. The tiers
+/// mirror the client-side ceilings (`openroom-client-media`'s
+/// `REALTIME_HIGH_WATER_BYTES` / `RELIABLE_HIGH_WATER_BYTES` /
+/// `FILES_HIGH_WATER_BYTES`): the realtime channel is at-most-once state,
+/// so its ceiling is small; the reliable channel carries reactions; files
+/// may legitimately hold bulk.
+pub fn sfu_high_water(kind: DataChannelKind) -> usize {
+    match kind {
+        DataChannelKind::Realtime => 128 * 1024,
+        DataChannelKind::Reliable => 2 * 1024 * 1024,
+        DataChannelKind::Files => 512 * 1024,
+    }
+}
+
+/// Whether `buffered` bytes queued on a channel of `kind` is past its
+/// high-water mark. Strictly greater: at exactly the mark a write is still
+/// allowed, one byte past it is dropped.
+fn over_high_water(kind: DataChannelKind, buffered: usize) -> bool {
+    buffered > sfu_high_water(kind)
+}
 
 pub struct Client {
     pub id: u64,
@@ -610,6 +629,11 @@ pub struct Client {
     /// expected to resync (Turn 2+); until then its overlay may be missing
     /// the reactions that were skipped.
     pub needs_resync: bool,
+    /// Data-channel labels already logged as ignored on this subscriber
+    /// leg: one bit per known kind (`dc_kind_bit`). The SFU never registers
+    /// a subscriber's channels, so this bitmask is the log's only memory
+    /// and stays bounded (a u8) however often a peer reopens the same label.
+    sub_dc_ignored_logged: u8,
 
     // Publisher side.
     pub pub_camera: Option<Mid>,
@@ -883,9 +907,15 @@ pub struct Stats {
     pub reaction_dropped_oversize: u64,
     /// Reaction sends dropped by the per-sender rate limiter.
     pub reaction_dropped_ratelimit: u64,
-    /// Reaction broadcasts skipped for one target because its reliable
-    /// channel was past the buffered-amount high-water mark.
+    /// Reaction broadcasts skipped for one target because its channel was
+    /// past the buffered-amount high-water mark, across all kinds.
     pub dc_dropped_backpressure: u64,
+    /// The same drops split by the kind of channel they were headed for
+    /// (see [`sfu_high_water`]). Only the reliable tier moves today,
+    /// because reaction fan-out is the only writer.
+    pub dc_rt_dropped_backpressure: u64,
+    pub dc_rel_dropped_backpressure: u64,
+    pub dc_files_dropped_backpressure: u64,
     pub policy_ticks: u64,
     pub switches_total: u64,
     pub degrade_transitions: u64,
@@ -952,26 +982,79 @@ fn pct_us(sorted_ns: &[u64], p: f64) -> f64 {
     sorted_ns[rank.min(sorted_ns.len() - 1)] as f64 / 1000.0
 }
 
-/// Which of a participant's legs a data-channel fan-out writes to: among the
-/// legs with the reliable channel open, the subscriber leg wins over the
-/// publisher leg (the browser's receive path is the intended target; the
-/// publisher leg is the fallback for a participant with no subscriber leg),
-/// and the first leg of the winning role in client order. `None` when no leg
-/// has the channel open. `legs` yields `(client index, role, has reliable
-/// channel)`; the returned value is the winning client index.
-fn preferred_leg(legs: impl Iterator<Item = (usize, Role, bool)>) -> Option<usize> {
-    let mut sub: Option<usize> = None;
-    let mut publisher: Option<usize> = None;
-    for (idx, role, has_reliable) in legs {
-        if !has_reliable {
-            continue;
-        }
-        match role {
-            Role::Sub => sub = sub.or(Some(idx)),
-            Role::Pub => publisher = publisher.or(Some(idx)),
+/// The bit one known data-channel kind owns in a `Client`'s
+/// `sub_dc_ignored_logged` mask.
+fn dc_kind_bit(kind: DataChannelKind) -> u8 {
+    match kind {
+        DataChannelKind::Realtime => 1,
+        DataChannelKind::Reliable => 2,
+        DataChannelKind::Files => 4,
+    }
+}
+
+/// Which leg a data-channel fan-out writes to: the first publisher leg with
+/// the channel open, in client order. A subscriber leg is never a target:
+/// the SFU writes SCTP data to publisher sessions only, and a subscriber's
+/// channels are not even registered (`Event::ChannelOpen` ignores them).
+/// `None` when no publisher leg has the channel open. `legs` yields
+/// `(client index, role, has the channel open)`; the returned value is the
+/// winning client index.
+fn pub_leg(legs: impl Iterator<Item = (usize, Role, bool)>) -> Option<usize> {
+    let mut legs = legs;
+    legs.find(|(_, role, has_channel)| *role == Role::Pub && *has_channel)
+        .map(|(idx, _, _)| idx)
+}
+
+/// What one backpressure-guarded data-channel write did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    /// The payload was queued on the channel.
+    Written,
+    /// The channel's buffered amount was past its kind's high-water mark:
+    /// nothing was written and the payload is dropped.
+    DroppedBackpressure,
+    /// There is no open channel of that kind (its handle is gone, or the
+    /// write itself failed).
+    NoChannel,
+}
+
+/// One write to `client`'s channel of `kind`, guarded by the kind's
+/// buffered-amount high-water mark ([`sfu_high_water`]): past it nothing is
+/// written, so a peer that is not draining cannot grow the SCTP queue
+/// without bound. Every payload the SFU sends is ordered and reliable.
+///
+/// The channel handle borrows the client's `rtc`, so it is confined to this
+/// function and dropped before the caller touches the client's own fields
+/// (`needs_resync`, `dirty`).
+fn try_write_channel(client: &mut Client, kind: DataChannelKind, bytes: &[u8]) -> WriteOutcome {
+    let Some(channel_id) = client.channels.get(kind) else {
+        return WriteOutcome::NoChannel;
+    };
+    let Some(mut channel) = client.rtc.channel(channel_id) else {
+        tracing::debug!(
+            client = client.id,
+            participant = %client.label,
+            channel_kind = ?kind,
+            "datachannel broadcast: channel handle unavailable, skipping"
+        );
+        return WriteOutcome::NoChannel;
+    };
+    if over_high_water(kind, channel.buffered_amount()) {
+        return WriteOutcome::DroppedBackpressure;
+    }
+    match channel.write(true, bytes) {
+        Ok(_) => WriteOutcome::Written,
+        Err(e) => {
+            tracing::debug!(
+                client = client.id,
+                participant = %client.label,
+                channel_kind = ?kind,
+                error = ?e,
+                "datachannel broadcast write failed"
+            );
+            WriteOutcome::NoChannel
         }
     }
-    sub.or(publisher)
 }
 
 pub struct Sfu {
@@ -1068,9 +1151,16 @@ pub struct Sfu {
     reaction_dropped_oversize: u64,
     /// Reaction sends dropped by [`ReactionRateLimiter`].
     reaction_dropped_ratelimit: u64,
-    /// Broadcasts skipped for a backpressured target (see
-    /// `RELIABLE_HIGH_WATER`).
+    /// Broadcasts skipped for a backpressured target, across all channel
+    /// kinds (see [`sfu_high_water`]).
     dc_dropped_backpressure: u64,
+    /// The same drops split by the kind of channel they would have been
+    /// written to. Today only `or-rel` fan-out writes, so only
+    /// `dc_rel_dropped_backpressure` can move; the tiers exist so a future
+    /// writer on another kind is measured on its own, not folded in.
+    dc_rt_dropped_backpressure: u64,
+    dc_rel_dropped_backpressure: u64,
+    dc_files_dropped_backpressure: u64,
 }
 
 impl Sfu {
@@ -1133,6 +1223,9 @@ impl Sfu {
             reaction_dropped_oversize: 0,
             reaction_dropped_ratelimit: 0,
             dc_dropped_backpressure: 0,
+            dc_rt_dropped_backpressure: 0,
+            dc_rel_dropped_backpressure: 0,
+            dc_files_dropped_backpressure: 0,
         }
     }
 
@@ -1376,6 +1469,7 @@ impl Sfu {
             room: room.to_string(),
             channels: SfuChannels::default(),
             needs_resync: false,
+            sub_dc_ignored_logged: 0,
             pub_camera: None,
             pub_screen: None,
             pub_audio: None,
@@ -2151,7 +2245,13 @@ impl Sfu {
                             }
                             Event::ChannelOpen(id, dc_label) => {
                                 match DataChannelKind::from_label(&dc_label) {
-                                    Some(dc_kind) => {
+                                    // Only a publisher's channels are
+                                    // registered: the SFU writes SCTP data to
+                                    // publisher legs only, and the fan-out
+                                    // targets exactly those (`pub_leg`). A
+                                    // subscriber's channel is never stored,
+                                    // so nothing can route to or from it.
+                                    Some(dc_kind) if c.role == Role::Pub => {
                                         c.channels.set(dc_kind, id);
                                         tracing::info!(
                                             client = c.id,
@@ -2161,6 +2261,23 @@ impl Sfu {
                                             "datachannel open label={dc_label} client={}",
                                             c.id
                                         );
+                                    }
+                                    Some(dc_kind) => {
+                                        // Logged once per (client, kind): a
+                                        // peer may reopen the same label at
+                                        // will, and the bitmask keeps that
+                                        // bounded.
+                                        let bit = dc_kind_bit(dc_kind);
+                                        if (c.sub_dc_ignored_logged & bit) == 0 {
+                                            c.sub_dc_ignored_logged |= bit;
+                                            tracing::debug!(
+                                                client = c.id,
+                                                participant = %c.label,
+                                                dc_label = %dc_label,
+                                                kind = ?dc_kind,
+                                                "datachannel open on a subscriber leg, ignoring"
+                                            );
+                                        }
                                     }
                                     None => {
                                         tracing::debug!(
@@ -2313,10 +2430,10 @@ impl Sfu {
     /// fanned out to each distinct participant label in the sender's room
     /// — the sender included, via the same rule, so every overlay (the
     /// sender's own included) is driven by the one broadcast. Per target
-    /// the subscriber leg's reliable channel is preferred, else the
-    /// publisher leg's; a target whose reliable channel is past the
-    /// buffered-amount high-water mark is skipped, counted and marked
-    /// `needs_resync` (logged only on that transition). A broadcast a
+    /// only a publisher leg is written ([`pub_leg`]); a target whose
+    /// channel is past its kind's buffered-amount high-water mark is
+    /// skipped, counted per tier, and (on the reliable channel) marked
+    /// `needs_resync`, warned only on that transition. A broadcast a
     /// client sends itself is dropped: the SFU is the only broadcaster,
     /// and relaying a spoofed one would let any participant forge another's
     /// reactions. A resync request is a logged stub until the resync
@@ -2384,11 +2501,11 @@ impl Sfu {
                         labels.push(c.label.clone());
                     }
                 }
-                // One target per label: the subscriber leg with an open
-                // reliable channel, else the publisher leg with one. A
-                // participant with neither receives nothing (and is not a
-                // backpressure drop: there was nowhere to write).
-                let mut plan: Vec<(usize, ChannelId)> = Vec::new();
+                // One target per label: the first publisher leg with an
+                // open reliable channel. A participant with no such leg
+                // receives nothing (and is not a backpressure drop: there
+                // was nowhere to write).
+                let mut plan: Vec<usize> = Vec::new();
                 for target in &labels {
                     let legs = self
                         .clients
@@ -2396,75 +2513,57 @@ impl Sfu {
                         .enumerate()
                         .filter(|(_, c)| &c.label == target)
                         .map(|(i, c)| (i, c.role, c.channels.rel.is_some()));
-                    if let Some(idx) = preferred_leg(legs)
-                        && let Some(channel_id) = self.clients[idx].channels.rel
-                    {
-                        plan.push((idx, channel_id));
+                    if let Some(idx) = pub_leg(legs) {
+                        plan.push(idx);
                     }
                 }
-                let mut backpressured = 0u64;
-                for (idx, channel_id) in plan {
-                    let mut dropped = false;
-                    {
-                        let target_client = &mut self.clients[idx];
-                        match target_client.rtc.channel(channel_id) {
-                            Some(mut channel) => {
-                                // The handle borrows the client's rtc, so
-                                // everything it decides is settled (and the
-                                // handle dropped) before the client's own
-                                // fields are touched below.
-                                let buffered = channel.buffered_amount();
-                                let write_result = if buffered > RELIABLE_HIGH_WATER {
-                                    None
-                                } else {
-                                    Some(channel.write(true, &bytes))
-                                };
-                                let _ = channel;
-                                if buffered > RELIABLE_HIGH_WATER {
-                                    if !target_client.needs_resync {
-                                        tracing::debug!(
-                                            client = target_client.id,
-                                            participant = %target_client.label,
-                                            buffered,
-                                            "datachannel backpressure: marking needs_resync"
-                                        );
-                                    }
-                                    target_client.needs_resync = true;
-                                    dropped = true;
-                                } else {
-                                    match write_result {
-                                        Some(Ok(_)) => {
-                                            target_client.needs_resync = false;
-                                            // Due next pass, so the queued SCTP
-                                            // data is transmitted promptly.
-                                            target_client.dirty = true;
-                                        }
-                                        Some(Err(e)) => {
-                                            tracing::debug!(
-                                                client = target_client.id,
-                                                participant = %target_client.label,
-                                                error = ?e,
-                                                "datachannel broadcast write failed"
-                                            );
-                                        }
-                                        None => {}
-                                    }
+                // Every write the SFU makes rides the reliable channel: a
+                // reaction is state whose loss or reordering changes its
+                // meaning. The kind is named once so the high-water tier and
+                // the counters below cannot drift from the channel written.
+                let write_kind = DataChannelKind::Reliable;
+                for idx in plan {
+                    match try_write_channel(&mut self.clients[idx], write_kind, &bytes) {
+                        WriteOutcome::Written => {
+                            let target = &mut self.clients[idx];
+                            // The target is draining again: clear the resync
+                            // flag if this session had raised it. The flag is
+                            // the reliable channel's, so only its own
+                            // successful write clears it - a realtime or files
+                            // write says nothing about the reactions the target
+                            // missed. (No counter moves on success.)
+                            if write_kind == DataChannelKind::Reliable && target.needs_resync {
+                                target.needs_resync = false;
+                            }
+                            // Due next pass, so the queued SCTP data is
+                            // transmitted promptly.
+                            target.dirty = true;
+                        }
+                        WriteOutcome::DroppedBackpressure => {
+                            self.note_dc_backpressure(write_kind);
+                            let target = &mut self.clients[idx];
+                            // Only the reliable channel has resync state: a
+                            // dropped realtime message is superseded by the
+                            // next one, and a file chunk is re-sent by its own
+                            // protocol. The warning fires on the false -> true
+                            // transition only, not once per drop.
+                            if write_kind == DataChannelKind::Reliable {
+                                let was_resyncing = target.needs_resync;
+                                target.needs_resync = true;
+                                if !was_resyncing {
+                                    tracing::warn!(
+                                        client = target.id,
+                                        participant = %target.label,
+                                        channel_kind = ?write_kind,
+                                        high_water = sfu_high_water(write_kind),
+                                        "datachannel backpressure: dropping payload, marking needs_resync"
+                                    );
                                 }
                             }
-                            None => {
-                                tracing::debug!(
-                                    client = target_client.id,
-                                    participant = %target_client.label,
-                                    "datachannel broadcast: channel handle unavailable, skipping"
-                                );
-                            }
                         }
-                    }
-                    if dropped {
-                        backpressured += 1;
+                        WriteOutcome::NoChannel => {}
                     }
                 }
-                self.dc_dropped_backpressure += backpressured;
             }
             DataChannelMsg::ReactionBroadcast { .. } => {
                 tracing::debug!(
@@ -2482,6 +2581,17 @@ impl Sfu {
                     "datachannel resync request (stub: no resync state to send yet)"
                 );
             }
+        }
+    }
+
+    /// Charge one dropped data-channel payload to the total and to the tier
+    /// counter of the kind it was headed for.
+    fn note_dc_backpressure(&mut self, kind: DataChannelKind) {
+        self.dc_dropped_backpressure += 1;
+        match kind {
+            DataChannelKind::Realtime => self.dc_rt_dropped_backpressure += 1,
+            DataChannelKind::Reliable => self.dc_rel_dropped_backpressure += 1,
+            DataChannelKind::Files => self.dc_files_dropped_backpressure += 1,
         }
     }
 
@@ -3035,6 +3145,9 @@ impl Sfu {
             reaction_dropped_oversize: self.reaction_dropped_oversize,
             reaction_dropped_ratelimit: self.reaction_dropped_ratelimit,
             dc_dropped_backpressure: self.dc_dropped_backpressure,
+            dc_rt_dropped_backpressure: self.dc_rt_dropped_backpressure,
+            dc_rel_dropped_backpressure: self.dc_rel_dropped_backpressure,
+            dc_files_dropped_backpressure: self.dc_files_dropped_backpressure,
             budget_kbps: self.cfg.budget_bps / 1000,
             screen_kbps: self.cfg.screen_bps / 1000,
             loop_iters: self.loop_iters,
@@ -3802,33 +3915,64 @@ mod tests {
         .0
     }
 
-    /// The fan-out leg preference: a subscriber leg with the reliable channel
-    /// open beats a publisher leg, a publisher leg is the fallback, and no
-    /// open reliable channel means nowhere to write. The integration test
-    /// covers the wire; this pins the rule itself without a network.
+    /// The fan-out target rule: only a publisher leg is ever written, the
+    /// first one in client order, and a subscriber leg never is however many
+    /// channels it opened. The integration test covers the wire; this pins
+    /// the rule itself without a network.
     #[test]
-    fn fanout_prefers_the_subscriber_leg_then_the_publisher_leg() {
-        let legs = |v: &[(usize, Role, bool)]| preferred_leg(v.iter().copied());
-        // Both legs open: the subscriber leg wins.
-        assert_eq!(legs(&[(0, Role::Pub, true), (1, Role::Sub, true)]), Some(1));
-        // Subscriber leg without the channel: the publisher leg is used.
-        assert_eq!(
-            legs(&[(0, Role::Pub, true), (1, Role::Sub, false)]),
-            Some(0)
-        );
-        // Neither open: nothing to write to.
-        assert_eq!(legs(&[(0, Role::Pub, false), (1, Role::Sub, false)]), None);
-        // The first leg of the winning role, in client order.
+    fn fanout_targets_only_the_first_publisher_leg() {
+        let legs = |v: &[(usize, Role, bool)]| pub_leg(v.iter().copied());
+        // A publisher leg with the channel open is the target.
+        assert_eq!(legs(&[(0, Role::Pub, true)]), Some(0));
+        // A subscriber leg with the channel open is not.
+        assert_eq!(legs(&[(0, Role::Sub, true)]), None);
+        // A publisher leg without the channel is skipped.
+        assert_eq!(legs(&[(0, Role::Pub, false), (1, Role::Sub, true)]), None);
+        // The first publisher leg in client order wins.
         assert_eq!(
             legs(&[
-                (0, Role::Sub, false),
-                (1, Role::Sub, true),
+                (0, Role::Sub, true),
+                (1, Role::Pub, true),
                 (2, Role::Pub, true)
             ]),
             Some(1)
         );
-        assert_eq!(legs(&[(0, Role::Pub, true), (1, Role::Pub, true)]), Some(0));
+        assert_eq!(
+            legs(&[
+                (0, Role::Pub, false),
+                (1, Role::Sub, true),
+                (2, Role::Pub, true)
+            ]),
+            Some(2)
+        );
+        // No legs at all: nowhere to write.
         assert_eq!(legs(&[]), None);
+    }
+
+    /// The three tiers are the documented client-side ceilings, and the drop
+    /// test is strict: at exactly the high-water mark a write is still
+    /// allowed, one byte past it is dropped.
+    #[test]
+    fn sfu_high_water_thresholds_are_the_documented_tiers() {
+        assert_eq!(sfu_high_water(DataChannelKind::Realtime), 128 * 1024);
+        assert_eq!(sfu_high_water(DataChannelKind::Reliable), 2 * 1024 * 1024);
+        assert_eq!(sfu_high_water(DataChannelKind::Files), 512 * 1024);
+        for kind in [
+            DataChannelKind::Realtime,
+            DataChannelKind::Reliable,
+            DataChannelKind::Files,
+        ] {
+            let hw = sfu_high_water(kind);
+            assert!(
+                !over_high_water(kind, hw),
+                "a write at exactly the {kind:?} high-water mark must be allowed"
+            );
+            assert!(!over_high_water(kind, hw - 1));
+            assert!(
+                over_high_water(kind, hw + 1),
+                "a write past the {kind:?} high-water mark must be dropped"
+            );
+        }
     }
 
     // --- the parser ---------------------------------------------------------

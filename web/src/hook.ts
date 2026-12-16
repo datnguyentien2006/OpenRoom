@@ -31,10 +31,14 @@ declare global {
       share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
       capture: () => { error: string | null; video: boolean; audio: boolean };
       /**
-       * The three data channels' live state on each connection, by contract
-       * label. `absent` means the channel does not exist on that leg.
+       * The publisher's data channels by contract label, plus the number of
+       * channels the subscriber negotiated. `absent` means the channel does
+       * not exist; the subscriber count is 0 by design (it offers no data
+       * section).
        */
       channels: () => ReturnType<typeof media.dataChannelStates>;
+      /** How many data channels the subscriber connection negotiated (0). */
+      subChannelCount: () => number;
       /**
        * The reaction broadcasts this page accepted (validated on the way in),
        * newest last: the E2E proof that a gesture crossed the wire.
@@ -193,6 +197,8 @@ export function installHook(): void {
     }),
 
     channels: () => media.dataChannelStates(),
+
+    subChannelCount: () => media.subChannelCount(),
 
     reactions: () => media.receivedReactions(),
 

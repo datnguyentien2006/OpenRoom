@@ -1969,14 +1969,15 @@ pub(crate) fn reaction_now_ms() -> u64 {
 /// both land here, so the two clocks can never disagree about expiry.
 fn prune_reactions(app: &mut App) {
     app.reaction_overlay.prune_expired(reaction_now_ms());
-    if !app.reaction_overlay.is_animating() {
-        app.reaction_ticker = None;
+    if !app.reaction_overlay.is_animating() && app.reaction_ticker.take().is_some() {
+        tracing::debug!("reaction ticker stopped (idle)");
     }
 }
 
 /// Start the reaction ticker on the first live reaction (see the field).
 fn start_reaction_ticker(app: &mut App) {
     if app.reaction_ticker.is_none() {
+        tracing::debug!("reaction ticker started");
         app.reaction_ticker = Some(crate::grid::Ticker::start(LIVE_FPS));
     }
 }
@@ -2000,6 +2001,27 @@ fn toggle_reactions(app: &mut App) {
     app.reactions_picker_open = true;
 }
 
+/// The participant ids with a picture tile on screen, the set the reaction
+/// lane partitions against (see `reaction_lane` in `screens/meeting.rs`).
+/// Kept in step with that renderer by construction: both keep only
+/// `GalleryTile::Picture` cells with a non-empty participant id. Only called
+/// when a reaction arrives, never per frame.
+fn visible_participant_ids(app: &App) -> Vec<String> {
+    let Some(meeting) = &app.meeting else {
+        return Vec::new();
+    };
+    meeting
+        .tiles()
+        .into_iter()
+        .filter_map(|cell| match cell {
+            crate::tile::GalleryTile::Picture(named) if !named.participant_id.is_empty() => {
+                Some(named.participant_id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Send one reaction gesture to the media thread and close the picker. The
 /// SFU's broadcast (which reaches this client too) is what puts the badge
 /// on every overlay, so nothing is added locally here. A press with no
@@ -2008,6 +2030,7 @@ fn send_reaction(app: &mut App, kind: ReactionKind) {
     app.reactions_picker_open = false;
     let Some(meeting) = &app.meeting else { return };
     let Some(live) = &meeting.live else { return };
+    tracing::debug!(kind = ?kind, "reaction send");
     live.handle.send(media::Command::SendReaction(kind));
 }
 
@@ -2942,6 +2965,28 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 app.reaction_overlay
                     .add(&participant_id, kind, seq, reaction_now_ms());
                 start_reaction_ticker(app);
+                // Where this reaction is drawn, with the same split the
+                // reaction lane renders with: anchored on a picture tile, or
+                // in the overflow lane. The visible set is read from the
+                // meeting's tiles only when a reaction arrives (the SFU's
+                // per-sender limiter and the overlay's caps keep that rare),
+                // so the cost stays off the frame path.
+                let visible = visible_participant_ids(app);
+                let visible: Vec<&str> = visible.iter().map(String::as_str).collect();
+                let (tiled, _) = app.reaction_overlay.partition(&visible);
+                let placement = if tiled.iter().any(|r| r.participant_id == participant_id) {
+                    "tile"
+                } else {
+                    "overflow"
+                };
+                tracing::debug!(
+                    sender_id,
+                    kind = ?kind,
+                    seq,
+                    active_count = app.reaction_overlay.active_count(),
+                    placement = ?placement,
+                    "reaction received"
+                );
             } else {
                 tracing::debug!(sender_id, "reaction from an unknown sender dropped");
             }
