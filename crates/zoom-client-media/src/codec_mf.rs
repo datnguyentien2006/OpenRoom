@@ -149,6 +149,18 @@ fn is_transient_feed_refusal(code: HRESULT) -> bool {
     code == MF_E_NOTACCEPTING || code == E_UNEXPECTED
 }
 
+/// Whether a ProcessOutput (drain) refusal is the E_UNEXPECTED async
+/// startup transient the async pumps retry without propagating: Intel QSV
+/// answers its first ProcessOutput with MF_E_TRANSFORM_STREAM_CHANGE and
+/// the renegotiation retry with E_UNEXPECTED (0x8000FFFF). Deliberately
+/// narrower than is_transient_feed_refusal: MF_E_NOTACCEPTING on drain is
+/// already Ok(false) inside drain_one, not strike evidence, and every
+/// other code (E_FAIL, MF_E_INVALIDREQUEST 0xC00D36B2, E_ACCESSDENIED,
+/// NEED_MORE_INPUT past the handled arms) stays fatal/propagating.
+fn is_transient_drain_unexpected(code: HRESULT) -> bool {
+    code == E_UNEXPECTED
+}
+
 /// Consecutive async encoder pumps that saw E_UNEXPECTED without any
 /// progress before pump_async escalates to Err (see
 /// next_transient_strikes). Three bounds a wedged MFT (E_UNEXPECTED on
@@ -171,6 +183,19 @@ fn next_transient_strikes(prev: u32, saw_unexpected: bool, progressed: bool) -> 
     } else {
         prev
     }
+}
+
+/// Whether one async encoder pump made strike-resetting progress.
+/// Output drained into pending this pump always counts: the
+/// pending-first rule in encode() guarantees pending is empty at pump
+/// entry, so a non-empty pending at exit is output produced now -- even
+/// if a later drain in the same pump then answered E_UNEXPECTED. A
+/// successful feed alone counts only when no drain in this pump answered
+/// E_UNEXPECTED: an MFT that accepts input but wedges on drain from feed
+/// one (wedged-after-feed) must strike, or it would drop every frame
+/// as Ok(None) forever and never escalate.
+fn pump_progressed(output_progressed: bool, fed: bool, drain_unexpected: bool) -> bool {
+    output_progressed || (fed && !drain_unexpected)
 }
 
 /// A thread's COM apartment, held for as long as a codec needs it.
@@ -1767,8 +1792,11 @@ impl MfH264Encoder {
     /// NOTACCEPTING, or E_FAIL -- the QSV shape after a renegotiation) the
     /// stream_change_exhausted flag is set so the calling pump exits at once
     /// instead of sleeping to its deadline; the next pump starts fresh.
-    /// Any other retry error propagates as a plain drain error.
-    fn drain_one(&mut self) -> Result<bool, EncodeError> {
+    /// Any other error propagates as the raw windows::core::Error, so the
+    /// async pump can classify E_UNEXPECTED by code before the
+    /// enc_unavailable mapping loses it (the sync pump maps it back via
+    /// enc_unavailable, preserving its exact prior behaviour).
+    fn drain_one(&mut self) -> Result<bool, windows::core::Error> {
         let mut retried_stream_change = false;
         loop {
             match process_output_once(&self.transform, self.provides_samples, self.out_cb_size, 0) {
@@ -1797,7 +1825,7 @@ impl MfH264Encoder {
                 {
                     return Ok(false);
                 }
-                Err(e) => return Err(enc_unavailable(&e)),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1805,7 +1833,12 @@ impl MfH264Encoder {
     // Sync MFTs have no async startup race, and there is no live evidence
     // of a sync first-feed E_UNEXPECTED (row50's was the async QSV screen
     // encoder), so the sync pump keeps propagating every refusal except
-    // NEED_MORE_INPUT, unchanged.
+    // NEED_MORE_INPUT, unchanged. drain_one now returns the raw
+    // windows::core::Error; this pump maps it via enc_unavailable exactly
+    // as before, so a drain E_UNEXPECTED still propagates from sync --
+    // intentional asymmetry (no async startup event race on sync MFTs;
+    // if evidence later shows sync startup E_UNEXPECTED, the same catch
+    // as pump_async applies here).
     fn pump_sync(&mut self, sample: &IMFSample) -> Result<Option<EncodedFrame>, EncodeError> {
         self.stream_change_exhausted = false;
         // SAFETY: ProcessInput on a live transform with a live sample.
@@ -1814,7 +1847,7 @@ impl MfH264Encoder {
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
             Err(e) => return Err(enc_unavailable(&e)),
         }
-        self.drain_one()?;
+        self.drain_one().map_err(|e| enc_unavailable(&e))?;
         Ok(self.pending.pop_front())
     }
 
@@ -1845,10 +1878,14 @@ impl MfH264Encoder {
         let mut optimistic_pending = false;
         // Strike accounting inputs for this call (see pump exit):
         // saw_unexpected is set only by an E_UNEXPECTED classification
-        // (never plain NOTACCEPTING); progressed by any successful feed
-        // here or a drain into pending below.
+        // (feed refusal or drain, never plain NOTACCEPTING); progressed
+        // here tracks any successful feed in this pump, and drain_
+        // unexpected records a drain E_UNEXPECTED in this pump. Pump exit
+        // combines them via pump_progressed: a feed alone does not count
+        // as progress when drain_unexpected is set and no output landed.
         let mut saw_unexpected = false;
         let mut progressed = false;
+        let mut drain_unexpected = false;
         let mut last_unexpected: Option<windows::core::Error> = None;
         if let Some(s) = input.take() {
             // SAFETY: the sample is the locally built input sample for this
@@ -1985,14 +2022,32 @@ impl MfH264Encoder {
             // attempt, before it -- a drain that produces nothing still
             // spends its token (the MFT re-fires HaveOutput for more).
             if saturating_dec_token(&self.have_output) {
-                self.drain_one()?;
-                feed_refused = false;
+                match self.drain_one() {
+                    Ok(_) => feed_refused = false,
+                    Err(e) if is_transient_drain_unexpected(e.code()) => {
+                        // Async startup transient on drain (QSV: first
+                        // ProcessOutput STREAM_CHANGE, retry E_UNEXPECTED):
+                        // no-progress this round, not a fatal Err. Retain
+                        // the raw error for strike escalation at pump exit
+                        // and let the loop retry feed/drain to the deadline.
+                        // No log line here on purpose: live gates count
+                        // 0x8000FFFF at INFO+, and this arm is expected
+                        // warm-up noise the strike bound already reports
+                        // if it persists (as an Err, not per-round spam).
+                        saw_unexpected = true;
+                        last_unexpected = Some(e);
+                        drain_unexpected = true;
+                        feed_refused = false;
+                    }
+                    Err(e) => return Err(enc_unavailable(&e)),
+                }
             } else {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        // Strike accounting (see next_transient_strikes): progress this
-        // call (a successful feed, or output drained into pending) resets
+        // Strike accounting (see next_transient_strikes/pump_progressed):
+        // progress this call (output drained into pending, or a feed with
+        // no drain E_UNEXPECTED this pump -- see below) resets
         // the count to 0; an E_UNEXPECTED expiry with no progress
         // increments it; a plain MF_E_NOTACCEPTING expiry leaves it
         // unchanged (waiting for NeedInput is normal backpressure, not
@@ -2004,7 +2059,15 @@ impl MfH264Encoder {
         // would never engage. Healthy warm-up is safe: the row50 startup
         // transient struck once, and the first feed/drain progress resets
         // the count — the bound is over consecutive pumps, not total.
-        let progressed = progressed || !self.pending.is_empty();
+        // pump_progressed: output into pending this pump (pending is
+        // empty at entry by the pending-first rule in encode()) always
+        // counts; a successful feed counts only if no drain in this pump
+        // answered E_UNEXPECTED. A wedged-after-feed MFT therefore
+        // strikes on every pump and reaches the limit in ~3 pumps
+        // (~300ms at the 100ms deadline; it is NOT instant -- the screen
+        // governor drops those frames as Ok(None) meanwhile, acceptable
+        // realtime backpressure), then escalates below.
+        let progressed = pump_progressed(!self.pending.is_empty(), progressed, drain_unexpected);
         let strikes = next_transient_strikes(self.transient_expiries, saw_unexpected, progressed);
         self.transient_expiries = strikes;
         if strikes >= TRANSIENT_EXPIRY_LIMIT
@@ -2427,6 +2490,15 @@ pub struct MfH264Decoder {
     input_queue: VecDeque<IMFSample>,
     /// Decoder twin of the encoder flag (see MfH264Encoder).
     stream_change_exhausted: bool,
+    /// Set by decoder drain_one when ProcessOutput answers E_UNEXPECTED
+    /// (see is_transient_drain_unexpected), before dec_unavailable mapping
+    /// loses the code. The async pump catches the Err by this flag and
+    /// treats it as transient no-progress; the sync pump ignores it and
+    /// propagates as before. Reset at every drain/pump start. A bool
+    /// suffices here (unlike the encoder, which retains the raw error for
+    /// strikes): the decoder has no strike counter, its escalation is the
+    /// bounded input queue in decode_nv12.
+    drain_unexpected: bool,
     _session: Arc<SessionInner>,
     _com: ComApartment,
 }
@@ -2529,6 +2601,7 @@ impl MfH264Decoder {
             pending: VecDeque::new(),
             input_queue: VecDeque::new(),
             stream_change_exhausted: false,
+            drain_unexpected: false,
             _session: session,
             _com: com,
         };
@@ -2641,8 +2714,17 @@ impl MfH264Decoder {
     /// `ProcessOutput` exactly once within this call; when that retry
     /// answers NEED_MORE_INPUT/NOTACCEPTING/E_FAIL the
     /// stream_change_exhausted flag is set so the calling pump exits at
-    /// once, and any other retry error propagates.
+    /// once, and any other retry error propagates. One exception in
+    /// shape (not in sync behaviour): a ProcessOutput E_UNEXPECTED sets
+    /// drain_unexpected before returning its Err, so the async pump can
+    /// classify it by code -- dec_unavailable would otherwise lose the
+    /// code in a String. Signature stays DecodeError deliberately, unlike
+    /// the encoder: this fn also returns non-COM DecodeErrors (refresh_
+    /// output steps, bytes_to_nv12 Shape), so a raw windows::core::Error
+    /// refactor would need a new internal error enum; the flag mirrors
+    /// stream_change_exhausted instead.
     fn drain_one(&mut self) -> Result<bool, DecodeError> {
+        self.drain_unexpected = false;
         let mut retried_stream_change = false;
         loop {
             match process_output_once(
@@ -2728,6 +2810,10 @@ impl MfH264Decoder {
                     // a second stream change propagates via the Err arm.
                     retried_stream_change = true;
                 }
+                Err(e) if is_transient_drain_unexpected(e.code()) => {
+                    self.drain_unexpected = true;
+                    return Err(dec_unavailable(&e));
+                }
                 Err(e) => return Err(dec_unavailable(&e)),
             }
         }
@@ -2764,6 +2850,10 @@ impl MfH264Decoder {
 
     fn pump_sync(&mut self) -> Result<Option<Nv12Frame>, DecodeError> {
         self.stream_change_exhausted = false;
+        self.drain_unexpected = false;
+        // Sync drain E_UNEXPECTED propagates via drain_one()? below,
+        // unchanged: drain_unexpected is set but deliberately not caught
+        // here (sync MFTs have no async startup race; see encoder pump_sync).
         // Feed every queued sample the MFT will take before draining: a
         // decoder that needs several AUs before its first output must not
         // be drained dry between feeds (NOTACCEPTING leaves the rest queued
@@ -2798,6 +2888,7 @@ impl MfH264Decoder {
             return self.pump_sync();
         }
         self.stream_change_exhausted = false;
+        self.drain_unexpected = false;
         // Optimistic first feed (see the encoder pump): some async MFTs
         // accept input before any NeedInput event is observed. A successful
         // optimistic feed consumes one need_input token if any accumulated.
@@ -2819,7 +2910,20 @@ impl MfH264Decoder {
             // the queue is empty). On NOTACCEPTING the sample stays queued
             // and its token is restored for the next attempt.
             if saturating_dec_token(&self.have_output) {
-                self.drain_one()?;
+                match self.drain_one() {
+                    Ok(_) => {}
+                    Err(_) if self.drain_unexpected => {
+                        // Drain E_UNEXPECTED (async startup race, mirror of
+                        // the encoder pump): transient no-progress, do not
+                        // propagate. No log line here (live gates count
+                        // 0x8000FFFF at INFO+); the loop continues to the
+                        // deadline, the sample stays queued, and decode_
+                        // nv12's 90-sample queue bound remains the
+                        // escalation if the MFT wedges for good.
+                        self.drain_unexpected = false;
+                    }
+                    Err(e) => return Err(e),
+                }
             } else if !self.input_queue.is_empty() && saturating_dec_token(&self.need_input) {
                 match self.try_feed_head(true)? {
                     FeedHead::Fed => {}
@@ -3131,6 +3235,87 @@ mod tests {
         // Plain NOTACCEPTING expiry (neither flag) leaves the count intact.
         assert_eq!(next_transient_strikes(2, false, false), 2);
         assert_eq!(next_transient_strikes(0, false, false), 0);
+    }
+
+    #[test]
+    fn transient_drain_unexpected_classifies_e_unexpected_only() {
+        // The async drain catch (both pumps) fires on E_UNEXPECTED only;
+        // every other ProcessOutput code keeps propagating. Non-transient
+        // negatives mirror transient_feed_refusal_classifies_startup_codes_only.
+        assert!(
+            is_transient_drain_unexpected(E_UNEXPECTED),
+            "E_UNEXPECTED (0x8000FFFF) drain startup transient"
+        );
+        assert!(!is_transient_drain_unexpected(E_FAIL));
+        assert!(
+            !is_transient_drain_unexpected(HRESULT(0xC00D_36B2u32 as i32)),
+            "MF_E_INVALIDREQUEST (0xC00D36B2) drain error stays fatal"
+        );
+        assert!(
+            !is_transient_drain_unexpected(HRESULT(0x8007_0005u32 as i32)),
+            "E_ACCESSDENIED (0x80070005) drain error stays fatal"
+        );
+        assert!(
+            !is_transient_drain_unexpected(MF_E_NOTACCEPTING),
+            "NOTACCEPTING drain is Ok(false) inside drain_one, not strike evidence"
+        );
+        assert!(!is_transient_drain_unexpected(
+            MF_E_TRANSFORM_NEED_MORE_INPUT
+        ));
+        assert!(!is_transient_drain_unexpected(MF_E_TRANSFORM_STREAM_CHANGE));
+    }
+
+    #[test]
+    fn pump_progressed_output_overrides_and_wedged_after_feed_strikes() {
+        // Output produced this pump always counts, even if a later drain
+        // in the same pump answered E_UNEXPECTED.
+        assert!(pump_progressed(true, false, false));
+        assert!(pump_progressed(true, false, true));
+        assert!(pump_progressed(true, true, true));
+        // Feed alone counts only when no drain answered E_UNEXPECTED.
+        assert!(pump_progressed(false, true, false));
+        // Wedged-after-feed: feed accepted, drain E_UNEXPECTED, no
+        // output -- caller-computed progressed is false, so it strikes.
+        assert!(!pump_progressed(false, true, true));
+        assert!(!pump_progressed(false, false, false));
+        assert!(!pump_progressed(false, false, true));
+    }
+
+    #[test]
+    fn startup_transient_then_progress_resets_without_escalation() {
+        // Regression simulation of the live row51 shape, pump by pump,
+        // through the same pure helpers pump_async composes at exit:
+        // pump 1 saw feed+drain E_UNEXPECTED with no output (feed
+        // accepted, drain wedged) -- one strike, below the limit, so the
+        // pump returns Ok(None) silently instead of Err.
+        let mut strikes = next_transient_strikes(0, true, pump_progressed(false, true, true));
+        assert_eq!(strikes, 1);
+        assert!(strikes < TRANSIENT_EXPIRY_LIMIT);
+        // Pump 2: fresh sample feeds and output lands (even if an
+        // E_UNEXPECTED was also seen this pump, progress resets).
+        strikes = next_transient_strikes(strikes, true, pump_progressed(true, true, false));
+        assert_eq!(strikes, 0);
+    }
+
+    #[test]
+    fn wedged_after_feed_escalates_after_three_pumps() {
+        // Every pump: feed succeeds, drain answers E_UNEXPECTED, no
+        // output. saw=true with caller-computed progressed=false strikes
+        // 0 -> 1 -> 2 -> 3; at the limit pump_async returns Err with the
+        // retained raw error, engaging Auto fallback (bounded, not
+        // instant: ~3 pumps x 100ms deadline, Ok(None) drops meanwhile).
+        let mut strikes = 0;
+        for expected in 1..=TRANSIENT_EXPIRY_LIMIT {
+            strikes = next_transient_strikes(strikes, true, pump_progressed(false, true, true));
+            assert_eq!(strikes, expected);
+        }
+        assert!(strikes >= TRANSIENT_EXPIRY_LIMIT);
+        // Plain NOTACCEPTING expiry (neither saw nor drain_unexpected,
+        // no feed, no output) still preserves the count, unchanged.
+        assert_eq!(
+            next_transient_strikes(strikes, false, pump_progressed(false, false, false)),
+            TRANSIENT_EXPIRY_LIMIT
+        );
     }
 
     #[test]
