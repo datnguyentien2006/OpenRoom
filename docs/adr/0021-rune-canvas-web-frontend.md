@@ -7,7 +7,7 @@
 
 ## Context
 
-The operator wants the Zoom Rust frontend written in Rust, and proposed Rune
+The operator wants the OpenRoom frontend written in Rust, and proposed Rune
 (`https://github.com/anomalyco/rune`, MIT) — a framework whose web target
 renders one canvas through WebGPU rather than the DOM. Rune publishes its own
 limits: no WebGL fallback, no native audio/video or networking layer, and

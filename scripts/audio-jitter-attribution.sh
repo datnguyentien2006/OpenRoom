@@ -17,11 +17,11 @@
 # WSL, so the Playwright drill can only drive the Windows Chrome
 # (`web/playwright.config.ts` pins `channel: "chrome"`). The SFU/Chrome/forwarding
 # split is therefore (i) vs (iii): the SFU's own share is read directly on the
-# zoomd side in both, and the difference between the two client columns is the
+# openroomd side in both, and the difference between the two client columns is the
 # browser-plus-forwarding leg. Say so in a report rather than inventing a case.
 #
 # Each writes its analysis to docs/perf/raw/audio-jitter-<case>-<stamp>.txt
-# (commit it). The SFU residence is read from the zoomd log; the client jitter
+# (commit it). The SFU residence is read from the openroomd log; the client jitter
 # from the client log. Neither is invented here.
 set -uo pipefail
 
@@ -31,19 +31,19 @@ WINDOW="${2:-$( [ "$CASE" = synthetic ] && echo 180 || echo 120 )}"
 OUTDIR="$ROOT/docs/perf/raw"
 STAMP="$(date +%Y-%m-%dT%H-%M-%S)"
 OUT="$OUTDIR/audio-jitter-${CASE}-${STAMP}.txt"
-DISTRO="${ZR_WSL_DISTRO:-Ubuntu-24.04}"
+DISTRO="${OPENROOM_WSL_DISTRO:-Ubuntu-24.04}"
 mkdir -p "$OUTDIR"
 
 run_synthetic() {
-  local probe=/tmp/zr-attr/probe.json
-  mkdir -p /tmp/zr-attr
-  echo "synthetic: ${ZR_ATTR_PEERS:-20} Opus publishers on loopback, window ${WINDOW}s" >&2
-  rm -f /tmp/zr-meeting/zoomd.log /tmp/zr-meeting/client.log
+  local probe=/tmp/openroom-attr/probe.json
+  mkdir -p /tmp/openroom-attr
+  echo "synthetic: ${OPENROOM_ATTR_PEERS:-20} Opus publishers on loopback, window ${WINDOW}s" >&2
+  rm -f /tmp/openroom-meeting/openroomd.log /tmp/openroom-meeting/client.log
   bash "$ROOT/scripts/desktop-meeting-run.sh" run "$probe" $((WINDOW + 120)) \
-    "attr-${CASE}" "${ZR_ATTR_PEERS:-20}" "$WINDOW" >/tmp/zr-attr/run.log 2>&1
+    "attr-${CASE}" "${OPENROOM_ATTR_PEERS:-20}" "$WINDOW" >/tmp/openroom-attr/run.log 2>&1
   echo "synthetic run rc=$?" >&2
-  ZOOMD=/tmp/zr-meeting/zoomd.log
-  CLIENT=/tmp/zr-meeting/client.log
+  OPENROOMD=/tmp/openroom-meeting/openroomd.log
+  CLIENT=/tmp/openroom-meeting/client.log
 }
 
 run_chrome() {
@@ -51,8 +51,8 @@ run_chrome() {
   # The sink's own reported latency, sampled beside the run, so the one-run
   # latency budget can carry it from the same window (never summed into the
   # client's own number).
-  local sinkfile=/tmp/zr-attr/sink-chrome.txt
-  mkdir -p /tmp/zr-attr
+  local sinkfile=/tmp/openroom-attr/sink-chrome.txt
+  mkdir -p /tmp/openroom-attr
   : > "$sinkfile"
   (
     local sink
@@ -72,10 +72,10 @@ run_chrome() {
     -SkipBuild >&2
   echo "chrome run rc=$?" >&2
   kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
-  # The drill writes zoomd's log under the *Windows* user temp (the ps1's $tmp),
+  # The drill writes openroomd's log under the *Windows* user temp (the ps1's $tmp),
   # not a WSL path; find it rather than guessing the Windows user name.
-  ZOOMD="$(ls -1 /mnt/c/Users/*/AppData/Local/Temp/zoom-rust-e2e/zoomd.latency.log 2>/dev/null | head -1)"
-  CLIENT="/tmp/zr-latency/client-attr-${CASE}.log"
+  OPENROOMD="$(ls -1 /mnt/c/Users/*/AppData/Local/Temp/openroom-e2e/openroomd.latency.log 2>/dev/null | head -1)"
+  CLIENT="/tmp/openroom-latency/client-attr-${CASE}.log"
   SINK="$sinkfile"
 }
 
@@ -93,10 +93,10 @@ esac
 {
   echo "audio jitter attribution: case=$CASE window=${WINDOW}s"
   echo "commit=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)  $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "zoomd log:  ${ZOOMD:-<none>}"
+  echo "openroomd log:  ${OPENROOMD:-<none>}"
   echo "client log: ${CLIENT:-<none>}"
   echo ""
-  python3 "$ROOT/scripts/audio-jitter-attribution.py" "${ZOOMD:-/dev/null}" "${CLIENT:-/dev/null}" \
+  python3 "$ROOT/scripts/audio-jitter-attribution.py" "${OPENROOMD:-/dev/null}" "${CLIENT:-/dev/null}" \
     --label "$CASE"
   if [ -n "${SINK:-}" ] && [ -s "$SINK" ]; then
     python3 - "$SINK" <<'PY'

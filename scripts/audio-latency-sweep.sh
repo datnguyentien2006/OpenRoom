@@ -3,16 +3,16 @@
 # knobs the M2 diagnosis left open, so the shipped default is a measured choice.
 #
 #   bash scripts/audio-latency-sweep.sh                 # full sweep, 5 min each
-#   ZR_SWEEP_WINDOW=120 bash scripts/audio-latency-sweep.sh
-#   ZR_SWEEP_LATENCIES="40 default" ZR_SWEEP_POLICIES="p95" bash scripts/audio-latency-sweep.sh
+#   OPENROOM_SWEEP_WINDOW=120 bash scripts/audio-latency-sweep.sh
+#   OPENROOM_SWEEP_LATENCIES="40 default" OPENROOM_SWEEP_POLICIES="p95" bash scripts/audio-latency-sweep.sh
 #
 # It drives the same drill as `scripts/audio-latency-real.ps1` (Chrome publisher
-# -> zoomd -> the native client -> the WSLg sink) and varies, per run:
+# -> openroomd -> the native client -> the WSLg sink) and varies, per run:
 #
 #   * PULSE_LATENCY_MSEC    the WSLg PulseAudio sink buffer: 40/60/80/100/150 ms,
 #                           and "default" for the product/unset request. This is
 #                           the knob the operator shrank from 1.96 s to 40 ms.
-#   * ZR_AUDIO_JITTER       the jitter-buffer target policy: "mean" (the product
+#   * OPENROOM_AUDIO_JITTER       the jitter-buffer target policy: "mean" (the product
 #                           adaptive target) or "p95" (hold the observed p95 plus
 #                           a two-packet margin).
 #
@@ -30,13 +30,13 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
-LOG=/tmp/zr-latency
-SWEEP=/tmp/zr-sweep
-DISTRO="${ZR_WSL_DISTRO:-Ubuntu-24.04}"
-WINDOW="${ZR_SWEEP_WINDOW:-300}"
-LATENCIES="${ZR_SWEEP_LATENCIES:-40 60 80 100 150 default}"
-POLICIES="${ZR_SWEEP_POLICIES:-mean p95}"
-PORT="${ZR_SWEEP_PORT:-8080}"
+LOG=/tmp/openroom-latency
+SWEEP=/tmp/openroom-sweep
+DISTRO="${OPENROOM_WSL_DISTRO:-Ubuntu-24.04}"
+WINDOW="${OPENROOM_SWEEP_WINDOW:-300}"
+LATENCIES="${OPENROOM_SWEEP_LATENCIES:-40 60 80 100 150 default}"
+POLICIES="${OPENROOM_SWEEP_POLICIES:-mean p95}"
+PORT="${OPENROOM_SWEEP_PORT:-8080}"
 OUTDIR="$ROOT/docs/perf/raw"
 STAMP="$(date +%Y-%m-%dT%H-%M-%S)"
 RESULTS="$SWEEP/results-$STAMP.txt"
@@ -167,7 +167,7 @@ sample_sink() {
 run_one() {
   local lat="$1" pol="$2"
   local label="lat${lat}-${pol}"
-  local env="ZR_AUDIO_JITTER=${pol}"
+  local env="OPENROOM_AUDIO_JITTER=${pol}"
   [ "$lat" = "default" ] || env="PULSE_LATENCY_MSEC=${lat} ${env}"
 
   echo "=== $label (window ${WINDOW}s, env: $env) ===" >&2

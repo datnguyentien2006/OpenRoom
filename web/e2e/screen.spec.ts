@@ -10,8 +10,8 @@
 // track it returns is a real `MediaStreamTrack` and goes through the real
 // encoder and RTCPeerConnection, so every hop under test is exercised.
 //
-// Verdicts are the pages' own: the decoder's tile (`__zr.tiles()` width), the
-// room's painted share state (`__zr.share()`), and the tiles the DOM shows.
+// Verdicts are the pages' own: the decoder's tile (`__or.tiles()` width), the
+// room's painted share state (`__or.share()`), and the tiles the DOM shows.
 // "The click did not throw" is never the assertion.
 
 import { test, expect, Browser, BrowserContext, Page } from "@playwright/test";
@@ -135,7 +135,7 @@ test.describe.serial("screen share", () => {
     // `startScreenTierLoop`/`stopScreenTierLoop` in `media.ts`, or the hook
     // exports, fails here.
     expect((await h.screenTier(pair.alice))?.running, "the poll is armed with the share").toBe(true);
-    await pair.alice.evaluate(() => window.__zr.screenTierPause());
+    await pair.alice.evaluate(() => window.__or.screenTierPause());
     expect((await h.screenTier(pair.alice))?.running, "pause disarms the poll").toBe(false);
 
     // The ladder: three weak votes step down one rung (1080p30 -> 720p30) and
@@ -167,7 +167,7 @@ test.describe.serial("screen share", () => {
       .toBe("1080p30");
     expect((await h.screenTier(pair.alice))?.tier, "the share recovered to 1080p30").toBe("1080p30");
 
-    await pair.alice.evaluate(() => window.__zr.screenTierResume());
+    await pair.alice.evaluate(() => window.__or.screenTierResume());
     expect((await h.screenTier(pair.alice))?.running, "resume re-arms the poll").toBe(true);
 
     // The server named the presenter to the other tab, and its Stage followed.

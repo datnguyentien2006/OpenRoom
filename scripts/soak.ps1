@@ -108,7 +108,7 @@ if ($Hours -le 0) { Fail "-Hours must be positive (use e.g. -Hours 0.034 for 2 m
 if ($Peers -lt 2) { Fail "-Peers must be at least 2." }
 if ($SampleSecs -lt 1) { Fail "-SampleSecs must be at least 1." }
 
-# C:\Zoom-Rust -> /mnt/c/Zoom-Rust
+# C:\OpenRoom -> /mnt/c/OpenRoom
 $wslRoot = "/mnt/" + $root.Substring(0, 1).ToLower() + ($root.Substring(2) -replace '\\', '/')
 $wslHome = (& wsl -d $Distro -- bash -c 'cd ~ && pwd').Trim()
 if (-not $wslHome) { Fail "could not resolve the WSL home directory (is $Distro up?)." }
@@ -159,7 +159,7 @@ $dirtyReasons = @()
 if ($forced -and ($busy.Count -gt 0 -or $wslBusy.Count -gt 0)) { $dirtyReasons += "forced with competing processes" }
 
 # -- 2. build ----------------------------------------------------------------
-$bin = "$wslHome/zoomrs-target/release/s6-load"
+$bin = "$wslHome/openroom-target/release/s6-load"
 if (-not $NoBuild) {
     Write-Host "soak: building release (spikes/s6-load)..." -ForegroundColor Cyan
     $buildScript = Join-Path $env:TEMP "soak-build.sh"
@@ -167,7 +167,7 @@ if (-not $NoBuild) {
         '#!/usr/bin/env bash',
         'set -e',
         'export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"',
-        'export CARGO_TARGET_DIR="$HOME/zoomrs-target"',
+        'export CARGO_TARGET_DIR="$HOME/openroom-target"',
         "cd '$wslRoot/spikes/s6-load'",
         'cargo build --release'
     )
@@ -183,7 +183,7 @@ if (-not $NoBuild) {
 # `-NoBuild` assumes the binary on disk is current, and an assumption nobody
 # checks is how a receipt comes to describe a binary that is not the tree it
 # quotes. So the binary is asked directly: `--version` must name its commit
-# (that is the contract `zoomd` honours), and the answer is recorded and
+# (that is the contract `openroomd` honours), and the answer is recorded and
 # compared against HEAD. Bounded, because a harness that does not know
 # `--version` would otherwise start a run instead of printing one line.
 $head = (& git rev-parse HEAD).Trim()

@@ -33,7 +33,7 @@ that an explicit `HighPerformance` override still selects the discrete one.
 
 The display name already carries the rule the whole client uses: NFC, length in
 grapheme clusters, bidi controls and Unicode Cf characters refused
-(`crates/zoom-domain/src/user.rs`, mirrored in `web/src/api.ts`). M4 applies it
+(`crates/openroom-domain/src/user.rs`, mirrored in `web/src/api.ts`). M4 applies it
 to the chat composer and the transcript:
 
 - normalise to NFC on send and on receive; count the limit in grapheme clusters;

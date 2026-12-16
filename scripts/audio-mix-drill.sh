@@ -6,10 +6,10 @@
 #
 #   bash scripts/audio-mix-drill.sh                 # build + a 30 min, 20-peer run
 #   bash scripts/audio-mix-drill.sh analyze         # re-analyse the last run only
-#   ZR_MIX_MINUTES=10 ZR_MIX_PEERS=3 bash scripts/audio-mix-drill.sh
+#   OPENROOM_MIX_MINUTES=10 OPENROOM_MIX_PEERS=3 bash scripts/audio-mix-drill.sh
 #
 # The client and the publishers are the same stack `desktop-meeting-run.sh`
-# brings up on loopback (zoomd, s6-load replaying real encoded H.264 + Opus); the
+# brings up on loopback (openroomd, s6-load replaying real encoded H.264 + Opus); the
 # only difference is the window, and that this script reads the client's own
 # once-a-minute `audio device ring` lines back as a histogram.
 #
@@ -17,14 +17,14 @@
 set -uo pipefail
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/openroom-target}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
-LOG="/tmp/zr-meeting"
+LOG="/tmp/openroom-meeting"
 CLIENT_LOG="$LOG/client.log"
 CAPTURE="$LOG/mix-capture.raw"
 OUTDIR="$ROOT/docs/perf/raw"
-MINUTES="${ZR_MIX_MINUTES:-30}"
-PEERS="${ZR_MIX_PEERS:-20}"
+MINUTES="${OPENROOM_MIX_MINUTES:-30}"
+PEERS="${OPENROOM_MIX_PEERS:-20}"
 WINDOW=$((MINUTES * 60))
 PROBE="$LOG/mix-probe.json"
 
@@ -35,7 +35,7 @@ analyze() {
     # The meeting runner tears its own log dir down on exit, so a re-analysis has
     # to fall back to the snapshot the run flow kept for exactly this.
     local snap
-    snap="$(ls -t /tmp/zr-mix-client-*.log 2>/dev/null | head -1)"
+    snap="$(ls -t /tmp/openroom-mix-client-*.log 2>/dev/null | head -1)"
     if [ -n "$snap" ]; then
       echo "mix-drill: $CLIENT_LOG is gone; using snapshot $snap" >&2
       CLIENT_LOG="$snap"
@@ -50,7 +50,7 @@ analyze() {
   {
     echo "audio mix drill: window ${WINDOW}s, ${PEERS} synthetic publishers, room loopback"
     echo "commit=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)  $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "device-side lead: ${ZR_AUDIO_LEAD_MS:-product default 80 ms}  device trace: ${ZR_DEVICE_TRACE:-off}"
+    echo "device-side lead: ${OPENROOM_AUDIO_LEAD_MS:-product default 80 ms}  device trace: ${OPENROOM_DEVICE_TRACE:-off}"
     python3 - "$CLIENT_LOG" "$MINUTES" <<'PY'
 import re, statistics, sys
 
@@ -125,7 +125,7 @@ if per:
                     sorted(per.items(), key=lambda kv: kv[1][0])))
     if trace_times:
         ts = sorted(trace_times)
-        print(f"device underrun trace (ZR_DEVICE_TRACE): {len(ts)} events, "
+        print(f"device underrun trace (OPENROOM_DEVICE_TRACE): {len(ts)} events, "
               f"first unix_ms={ts[0]}, last unix_ms={ts[-1]}")
     print(f"per-participant forced skips: median {med(fs):.0f}, max {fs[-1]}")
     # The acceptance, after the first minute, per participant: the median
@@ -159,7 +159,7 @@ case "${1:-run}" in
     # without this the meeting client mixes to the null sink and every xrun is a
     # zero that measures nothing. `desktop-meeting-run.sh build` builds the plain
     # client, so the cpal backend is added on top here.
-    cargo build --release -p zoom-desktop --features audio-device || exit 1
+    cargo build --release -p openroom-desktop --features audio-device || exit 1
     mkdir -p "$OUTDIR"
     # parec writes straight into $CAPTURE; the meeting runner creates $LOG only
     # later, so make it here or a fresh host silently captures nothing.
@@ -184,7 +184,7 @@ case "${1:-run}" in
       "mix-${MINUTES}m" "$PEERS" "$WINDOW" || echo "mix-drill: run exited $?" >&2
     # The runner tears its own log dir down on exit, so keep the client log where
     # a later re-analysis can still find it.
-    cp "$CLIENT_LOG" "/tmp/zr-mix-client-$(date +%Y%m%dT%H%M%S).log" 2>/dev/null || true
+    cp "$CLIENT_LOG" "/tmp/openroom-mix-client-$(date +%Y%m%dT%H%M%S).log" 2>/dev/null || true
     [ -n "${parec_pid:-}" ] && { kill "$parec_pid" 2>/dev/null; wait "$parec_pid" 2>/dev/null; }
     analyze
     ;;

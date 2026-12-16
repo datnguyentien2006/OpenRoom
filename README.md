@@ -1,4 +1,4 @@
-# Zoom Rust
+# OpenRoom
 
 A clean-room Rust rebuild of the architecture behind the Zoom Android client —
 a working **meeting server** with a real media plane, and the **browser UI** that
@@ -45,7 +45,7 @@ headers (`libssl-dev` / `openssl-devel`) — `str0m` links the system OpenSSL fo
 WebRTC DTLS. No cmake and no vendored OpenSSL are needed.
 
 ```sh
-cargo build --release          # server → target/release/zoomd
+cargo build --release          # server → target/release/openroomd
 cd web
 npm install
 npm run build                  # UI → web/dist/{index.html,main.js,main.css}
@@ -74,8 +74,8 @@ and `scripts/wsl-cargo.sh`.
 ## Run
 
 ```sh
-cp zoomd.toml.example zoomd.toml     # then edit it
-target/release/zoomd zoomd.toml
+cp openroomd.toml.example openroomd.toml     # then edit it
+target/release/openroomd openroomd.toml
 ```
 
 Two keys must describe *your* machine, not mine:
@@ -98,7 +98,7 @@ cargo test --workspace         # domain, app, HTTP smoke, media, desktop
 ./scripts/e2e.ps1 -Parity      # the shell against docs/ui/prototype, style + pixels
 ```
 
-The browser gates start a real `zoomd`, run the suite in real Chrome, and judge
+The browser gates start a real `openroomd`, run the suite in real Chrome, and judge
 only by numbers the page or the server reports: encoded/decoded frames per rid,
 `totalAudioEnergy` on the receiver, decoded picture size after a forced layer
 switch, SFU counters. The gate table is
@@ -109,11 +109,11 @@ switch, SFU counters. The gate table is
 
 ```
 crates/
-  zoom-domain   the rules, transport-free: users, sessions, rooms, plan limits
-  zoom-app      product policy: auth, plans, room services, the signalling hub
-  zoom-media    the SFU: UDP, DTLS/SRTP, simulcast forwarding, layer policy
-  zoom-http     the browser adapters: REST, WebSocket presence, static UI
-  zoomd         the binary: config, logging, wiring, TLS
+  openroom-domain   the rules, transport-free: users, sessions, rooms, plan limits
+  openroom-app      product policy: auth, plans, room services, the signalling hub
+  openroom-media    the SFU: UDP, DTLS/SRTP, simulcast forwarding, layer policy
+  openroom-http     the browser adapters: REST, WebSocket presence, static UI
+  openroomd         the binary: config, logging, wiring, TLS
 web/            the TypeScript shell (esbuild, native DOM) and its E2E gates
 legacy/         the Phase-0 signalling workspace, kept buildable as-is
 docs/

@@ -59,7 +59,7 @@ function boot(): void {
 
   readLink();
   // Nothing below this line may attach a listener this page needs: the driver
-  // waits for `__zr`, and that wait is what makes a click race-free.
+  // waits for `__or`, and that wait is what makes a click race-free.
   installHook();
   void start();
 }
@@ -73,7 +73,7 @@ function wireLanguage(): void {
     refreshThemeAffordance();
   });
   // Settings repaints nothing itself: keep the top-bar select in step.
-  document.addEventListener("zr:lang", () => {
+  document.addEventListener("or:lang", () => {
     select.value = getLang();
   });
 }

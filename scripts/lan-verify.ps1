@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Check, from the Windows host, that the LAN side of zoomd is reachable.
+  Check, from the Windows host, that the LAN side of openroomd is reachable.
 
 .DESCRIPTION
   Not elevated. Reads GET /api/mode over HTTPS on the detected LAN address,
@@ -14,10 +14,10 @@
   leaf also carries the LAN IP, which is what a phone's browser will check.
 
 .PARAMETER Distro
-  The WSL distribution that runs zoomd.
+  The WSL distribution that runs openroomd.
 
 .PARAMETER Port
-  The HTTPS port zoomd listens on. Default 8443.
+  The HTTPS port openroomd listens on. Default 8443.
 
 .EXAMPLE
   .\scripts\lan-verify.ps1
@@ -42,7 +42,7 @@ $raw = & curl.exe -k -s -m 4 "$base/api/mode" 2>$null
 $code = & curl.exe -k -s -o NUL -w "%{http_code}" -m 4 "$base/healthz" 2>$null
 if ($LASTEXITCODE -ne 0 -or -not $raw) {
     Write-Host "HTTPS       : FAILED - no answer from $base/api/mode" -ForegroundColor Red
-    Write-Host "              (is zoomd running on $Port? did you run wsl --shutdown after setup?)" -ForegroundColor Red
+    Write-Host "              (is openroomd running on $Port? did you run wsl --shutdown after setup?)" -ForegroundColor Red
 } else {
     Write-Host "HTTPS       : ok (healthz $code)"
     try {
@@ -70,7 +70,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "media UDP   : bound in WSL -> $($udp.Trim())"
 } else {
     Write-Host "media UDP   : NOT bound on :7000 in WSL" -ForegroundColor Red
-    Write-Host "              (zoomd is not running, or it uses another media port)" -ForegroundColor Red
+    Write-Host "              (openroomd is not running, or it uses another media port)" -ForegroundColor Red
 }
 
 Write-Host ""

@@ -1,6 +1,6 @@
 # Architecture: from the APK's module map to the Rust workspace
 
-This document binds every crate in `C:\Zoom-Rust` back to the evidence that
+This document binds every crate in `C:\Zoom-Rust` (renamed to `C:\OpenRoom` at the Phase-5 handoff) back to the evidence that
 motivated it. The study itself lives in `zoom.cany/` (Craft Anything's evidence
 ledger) and is written up in [`craft-anything-report.md`](craft-anything-report.md).
 The screen structure the UI models is in [`ui/apk-ui-study.md`](ui/apk-ui-study.md).
@@ -51,23 +51,23 @@ measures them, and a second copy is a second thing to drift.
 
 | Crate | Responsibility |
 |-------|----------------|
-| `zoom-domain` | The rules, transport-free: accounts (`user`), sessions (`session`), rooms and participants with their lifecycle (`room`), plan limits (`entitle`). Knows nothing about HTTP, WebSockets, tokio or str0m. |
-| `zoom-app` | Product policy over the domain: authentication and password hashing (`auth`, `crypto`), plan enforcement (`entitle`), room services (`rooms`), and the signalling hub that fans roster events out to member channels (`hub`). |
-| `zoom-media` | The SFU, productised from the S1/S5 spikes: UDP, DTLS/SRTP, simulcast forwarding, rid-scoped PLY/keyframe handling, per-receiver layer policy and stats (`sfu`). |
-| `zoom-http` | The adapters a browser talks to: REST (`api`), the signalling WebSocket (`ws`), and static serving of the built UI (`staticfiles`). Thin by design — authenticate, authorise via `zoom-app`, delegate. |
-| `zoomd` | The binary: configuration, logging, wiring, TLS (ADR-0012), graceful shutdown. |
-| `zoom-proto` | The wire contract itself: every REST body and socket message, with `serde` and `serde_json` as its only dependencies. Moved out of `zoom-http` when the desktop client needed the same JSON (ADR-0023); the server's rules did not move with it. |
+| `openroom-domain` | The rules, transport-free: accounts (`user`), sessions (`session`), rooms and participants with their lifecycle (`room`), plan limits (`entitle`). Knows nothing about HTTP, WebSockets, tokio or str0m. |
+| `openroom-app` | Product policy over the domain: authentication and password hashing (`auth`, `crypto`), plan enforcement (`entitle`), room services (`rooms`), and the signalling hub that fans roster events out to member channels (`hub`). |
+| `openroom-media` | The SFU, productised from the S1/S5 spikes: UDP, DTLS/SRTP, simulcast forwarding, rid-scoped PLY/keyframe handling, per-receiver layer policy and stats (`sfu`). |
+| `openroom-http` | The adapters a browser talks to: REST (`api`), the signalling WebSocket (`ws`), and static serving of the built UI (`staticfiles`). Thin by design — authenticate, authorise via `openroom-app`, delegate. |
+| `openroomd` | The binary: configuration, logging, wiring, TLS (ADR-0012), graceful shutdown. |
+| `openroom-proto` | The wire contract itself: every REST body and socket message, with `serde` and `serde_json` as its only dependencies. Moved out of `openroom-http` when the desktop client needed the same JSON (ADR-0023); the server's rules did not move with it. |
 
 ```
-zoomd
- ├── zoom-http ──┐
- └── zoom-media ─┤
-                 ├── zoom-app ── zoom-domain
+openroomd
+ ├── openroom-http ──┐
+ └── openroom-media ─┤
+                 ├── openroom-app ── openroom-domain
                  │                  ^
-                 └── zoom-proto ────┘  (the wire; depends on serde only)
+                 └── openroom-proto ────┘  (the wire; depends on serde only)
 ```
 
-Both adapters ask the same `zoom-app` service whether someone may join, publish
+Both adapters ask the same `openroom-app` service whether someone may join, publish
 or subscribe. That is what keeps the WebSocket path and the SDP path from
 disagreeing — the failure mode the layering exists to prevent.
 
@@ -99,7 +99,7 @@ browser gate):
   its screen m-line to a screen route, and screen RTP is gated so only the room's
   presenter may have it leave the SFU. The web client tags a `Screen` m-line
   once a share starts, and the desktop adds one whenever it has a screen source
-  (an explicit `ZR_SCREEN`, or the real display on a `screen-wgc` build).
+  (an explicit `OPENROOM_SCREEN`, or the real display on a `screen-wgc` build).
 - **WebSocket** for presence: `joined`, `peer_joined`, `peer_left`,
   `media_state`, `room_ended`, `error`, `pong`, plus `presenter_changed` and
   `share_policy_changed` for the Stage. The passcode rides the query string
@@ -111,7 +111,7 @@ adapter reports, so the vocabulary can grow without breaking older clients.
 
 ## 5. What each engine became
 
-**Meetings (`zoom-domain::room`).** Finding 5 says the meeting in the APK is a
+**Meetings (`openroom-domain::room`).** Finding 5 says the meeting in the APK is a
 service with a lifecycle, not a value. The rebuild keeps the lifecycle explicit
 — a room has a host (exactly one), participants with a role (`Host`/`Guest`),
 per-participant media state, and admission rules that refuse in the states where
@@ -121,7 +121,7 @@ the HTTP handler. The host types the room ID (normalised, bounded, refused when
 live); the ID is the product's namespace, so its release and reuse are rules,
 not bookkeeping (ADR-0019, ADR-0020).
 
-**Identity (`zoom-domain::participant`).** A participant is a credential pair
+**Identity (`openroom-domain::participant`).** A participant is a credential pair
 minted at join: a public `ParticipantId` that appears in the roster and a secret
 `ParticipantToken` that proves the seat. The store keeps only the token's
 SHA-256 digest, and the host role is carried by the credential, not by the
@@ -129,7 +129,7 @@ public id — a broadcast id cannot be used to impersonate anyone (ADR-0019). Th
 default deployment is **anonymous**: no account is needed to create or join a
 meeting, and the account routes are absent (404), not merely unchecked.
 
-**Accounts and sessions (`zoom-domain::user`, `zoom-app::auth`).** Kept
+**Accounts and sessions (`openroom-domain::user`, `openroom-app::auth`).** Kept
 compiled and tested behind `[meetings] auth_mode = "accounts"`. Passwords are
 Argon2 hashes, compared in constant time; a `User::to_public()` style projection
 means a peer learns a display name and a user id and nothing else — no email, no
@@ -138,13 +138,13 @@ accounts mode the creator's plan and live-room quota apply; in anonymous mode a
 deployment default plan applies and the box's own ceiling bounds the process
 (ADR-0020).
 
-**Media (`zoom-media::sfu`).** `libzVideoApp`/`libviper`/`libmcm` motivated a real
+**Media (`openroom-media::sfu`).** `libzVideoApp`/`libviper`/`libmcm` motivated a real
 media plane rather than a state machine. The SFU is payload-level forwarding:
 parse, match the receiver's negotiated payload type, rewrite, encrypt, send. Rid
 selection per receiver, keyframe requests scoped to the rid, and the policy that
 promotes a bounded number of streams to `h` are all measured in S5/ADR-0009/0010.
 
-**Plan limits (`zoom-domain::entitle`).** Finding 4 (61 permissions, 20 exported
+**Plan limits (`openroom-domain::entitle`).** Finding 4 (61 permissions, 20 exported
 components) is a permissions model, and the product form of it is a plan: a
 participant cap, a live-room cap, an optional duration cap. Enforcement is in the
 app layer, so every entry point inherits it.
@@ -158,7 +158,7 @@ behaviour (section 7); in-meeting chat and a raised hand are wired end to end.
 
 `web/` is TypeScript over the native DOM, no framework (ADR-0013), with an owned
 icon set (ADR-0014). `esbuild` produces three artefacts — `main.js`, `main.css`,
-`index.html` — and `zoomd` serves them from `http.web_dir`. Total shipped size is
+`index.html` — and `openroomd` serves them from `http.web_dir`. Total shipped size is
 **20.0 KB gzip** (measured by `npm run size`).
 
 **Where Rust stops.** The backend is Rust — the six crates in §2, ~13 400 lines,
@@ -170,7 +170,7 @@ measured inventory is [`rust-inventory.md`](rust-inventory.md); it is the only
 place allowed to state the dependency numbers.
 
 A **desktop client** in Rust is being built beside the browser one: three crates
-under `crates/zoom-client-*`, an iced application with no web runtime, whose
+under `crates/openroom-client-*`, an iced application with no web runtime, whose
 crate graph is enforced by a test (ADR-0023,
 [`desktop-architecture.md`](desktop-architecture.md)). It is a second client of
 the same backend, not a replacement for the web one, and its own budget numbers
@@ -208,11 +208,11 @@ These are scope decisions, not omissions by accident:
   subscribes to a publisher's camera-then-screen pair and draws the same Stage
   (contain / 1:1 with a pan / fullscreen; `Cover` stays the grid tile's fit). A
   Windows display-capture backend now exists
-  (`crates/zoom-client-media/src/screen_wgc.rs`, feature `screen-wgc`, WGC over
+  (`crates/openroom-client-media/src/screen_wgc.rs`, feature `screen-wgc`, WGC over
   D3D11) and produced a real 1920x1080 frame from this host's primary monitor on
   2026-12-02 ([receipt](perf/raw/screen-wgc-2026-12-02.txt)). The desktop can
   now also **start** a share: it has a screen source when launched with
-  `ZR_SCREEN` (a synthetic or fault source, or `wgc`) and, with no variable
+  `OPENROOM_SCREEN` (a synthetic or fault source, or `wgc`) and, with no variable
   set, opens the real display on a build that has the `screen-wgc` feature. WGC
   now captures a chosen **top-level window** as well as a monitor: a window share
   reads that window's own surface, so the sharing client's Stage is never inside
@@ -247,7 +247,7 @@ These are scope decisions, not omissions by accident:
 ## 8. Verification
 
 - **The whole Rust suite, twice** (`cargo test --workspace` in each of
-  `ZR_AUTH_MODE=anonymous` and `ZR_AUTH_MODE=accounts`, `failed=0` in both):
+  `OPENROOM_AUTH_MODE=anonymous` and `OPENROOM_AUTH_MODE=accounts`, `failed=0` in both):
   domain rules and room lifecycle, authentication, plans, rooms and hub fan-out,
   the media plane, and HTTP smoke tests that drive the real router. The passed
   count is not repeated here: `perf/gate-latest.txt` records it for the run that
@@ -329,8 +329,8 @@ sizes, simulcast layer counts) is a lever on that number: capping the gallery at
 100-person meeting.
 ## 10. Meeting rules the server owns (Phase 2a)
 
-Three rules decide what happens inside a meeting. They live in `zoom-domain`
-(`room`) and `zoom-app` (`rooms`); the adapters only authenticate, call, and map
+Three rules decide what happens inside a meeting. They live in `openroom-domain`
+(`room`) and `openroom-app` (`rooms`); the adapters only authenticate, call, and map
 the answer to a status. Every number below is configuration, never a constant in
 code.
 
@@ -419,7 +419,7 @@ the same Stage, with a fit choice — contain, or 1:1 with a pan — plus a
 fullscreen toggle, and it
 re-ranks decode priorities so a Stage demotes cameras first. That desktop path is
 built and unit-tested, and it now also starts a share through the same
-`Screen`-tagged route (a synthetic, fault or WGC source, chosen by `ZR_SCREEN`
+`Screen`-tagged route (a synthetic, fault or WGC source, chosen by `OPENROOM_SCREEN`
 or, unset, the real display on a `screen-wgc` build; pressing Share always opens
 a picker (a Screens section and a Windows section, with Refresh and Cancel)
 listing the shareable targets - on a Windows capture build every attached monitor
@@ -432,12 +432,12 @@ core was run live end to end through a real server with the synthetic source
 windows), the local preview and the pacing postdate that run and are
 unit-tested only. The
 `screen.spec.ts` browser gate runs a real capture
-track through the real SFU against a real `zoomd` (the browser's display chooser
+track through the real SFU against a real `openroomd` (the browser's display chooser
 is stubbed to a canvas, but every encode, route and decode hop is real), so the
 authorized screen route and decode path is now proven end to end on a real track
 through a real SFU. The drop side of the RTP gate — an unauthorized publisher's screen RTP
 never leaving the SFU — remains proven by the synthetic-publisher tests in
-`crates/zoom-media/tests/screen.rs`.
+`crates/openroom-media/tests/screen.rs`.
 
 **What paces the desktop's share.** One media thread reads the socket, decodes
 every video slot and mixes audio, so one `Pipeline::step` may not hold it for a
@@ -463,8 +463,8 @@ are the spacing of the decoded pictures the media thread publishes, 8–29 of th
 past 100 ms in a 60 s window depending on the run. That is the open tail this
 change does not close. Step 6D traced one run at every hop
 (`.opencode/zr-cua-loop/step6d-corridor/diag.md`, with the seam in
-`crates/zoom-media/src/trace.rs` and `crates/zoom-client-media/src/trace.rs`
-behind `ZR_HOP_TRACE`): the gaps are already present at `zoomd`'s ingress, the
+`crates/openroom-media/src/trace.rs` and `crates/openroom-client-media/src/trace.rs`
+behind `OPENROOM_HOP_TRACE`): the gaps are already present at `openroomd`'s ingress, the
 relay forwards each to within a millisecond, and the subscriber's depacketizer
 hold (≤ 35 ms) and decode (≤ 62 ms) add none of their own — the publisher's own
 capture loop kept a 33–35 ms cadence inside a 1243 ms ingress gap, so the
@@ -498,7 +498,7 @@ ceiling, not a stacked ask.
 
 **Step 6F tested whether the sender can shrink that startup keyframe, and it cannot**
 (`.opencode/zr-cua-loop/step6f-ceiling/diag-ab.md`). The levers were measured over 60 s `1080p30`
-`-NativeServer` runs reading `zoomd`'s ingress trace directly. Raising both the client tier and
+`-NativeServer` runs reading `openroomd`'s ingress trace directly. Raising both the client tier and
 the server `screen_bps` to 12 Mbit/s left the share-start keyframe at 704 KB — the pacer runs at
 the send-side bandwidth estimate, not the configured `maxBitrate`. Every run whose capture
 `contentHint` was a named value — the shipped `"text"` (five runs) plus the `12 Mbit/s`, `detail`

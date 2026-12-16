@@ -350,7 +350,7 @@ def main() -> int:
     else:
         lines.append(
             "None. No sentence in the documentation (including `docs/ui/apk-ui-study.md` and the "
-            "study ledgers under `zoom-ui.cany/`) appears verbatim in the APK."
+            "study ledgers under `openroom-ui.cany/`) appears verbatim in the APK."
         )
     lines.append("")
 

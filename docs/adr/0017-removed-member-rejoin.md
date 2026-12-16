@@ -3,7 +3,7 @@
 **Status:** accepted and implemented (2026-11-18)
 **Decision owner:** the operator (Phase 2a review, item 5)
 **Related:** ADR-0015 (capacity fixed at creation), ADR-0016 (a seat is the
-membership), `crates/zoom-domain/src/room.rs` (`Room::remove`,
+membership), `crates/openroom-domain/src/room.rs` (`Room::remove`,
 `Room::allow_back`).
 
 ## Context
@@ -63,16 +63,16 @@ So removal is not a ban in anonymous mode. It is exactly what the room can
 enforce without identity, and it is on `docs/before-public.md` as an item that a
 public deployment must decide about (accounts, or a host-held ban list keyed by
 something the client cannot mint). The test that pins the limit is
-`zoom-domain::room::tests::a_tombstone_is_a_credential_digest_so_a_new_token_is_a_new_person`.
+`openroom-domain::room::tests::a_tombstone_is_a_credential_digest_so_a_new_token_is_a_new_person`.
 
 | rule | test |
 |---|---|
-| remove then rejoin is refused (`Removed`), allow-back re-admits as a fresh guest | `zoom-domain::room::tests::a_removed_member_cannot_rejoin_until_allowed_back` |
-| allow-back is host-only; unknown targets are an input error | `zoom-domain::room::tests::allow_back_is_host_only_and_names_unknown_targets` |
-| refusal holds on the WS/HTTP join path, newcomers unaffected, allow-back readmits | `zoom-http::tests::smoke::moderation_is_enforced_over_http_and_fans_out` (ADR-0017 section) |
-| the tombstone is a credential digest: a fresh token is a new person (the anonymous-mode limit, ADR-0019 amendment) | `zoom-domain::room::tests::a_tombstone_is_a_credential_digest_so_a_new_token_is_a_new_person` |
-| refusal survives a real-process restart; allow-back after it | `zoomd::tests::restart::a_removal_survives_a_restart_until_the_host_allows_back` |
-| a removed publisher's media session is torn down, nothing forwarded | `zoom-media::tests::enforcement::a_removed_publisher_session_is_torn_down_and_forwarding_stops` (the HTTP remove handler calls the same `drop_label`) |
+| remove then rejoin is refused (`Removed`), allow-back re-admits as a fresh guest | `openroom-domain::room::tests::a_removed_member_cannot_rejoin_until_allowed_back` |
+| allow-back is host-only; unknown targets are an input error | `openroom-domain::room::tests::allow_back_is_host_only_and_names_unknown_targets` |
+| refusal holds on the WS/HTTP join path, newcomers unaffected, allow-back readmits | `openroom-http::tests::smoke::moderation_is_enforced_over_http_and_fans_out` (ADR-0017 section) |
+| the tombstone is a credential digest: a fresh token is a new person (the anonymous-mode limit, ADR-0019 amendment) | `openroom-domain::room::tests::a_tombstone_is_a_credential_digest_so_a_new_token_is_a_new_person` |
+| refusal survives a real-process restart; allow-back after it | `openroomd::tests::restart::a_removal_survives_a_restart_until_the_host_allows_back` |
+| a removed publisher's media session is torn down, nothing forwarded | `openroom-media::tests::enforcement::a_removed_publisher_session_is_torn_down_and_forwarding_stops` (the HTTP remove handler calls the same `drop_label`) |
 | old stores without the field load as "no removals" | `#[serde(default)]` on `WireRoom::removed` |
 
 **Good** — the moderation story is coherent: the remove button does what the UI

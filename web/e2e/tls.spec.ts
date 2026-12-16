@@ -46,14 +46,14 @@ test("login over TLS from a non-localhost origin stores and uses the Secure cook
     expect((me.json as { user_id: string }).user_id).toBe(user);
 
     // 2. Flags as the browser sees them, not as the server claims.
-    const cookie = (await ctx.cookies()).find((c) => c.name === "zr_session");
-    expect(cookie, "zr_session cookie present in the browser jar").toBeDefined();
+    const cookie = (await ctx.cookies()).find((c) => c.name === "or_session");
+    expect(cookie, "or_session cookie present in the browser jar").toBeDefined();
     expect(cookie?.secure, "cookie is Secure").toBe(true);
     expect(cookie?.httpOnly, "cookie is HttpOnly").toBe(true);
     expect(cookie?.sameSite, "cookie is SameSite=Lax").toBe("Lax");
 
     // 3. HttpOnly means script cannot read the token.
-    expect(await page.evaluate(() => document.cookie)).not.toContain("zr_session");
+    expect(await page.evaluate(() => document.cookie)).not.toContain("or_session");
 
     // 4. The signalling socket upgraded over wss:// on the same origin: the
     //    roster arrives with alice seated.
@@ -111,7 +111,7 @@ test("anonymous flow over TLS from a non-localhost origin: capture, wss and a ro
 
     // The credential is held by the tab, not by a cookie jar.
     const cookies = await ctx.cookies();
-    expect(cookies.find((c) => c.name === "zr_session"), "no session cookie in anonymous mode").toBeUndefined();
+    expect(cookies.find((c) => c.name === "or_session"), "no session cookie in anonymous mode").toBeUndefined();
 
     console.log(`PASS: ${origin} (room ${room}) — secure context, capture, wss roster 1, no cookie`);
   } finally {

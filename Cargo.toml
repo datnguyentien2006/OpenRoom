@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/zoom-proto",
-    "crates/zoom-domain",
-    "crates/zoom-app",
-    "crates/zoom-media",
-    "crates/zoom-http",
-    "crates/zoomd",
-    "crates/zoom-client-core",
-    "crates/zoom-client-media",
-    "crates/zoom-desktop",
+    "crates/openroom-proto",
+    "crates/openroom-domain",
+    "crates/openroom-app",
+    "crates/openroom-media",
+    "crates/openroom-http",
+    "crates/openroomd",
+    "crates/openroom-client-core",
+    "crates/openroom-client-media",
+    "crates/openroom-desktop",
 ]
 # Measurement harnesses are standalone workspaces of their own; excluding the
 # tree makes that explicit so nothing here can pick them up by accident. In
@@ -22,13 +22,13 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-zoom-proto = { path = "crates/zoom-proto" }
-zoom-domain = { path = "crates/zoom-domain" }
-zoom-app = { path = "crates/zoom-app" }
-zoom-media = { path = "crates/zoom-media" }
-zoom-http = { path = "crates/zoom-http" }
-zoom-client-core = { path = "crates/zoom-client-core" }
-zoom-client-media = { path = "crates/zoom-client-media" }
+openroom-proto = { path = "crates/openroom-proto" }
+openroom-domain = { path = "crates/openroom-domain" }
+openroom-app = { path = "crates/openroom-app" }
+openroom-media = { path = "crates/openroom-media" }
+openroom-http = { path = "crates/openroom-http" }
+openroom-client-core = { path = "crates/openroom-client-core" }
+openroom-client-media = { path = "crates/openroom-client-media" }
 
 # The desktop client (ADR-0023). iced 0.14.0 is the latest stable release
 # (crates.io, 2025-12-07).
@@ -50,7 +50,7 @@ zoom-client-media = { path = "crates/zoom-client-media" }
 #   table (`theme::PREFERRED_MODE`). Revisit if system theme following is wanted
 #   and the zbus tree has moved on.
 #
-# `zoom-client-core` and `zoom-client-media` are the app's two lower layers
+# `openroom-client-core` and `openroom-client-media` are the app's two lower layers
 # (ADR-0023). M0 kept them out of the workspace dependency table because nothing
 # travelled on those edges yet; M1 declares both, with the first screen that
 # reads a join phase and the first tile that reads a frame — cargo warns on a
@@ -69,7 +69,7 @@ iced = { version = "0.14", default-features = false, features = [
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 axum = { version = "0.8", features = ["ws"] }
-# TLS termination for zoomd (ADR-0012). The `ring` provider keeps the build
+# TLS termination for openroomd (ADR-0012). The `ring` provider keeps the build
 # free of cmake/aws-lc-sys; rustls is the only TLS stack in the tree.
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 serde = { version = "1", features = ["derive"] }
@@ -95,8 +95,8 @@ opus-pure = "0.2"
 nnnoiseless = { version = "0.5", default-features = false }
 # Echo cancellation (M3), the AEC3 path and shipped default. `sonora` is a
 # pure-Rust port of WebRTC's audio processing module (AEC3, NS, AGC2):
-# BSD-3-Clause, no C, no `build.rs`, no system package. `ZR_AEC` unset selects
-# AEC3; `ZR_AEC=off`/`headset-only` opts back to `NoCanceller` (headset only).
+# BSD-3-Clause, no C, no `build.rs`, no system package. `OPENROOM_AEC` unset selects
+# AEC3; `OPENROOM_AEC=off`/`headset-only` opts back to `NoCanceller` (headset only).
 # See ADR-0030.
 sonora = { version = "=0.3.0" }
 argon2 = "0.5"
@@ -112,7 +112,7 @@ socket2 = "0.5"
 # takes the synchronous crate because it has no executor to drive the async one.
 tungstenite = "0.28"
 # Real audio devices (M2 item 2): the cpal backend behind the playback and
-# capture seams in `zoom-client-media`. Optional and off by default, so the
+# capture seams in `openroom-client-media`. Optional and off by default, so the
 # default build links no ALSA and a headless CI machine still builds and tests;
 # `--features audio-device` turns it on. On Linux it needs `libasound2-dev` at
 # build time (cpal's ALSA host), which is why it is not on by default.
@@ -121,9 +121,9 @@ unicode-normalization = "0.1"
 unicode-general-category = "1"
 unicode-segmentation = "1"
 sha2 = "0.10"
-# Constant-time comparison for participant token digests (zoom-domain).
+# Constant-time comparison for participant token digests (openroom-domain).
 subtle = "2"
-# The Windows console control handler `zoom-client-media::record` installs so a
+# The Windows console control handler `openroom-client-media::record` installs so a
 # Ctrl-C / console close runs the same bounded shutdown the unix self-pipe guard
 # does (`SetConsoleCtrlHandler`). Windows-only and a Windows-target dependency;
 # bindings only, no C. `str0m`'s `wincrypto` already pulls a copy in, so this

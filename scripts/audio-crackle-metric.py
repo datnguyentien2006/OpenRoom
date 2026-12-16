@@ -50,7 +50,7 @@ so a loud clean capture and a quiet crackly one are not confused.
     # a raw stage tap (mono f32, what the debug tap writes)
     scripts/audio-crackle-metric.py tap.jitter.f32 --float32 --rate 48000
     # reproduce the operator's ordering on the six labelled files
-    scripts/audio-crackle-metric.py --calibrate /path/to/zr-ear
+    scripts/audio-crackle-metric.py --calibrate /path/to/openroom-ear
 
 `--json` prints one object per input for the run scripts to consume. Exit code
 is 0 on success, 1 if an input is missing or unreadable, 2 on a usage error.

@@ -24,7 +24,7 @@ redistributing a third-party binary is not ours to do.
 | What | Where | Size |
 |---|---|---|
 | APK study ledger, 38 records (28 under `evidence/`) | `zoom.cany/` | One 2.2 MB record: `core_archive_show`, a 9,604-entry index of `base.apk` (paths, sizes, hashes — no file bytes) |
-| UI study ledger | `zoom-ui.cany/` | 34 files incl. `ui-study-evidence.json` |
+| UI study ledger | `openroom-ui.cany/` | 34 files incl. `ui-study-evidence.json` |
 | Write-up of the APK study | `docs/craft-anything-report.md` | Prose + evidence ids |
 
 These are analysis metadata, not copies of the app: class names, counts,
@@ -55,8 +55,8 @@ let the ledger stay private.
 
 ## 4. `legacy/` — the Phase-0 rebuild, kept verbatim
 
-53 tracked files, its own workspace root, crate names `zoom-core`,
-`zoom-client`, `zoom-server`, … Its README says it is "the Phase-0 rebuild
+53 tracked files, its own workspace root, crate names `openroom-core`,
+`openroom-client`, `openroom-server`, … Its README says it is "the Phase-0 rebuild
 from the APK study … kept verbatim". No APK binaries, no decompiled code, and
 no `us.zoom.*` identifiers in its sources.
 
@@ -67,7 +67,7 @@ that it is the earlier draft, not the product.
 
 ## 5. The product name and trademark risk
 
-`Zoom Rust` is the display name (`IDENTITY.toml [product] display_name`), and
+`OpenRoom` is the display name (`IDENTITY.toml [product] display_name`), and
 it appears in 8 tracked files plus the generated UI identity module. "Zoom" is
 a trademark of Zoom Communications, Inc. A clean-room *architecture* study is
 one thing; shipping a product whose name contains the studied company's mark
@@ -81,7 +81,7 @@ hand-maintained list of every place the names appear). No file hardcodes the
 display name — the web build reads `IDENTITY.toml` and writes
 `web/src/identity.gen.ts`.
 
-Crate/package prefixes (`zoom-*`, the `zoomd` binary) are part of the same
+Crate/package prefixes (`openroom-*`, the `openroomd` binary) are part of the same
 decision; they are string changes in `Cargo.toml` and the crates'
 manifests.
 
@@ -106,17 +106,17 @@ would actually be published.
 - **Build artifacts**: `spikes/s2-ui/pkg/s2_ui_bg.wasm` was tracked; it is now
   untracked (`git rm --cached`) and matched by `/spikes/**/pkg/*.wasm` in
   `.gitignore`. Rebuild it with `spikes/s2-ui/build.sh`.
-- **Secrets**: no private keys, certificates or real `zoomd.toml` in the
-  tree — only `zoomd.toml.example`. `/certs/` and `/zoomd.toml` are ignored.
+- **Secrets**: no private keys, certificates or real `openroomd.toml` in the
+  tree — only `openroomd.toml.example`. `/certs/` and `/openroomd.toml` are ignored.
 - **The test clock**: `clock_offset_secs` is refused unless
-  `ZOOMD_TEST_CLOCK=1` is set, and it is not in `zoomd.toml.example`
+  `OPENROOMD_TEST_CLOCK=1` is set, and it is not in `openroomd.toml.example`
   (ADR-0016). **Before any real release**, replace that runtime flag with a
   compile-time cargo feature (e.g. `test-clock`, off by default): an
   environment variable is a runtime gate — anything that can set the process
   environment can arm it, so a production build still *contains* the
   capability. A feature-gated build does not: the code path is not compiled
   in, and `clock_offset_secs` would then be a startup error unconditionally
-  in a release binary. The tests that need a bent clock (the zoomd restart
+  in a release binary. The tests that need a bent clock (the openroomd restart
   lab's overdue scenario) move under the feature.
 
 ## 9. Abuse controls that exist and the ones that do not
@@ -154,7 +154,7 @@ each 429 + `Retry-After`. None of these is a defence against a real attacker:
   something the client cannot mint.
 
 **Decision needed:** before a public release, put a real edge in front of
-`zoomd` (TLS, connection and rate limits, egress accounting) and record which
+`openroomd` (TLS, connection and rate limits, egress accounting) and record which
 proxy addresses are trusted. Until then the limits here are honesty about the
 box's capacity, not a security claim.
 

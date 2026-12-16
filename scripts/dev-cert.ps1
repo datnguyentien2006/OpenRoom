@@ -6,7 +6,7 @@
 .DESCRIPTION
   Uses the machine's existing mkcert CA (docs/adr/0012). It does NOT run
   `mkcert -install` and does NOT touch the Windows trust store. The leaf and
-  its key stay in %LOCALAPPDATA%\mkcert\zoomrs, outside the repo, and the old
+  its key stay in %LOCALAPPDATA%\mkcert\openroom, outside the repo, and the old
   pair is backed up first.
 
   The SAN is additive: localhost, 127.0.0.1, ::1, the LAN address (so a phone
@@ -53,7 +53,7 @@ $names = @("localhost", "127.0.0.1", "::1", $LanIp)
 if ($wslIp) { $names += $wslIp }
 $names = $names | Select-Object -Unique
 
-$dir = Join-Path $env:LOCALAPPDATA "mkcert\zoomrs"
+$dir = Join-Path $env:LOCALAPPDATA "mkcert\openroom"
 $cert = Join-Path $dir "dev.pem"
 $key = Join-Path $dir "dev-key.pem"
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -72,15 +72,15 @@ Write-Host "SANs        : $($names -join ', ')"
 Write-Host ""
 
 if ($WhatIf) {
-    if (Test-Path -LiteralPath $cert) { Write-Host "[WhatIf] back up $cert -> $cert.zoomrs-bak-$stamp" }
-    if (Test-Path -LiteralPath $key) { Write-Host "[WhatIf] back up $key -> $key.zoomrs-bak-$stamp" }
+    if (Test-Path -LiteralPath $cert) { Write-Host "[WhatIf] back up $cert -> $cert.openroom-bak-$stamp" }
+    if (Test-Path -LiteralPath $key) { Write-Host "[WhatIf] back up $key -> $key.openroom-bak-$stamp" }
     Write-Host "[WhatIf] & `"$mkcert`" -cert-file `"$cert`" -key-file `"$key`" $($names -join ' ')"
     exit 0
 }
 
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-if (Test-Path -LiteralPath $cert) { Copy-Item -LiteralPath $cert -Destination "$cert.zoomrs-bak-$stamp" }
-if (Test-Path -LiteralPath $key) { Copy-Item -LiteralPath $key -Destination "$key.zoomrs-bak-$stamp" }
+if (Test-Path -LiteralPath $cert) { Copy-Item -LiteralPath $cert -Destination "$cert.openroom-bak-$stamp" }
+if (Test-Path -LiteralPath $key) { Copy-Item -LiteralPath $key -Destination "$key.openroom-bak-$stamp" }
 
 & $mkcert -cert-file $cert -key-file $key @names
 if ($LASTEXITCODE -ne 0) { throw "mkcert failed with exit code $LASTEXITCODE" }

@@ -23,7 +23,7 @@ export type RosterEntryView = {
 
 declare global {
   interface Window {
-    __zr: {
+    __or: {
       tiles: () => Array<{ id: string; ready: number; w: number; h: number }>;
       roster: () => RosterEntryView[];
       speaking: (on: boolean) => void;
@@ -158,7 +158,7 @@ declare global {
 }
 
 export function installHook(): void {
-  window.__zr = {
+  window.__or = {
     tiles: () =>
       [...document.querySelectorAll<HTMLVideoElement>("#tiles video")].map((video) => ({
         // The wrapper's id tells local from remote ("tile-local" /

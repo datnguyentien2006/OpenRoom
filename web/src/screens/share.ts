@@ -55,7 +55,7 @@ export function initShare(deps: ShareDeps): void {
   byId("b-qr-print").addEventListener("click", () => window.print());
   byId("b-enter").addEventListener("click", () => deps.onEnter());
   byId("b-share-back").addEventListener("click", () => deps.onDone());
-  document.addEventListener("zr:lang", paintPass);
+  document.addEventListener("or:lang", paintPass);
 }
 
 /** Build the link for a room. The passcode goes in the fragment, never the path.

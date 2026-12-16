@@ -170,7 +170,7 @@ struct PeerOut {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `--version`/`-V` is the one argument that is not a run: `scripts/soak.ps1`
-    // asks the binary which commit it was built from (`ZR_GIT_SHA`, stamped by
+    // asks the binary which commit it was built from (`OPENROOM_GIT_SHA`, stamped by
     // build.rs) and compares it against HEAD, so a stale binary on disk cannot
     // be measured as if it were current. Answered first, because the argument
     // loop below reads key/value pairs and would ignore a bare flag.
@@ -179,7 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "s6-load {} (git {})",
             env!("CARGO_PKG_VERSION"),
-            env!("ZR_GIT_SHA")
+            env!("OPENROOM_GIT_SHA")
         );
         return Ok(());
     }
@@ -742,7 +742,7 @@ fn seat(
     let mut req = tungstenite::client::IntoClientRequest::into_client_request(url.as_str())?;
     req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        tungstenite::http::HeaderValue::from_str(&format!("zr.v1, zr.auth.{token}"))?,
+        tungstenite::http::HeaderValue::from_str(&format!("or.v1, or.auth.{token}"))?,
     );
     let (mut socket, _) = tungstenite::connect(req)?;
     if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = socket.get_ref() {

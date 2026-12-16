@@ -232,7 +232,7 @@ export async function publish(room: string): Promise<boolean> {
  *
  * The wire contract for a screen share is a publisher offer with two `m=video`
  * sections, their `video_kinds` in offer order: `camera` then `screen`, with the
- * audio m-line after them (the shape `zoom-media/tests/screen.rs` accepts). The
+ * audio m-line after them (the shape `openroom-media/tests/screen.rs` accepts). The
  * SFU treats each offer as a fresh transport — the browser reuses one
  * RTCPeerConnection's ICE/DTLS for a renegotiation, which the stateless-SFU
  * model cannot re-handshake — so "clean renegotiation" here means a new
@@ -481,7 +481,7 @@ export function screenTierInfo(): { tier: ScreenTier; scale: number; running: bo
 }
 
 /**
- * Diagnostic entry point (the bundle exposes `window.__zr`): feed one synthetic
+ * Diagnostic entry point (the bundle exposes `window.__or`): feed one synthetic
  * `TierSample` to the tier controller as if a poll had produced it, and apply a
  * new tier to the live sender if the sample moved it. Returns the resulting
  * tier. It exists so a drill can drive the step-down/step-up policy against a
@@ -496,7 +496,7 @@ export function injectScreenSample(sample: TierSample): ScreenTier {
 }
 
 /**
- * Diagnostic entry point (the bundle exposes `window.__zr`): stop the adaptive
+ * Diagnostic entry point (the bundle exposes `window.__or`): stop the adaptive
  * tier poll so a drill can feed samples through `injectScreenSample` without the
  * real 1 s poll racing them. Idempotent and a no-op when no share is sampling;
  * it does not touch the tier state or the live sender.
@@ -506,7 +506,7 @@ export function pauseScreenTierLoop(): void {
 }
 
 /**
- * Diagnostic entry point (the bundle exposes `window.__zr`): restart the adaptive
+ * Diagnostic entry point (the bundle exposes `window.__or`): restart the adaptive
  * tier poll for the live share. A no-op when there is no screen sender or the
  * poll is already running.
  */

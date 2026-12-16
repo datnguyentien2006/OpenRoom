@@ -4,7 +4,7 @@
 # Why a file instead of an inline `bash -c` string: Windows PowerShell 5.1
 # round-trips a native argument through its own quoting rules, which drops the
 # `$HOME` and `$?` expansions inside the string. The run step then executed
-# `/release/zoom-desktop` (an empty CARGO_TARGET_DIR) and still printed `rc=0`,
+# `/release/openroom-desktop` (an empty CARGO_TARGET_DIR) and still printed `rc=0`,
 # so the script reported MISSING for every metric of a run that never happened.
 # A file has no such layer: what is written here is what bash executes.
 #
@@ -17,14 +17,14 @@
 set -u
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export CARGO_TARGET_DIR="$HOME/zoomrs-target"
+export CARGO_TARGET_DIR="$HOME/openroom-target"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
-BIN="$CARGO_TARGET_DIR/release/zoom-desktop"
+BIN="$CARGO_TARGET_DIR/release/openroom-desktop"
 
 case "${1:-}" in
   build)
     cd "$ROOT" || exit 1
-    cargo build --release -p zoom-desktop
+    cargo build --release -p openroom-desktop
     ;;
   run)
     screen="${2:?usage: $0 run <screen> <probe-path> <timeout-s> [commit]}"
@@ -47,8 +47,8 @@ case "${1:-}" in
     # mood, so the harness asks for Vulkan explicitly; on a machine with a real
     # GPU that is what it would have chosen anyway.
     WGPU_BACKEND="${WGPU_BACKEND:-vulkan}" \
-      ZR_BUDGET_COMMIT="$commit" \
-      ZR_BUDGET_PROBE="$probe" ZR_BUDGET_SCREEN="$screen" \
+      OPENROOM_BUDGET_COMMIT="$commit" \
+      OPENROOM_BUDGET_PROBE="$probe" OPENROOM_BUDGET_SCREEN="$screen" \
       timeout "$limit" "$BIN" >/dev/null 2>&1
     rc=$?
     if [ "$rc" -ne 0 ]; then

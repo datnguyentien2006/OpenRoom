@@ -11,7 +11,7 @@ import { t } from "./i18n";
 
 export type Theme = "system" | "light" | "dark";
 
-const THEME_KEY = "zr.theme";
+const THEME_KEY = "or.theme";
 const media = window.matchMedia("(prefers-color-scheme: dark)");
 
 function read(): Theme {

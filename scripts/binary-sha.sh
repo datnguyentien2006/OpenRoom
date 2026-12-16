@@ -2,36 +2,36 @@
 # Prove the release binaries the browser and native tiers boot were built from HEAD.
 #
 # The gate's browser steps (`scripts/e2e.ps1`) start
-# `$HOME/zoomrs-target/release/zoomd`, and `-Native` starts the release WSL
-# `zoom-desktop`. A warm target dir happily holds a binary from an older commit, so
+# `$HOME/openroom-target/release/openroomd`, and `-Native` starts the release WSL
+# `openroom-desktop`. A warm target dir happily holds a binary from an older commit, so
 # "the gate passed" could describe code that is not what was committed. This step
 # closes that gap: each embeds the commit it was built from
-# (`crates/zoomd/build.rs` and `crates/zoom-desktop/build.rs` ->
-# `cargo:rustc-env=ZR_GIT_SHA`, printed by `--version`), and here that SHA is
-# required to equal `git rev-parse HEAD`. `zoom-desktop` must also report its
+# (`crates/openroomd/build.rs` and `crates/openroom-desktop/build.rs` ->
+# `cargo:rustc-env=OPENROOM_GIT_SHA`, printed by `--version`), and here that SHA is
+# required to equal `git rev-parse HEAD`. `openroom-desktop` must also report its
 # `audio: audio-device` marker: the native spec publishes the real
 # microphone, so a build without `--features audio-device` is a stale binary
 # in everything but its SHA and is failed here too.
 #
-# The send-latency native mode publishes from the Windows MSVC `zoom-desktop.exe`,
+# The send-latency native mode publishes from the Windows MSVC `openroom-desktop.exe`,
 # which is not under `$HOME`; `scripts/e2e.ps1` proves that exe's SHA and feature
-# itself and calls this script with `zoomd` alone, so its WSL check still covers
+# itself and calls this script with `openroomd` alone, so its WSL check still covers
 # the SFU it boots.
 #
 #   bash scripts/binary-sha.sh            # both release binaries
-#   bash scripts/binary-sha.sh zoomd      # just the SFU (the native/send-latency
+#   bash scripts/binary-sha.sh openroomd      # just the SFU (the native/send-latency
 #                                         # Windows publisher is checked elsewhere)
 # Exit 0 = every named release binary reports HEAD; 1 = one does not (or cannot say).
 set -u
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
-TARGET="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}/release"
+TARGET="${CARGO_TARGET_DIR:-$HOME/openroom-target}/release"
 head="$(cd "$ROOT" && git rev-parse HEAD)"
 echo "HEAD sha:   $head"
 
 names=("$@")
-if [ "${#names[@]}" -eq 0 ]; then names=(zoomd zoom-desktop); fi
+if [ "${#names[@]}" -eq 0 ]; then names=(openroomd openroom-desktop); fi
 
 rc=0
 for name in "${names[@]}"; do
@@ -52,11 +52,11 @@ for name in "${names[@]}"; do
     echo "$name: FAIL (built from $sha, HEAD is $head; rebuild with -Full)"
     rc=1
   fi
-  # `zoom-desktop` must also carry the microphone feature the native and
+  # `openroom-desktop` must also carry the microphone feature the native and
   # send-latency specs publish from; without it the dock opens with no mic
   # controls and the spec fails for the wrong reason. Its `--version` states the
   # feature, so a stripped build is failed here rather than at the mic.
-  if [ "$name" = "zoom-desktop" ] && ! printf '%s' "$line" | grep -q '\[audio: audio-device,'; then
+  if [ "$name" = "openroom-desktop" ] && ! printf '%s' "$line" | grep -q '\[audio: audio-device,'; then
     echo "$name: FAIL (built without --features audio-device: the real microphone is absent)"
     rc=1
   fi
@@ -67,5 +67,5 @@ if [ "$rc" -ne 0 ]; then
   exit 1
 fi
 pass="binary-sha: PASS (release ${names[*]} built from HEAD"
-for n in "${names[@]}"; do [ "$n" = zoom-desktop ] && pass="$pass; zoom-desktop carries audio-device"; done
+for n in "${names[@]}"; do [ "$n" = openroom-desktop ] && pass="$pass; openroom-desktop carries audio-device"; done
 echo "$pass)"

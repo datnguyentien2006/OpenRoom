@@ -4,9 +4,9 @@
 **Decision owner:** the operator (Phase 2a, product review)
 **Related:** ADR-0015 (capacity fixed at creation), ADR-0016 (a seat is the
 membership), ADR-0017 (a removed member may not rejoin), ADR-0020 (deployment
-limits), `crates/zoom-domain/src/participant.rs`,
-`crates/zoom-domain/src/room.rs`, `crates/zoom-http/src/api.rs`,
-`crates/zoom-http/src/ws.rs`, `crates/zoomd/src/main.rs` (`[meetings]`).
+limits), `crates/openroom-domain/src/participant.rs`,
+`crates/openroom-domain/src/room.rs`, `crates/openroom-http/src/api.rs`,
+`crates/openroom-http/src/ws.rs`, `crates/openroomd/src/main.rs` (`[meetings]`).
 
 ## Context
 
@@ -93,18 +93,18 @@ back on without a rebuild.
 
 | rule | test |
 |---|---|
-| a join mints a fresh id and a fresh secret; both are 128-bit hex | `zoom-app::rooms::tests::every_join_mints_a_fresh_id_and_a_fresh_secret` |
-| the store holds the digest, never the token | `zoom-app::rooms::tests::the_hosts_credential_is_not_in_the_store_only_its_digest` |
-| the host's public id is not a credential | `zoom-app::rooms::tests::the_hosts_public_id_is_not_a_credential` |
-| the host role is the credential, not the public id | `zoom-domain::room::tests::the_host_role_is_the_credential_not_the_public_id` |
-| a ticket is bound to the room it was issued for | `zoom-app::rooms::tests::a_ticket_is_bound_to_the_room_it_was_issued_for` |
-| the socket credential is the offered subprotocol | `zoom-http::ws::tests::the_credential_is_the_offered_protocol_that_parses_as_a_token` |
-| an ID is whatever the host typed (after NFC), and a live one is refused without touching the room | `zoom-app::rooms::tests::a_room_id_is_whatever_the_host_typed`, `a_taken_room_id_is_refused_and_the_room_behind_it_is_untouched` |
-| the configured ID policy is enforced at creation | `zoom-http::tests::smoke::the_room_id_policy_is_enforced_at_creation` |
-| anonymous mode has no account surface (404 on all four) | `zoom-http::tests::smoke::anonymous_mode_has_no_account_surface` |
-| accounts mode still registers, logs in, and applies the creator's plan | `zoom-http::tests::smoke::accounts_mode_keeps_registration_login_and_the_creators_plan` |
-| the full anonymous walk (create → join → socket → roster) over real HTTP/WS | `zoom-http::tests::smoke::a_room_is_created_joined_and_walked_over_http_and_ws` |
-| a restart keeps the same seats, roles and deadlines | `zoomd::tests::restart::a_stop_and_restart_keeps_the_deadline_roles_and_lock` |
+| a join mints a fresh id and a fresh secret; both are 128-bit hex | `openroom-app::rooms::tests::every_join_mints_a_fresh_id_and_a_fresh_secret` |
+| the store holds the digest, never the token | `openroom-app::rooms::tests::the_hosts_credential_is_not_in_the_store_only_its_digest` |
+| the host's public id is not a credential | `openroom-app::rooms::tests::the_hosts_public_id_is_not_a_credential` |
+| the host role is the credential, not the public id | `openroom-domain::room::tests::the_host_role_is_the_credential_not_the_public_id` |
+| a ticket is bound to the room it was issued for | `openroom-app::rooms::tests::a_ticket_is_bound_to_the_room_it_was_issued_for` |
+| the socket credential is the offered subprotocol | `openroom-http::ws::tests::the_credential_is_the_offered_protocol_that_parses_as_a_token` |
+| an ID is whatever the host typed (after NFC), and a live one is refused without touching the room | `openroom-app::rooms::tests::a_room_id_is_whatever_the_host_typed`, `a_taken_room_id_is_refused_and_the_room_behind_it_is_untouched` |
+| the configured ID policy is enforced at creation | `openroom-http::tests::smoke::the_room_id_policy_is_enforced_at_creation` |
+| anonymous mode has no account surface (404 on all four) | `openroom-http::tests::smoke::anonymous_mode_has_no_account_surface` |
+| accounts mode still registers, logs in, and applies the creator's plan | `openroom-http::tests::smoke::accounts_mode_keeps_registration_login_and_the_creators_plan` |
+| the full anonymous walk (create → join → socket → roster) over real HTTP/WS | `openroom-http::tests::smoke::a_room_is_created_joined_and_walked_over_http_and_ws` |
+| a restart keeps the same seats, roles and deadlines | `openroomd::tests::restart::a_stop_and_restart_keeps_the_deadline_roles_and_lock` |
 
 ## Consequences
 

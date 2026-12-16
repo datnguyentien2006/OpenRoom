@@ -13,7 +13,7 @@ honest as the client grows. Rules:
 ## The client's native dependencies, as measured (M0)
 
 Measured, not assumed: `ldd` on the release binary
-(`zoomrs-target/release/zoom-desktop`, 17 MB, commit at M0) lists **only**
+(`openroom-target/release/openroom-desktop`, 17 MB, commit at M0) lists **only**
 
 ```
 libc.so.6   libm.so.6   libgcc_s.so.1   linux-vdso.so.1   ld-linux-x86-64.so.2
@@ -26,7 +26,7 @@ The practical consequences, both worth stating before the table:
 - **No `-dev` packages are needed to build.** The first iced build on this
   machine succeeded with no `pkg-config`, no `libxkbcommon-dev`, no
   `libwayland-dev`, no `libgl1-mesa-dev` installed (`cargo build --release -p
-  zoom-desktop`, 78 s). A build that "needs apt" on another distro is a
+  openroom-desktop`, 78 s). A build that "needs apt" on another distro is a
   distribution problem, not a source one.
 - **The runtime needs them present, or the window does not open.** On WSLg they
   are part of the image. These are the libraries actually loaded at startup,
@@ -57,7 +57,7 @@ The licence above is read from the crate's own `Cargo.toml`
 (`license = "BSD-2-Clause"`), not from memory. The static archive is why the
 `ldd` list at the top of this file still looks the same on a machine that
 decodes: a static library adds no shared object. Since the meeting screen runs
-the receive pipeline (`zoom-desktop::media` → `zoom-client-media::pipeline`), the
+the receive pipeline (`openroom-desktop::media` → `openroom-client-media::pipeline`), the
 app calls `OpenH264::new` on the first video access unit, so the linker now keeps
 the decoder's objects in the binary instead of dropping them.
 
@@ -66,12 +66,12 @@ the decoder's objects in the binary instead of dropping them.
 Two meeting-audio dependencies in the tree are Rust-only, so they add nothing to
 the native tables above. They are recorded here so their licence and source
 decisions are visible rather than implied: `nnnoiseless` from Track 1A, and
-`sonora` from Track 1B (`ZR_AEC=aec3`, the shipped default since 2026-11-27).
+`sonora` from Track 1B (`OPENROOM_AEC=aec3`, the shipped default since 2026-11-27).
 
 | Crate | Licence | Why | Rust source and build cost |
 |---|---|---|---|
-| `nnnoiseless` 0.5.2, `default-features = false` | BSD-3-Clause | noise suppression on the microphone's send path (`ZR_NS`), used by `crates/zoom-client-media/src/ns.rs` | **no `build.rs`, no `cc`, no `bindgen`, no system package.** Its non-dev dependency tree is Rust (`easyfft` → `rustfft`/`realfft`, `parking_lot`/`generic_singleton`, `once_cell`). Denoises 48 kHz in 480-sample frames — the 10 ms capture period this client already uses. `default-features = false` drops the crate's `bin` CLI and its `dasp` resampling helpers. The crate itself carries **one compiled `unsafe`** (RNN byte handling, its `src/rnn.rs`); its nine `unsafe extern "C"` sit behind `capi`/`cargo_c` and are **not** compiled here. This repository adds **0 `unsafe`** in `ns.rs`/`fade.rs`. |
-| `sonora` 0.3.0 | BSD-3-Clause | echo cancellation (AEC3) on the microphone's send path, the **shipped default** since the Track 1B acceptance (2026-11-27); `ZR_AEC=off`/`headset-only` opts back to `NoCanceller` (`crates/zoom-client-media/src/aec3.rs`, selected in `crates/zoom-desktop/src/media.rs`) | **no `build.rs`, no `cc`, no `bindgen`, no system package.** Licence read from the crate's own `Cargo.toml`; `cargo tree -e normal -p sonora@0.3.0` measures a **22-crate** normal closure. `unsafe` audited as source lines containing the `unsafe` keyword / of which `unsafe fn`, across each crate's `src`: `sonora` 18 / 4; `sonora-aec3` 25 / 11; `sonora-agc2` 0 / 0; `sonora-common-audio` 0 / 0; `sonora-ns` 0 / 0; `sonora-simd` 136 / 42; `sonora-fft` 42 / 12 — the bulk is `sonora-simd`'s SIMD intrinsics. This repository adds **0 `unsafe`** in `aec3.rs`. Shipped by default since the Track 1B acceptance (2026-11-27); `ZR_AEC=off`/`headset-only` opts back to `NoCanceller`. |
+| `nnnoiseless` 0.5.2, `default-features = false` | BSD-3-Clause | noise suppression on the microphone's send path (`OPENROOM_NS`), used by `crates/openroom-client-media/src/ns.rs` | **no `build.rs`, no `cc`, no `bindgen`, no system package.** Its non-dev dependency tree is Rust (`easyfft` → `rustfft`/`realfft`, `parking_lot`/`generic_singleton`, `once_cell`). Denoises 48 kHz in 480-sample frames — the 10 ms capture period this client already uses. `default-features = false` drops the crate's `bin` CLI and its `dasp` resampling helpers. The crate itself carries **one compiled `unsafe`** (RNN byte handling, its `src/rnn.rs`); its nine `unsafe extern "C"` sit behind `capi`/`cargo_c` and are **not** compiled here. This repository adds **0 `unsafe`** in `ns.rs`/`fade.rs`. |
+| `sonora` 0.3.0 | BSD-3-Clause | echo cancellation (AEC3) on the microphone's send path, the **shipped default** since the Track 1B acceptance (2026-11-27); `OPENROOM_AEC=off`/`headset-only` opts back to `NoCanceller` (`crates/openroom-client-media/src/aec3.rs`, selected in `crates/openroom-desktop/src/media.rs`) | **no `build.rs`, no `cc`, no `bindgen`, no system package.** Licence read from the crate's own `Cargo.toml`; `cargo tree -e normal -p sonora@0.3.0` measures a **22-crate** normal closure. `unsafe` audited as source lines containing the `unsafe` keyword / of which `unsafe fn`, across each crate's `src`: `sonora` 18 / 4; `sonora-aec3` 25 / 11; `sonora-agc2` 0 / 0; `sonora-common-audio` 0 / 0; `sonora-ns` 0 / 0; `sonora-simd` 136 / 42; `sonora-fft` 42 / 12 — the bulk is `sonora-simd`'s SIMD intrinsics. This repository adds **0 `unsafe`** in `aec3.rs`. Shipped by default since the Track 1B acceptance (2026-11-27); `OPENROOM_AEC=off`/`headset-only` opts back to `NoCanceller`. |
 
 A third Rust-only audio dependency, `opus-pure` 0.2.3, is documented under
 *Decided against linking* and in the M3 pre-flight table below.
@@ -82,8 +82,8 @@ A third Rust-only audio dependency, `opus-pure` 0.2.3, is documented under
 |---|---|---|---|---|
 | `libva` (VA-API) | MIT | hardware decode on Linux | — (it *is* the hardware path) | M2 |
 | Media Foundation (OS) | Windows component | hardware decode/encode on Windows | — | M2 |
-| `v4l2` (kernel UAPI) | kernel headers, syscalls only | camera capture on Linux | `nokhwa` wraps the same ioctls | M3 — **decided: no binding crate.** `crates/zoom-client-media/src/camera_v4l.rs` calls `open`/`ioctl`/`mmap` through `libc`; see the M3 pre-flight row below for why |
-| `webrtc-audio-processing` (AEC3) | BSD-3 | echo cancellation | SpeexDSP (BSD-3, weaker); **decided: not taken** — the M3 measurement first chose a pure-Rust NLMS canceller (`crates/zoom-client-media/src/aec.rs`). AEC now *does* have a path that needs no package: the pure-Rust `sonora` 0.3.0 AEC3 behind `ZR_AEC=aec3` (`crates/zoom-client-media/src/aec3.rs`), now the shipped default since the Track 1B acceptance (2026-11-27). The C++ `webrtc-audio-processing` itself is still not taken ([ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md)) | M3 |
+| `v4l2` (kernel UAPI) | kernel headers, syscalls only | camera capture on Linux | `nokhwa` wraps the same ioctls | M3 — **decided: no binding crate.** `crates/openroom-client-media/src/camera_v4l.rs` calls `open`/`ioctl`/`mmap` through `libc`; see the M3 pre-flight row below for why |
+| `webrtc-audio-processing` (AEC3) | BSD-3 | echo cancellation | SpeexDSP (BSD-3, weaker); **decided: not taken** — the M3 measurement first chose a pure-Rust NLMS canceller (`crates/openroom-client-media/src/aec.rs`). AEC now *does* have a path that needs no package: the pure-Rust `sonora` 0.3.0 AEC3 behind `OPENROOM_AEC=aec3` (`crates/openroom-client-media/src/aec3.rs`), now the shipped default since the Track 1B acceptance (2026-11-27). The C++ `webrtc-audio-processing` itself is still not taken ([ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md)) | M3 |
 | OS trust store (via `rustls-native-certs`) | OS | system roots for TLS | pin one CA and ignore the system — rejected: breaks every real deployment | M1 |
 
 One entry in this table is a *different kind* of dependency from the rest. The
@@ -122,8 +122,8 @@ probed: `cc`/`g++`/`make`/`pkg-config` present; `autoconf`, `automake`, `libtool
 |---|---|---|
 | `openh264` 0.9, `default-features = false, features = ["source"]` | H.264 encode (M3) and decode (M2) | **no system package.** `openh264-sys2` compiles Cisco's C++ from source with `cc`, and its assembly step uses the vendored `nasm_rs` rather than a system `nasm`. Built green here with only `build-essential` (already installed). **MSVC:** the same crate was built for `x86_64-pc-windows-msvc` on 2026-11-25 (dependency-only throwaway crate, `cargo +1.100.0-x86_64-pc-windows-msvc build --target x86_64-pc-windows-msvc` under `vcvars64`); `openh264-sys2` compiled from source and the probe finished **rc 0** ([`perf/raw/msvc-openh264-probe-2026-11-25.txt`](perf/raw/msvc-openh264-probe-2026-11-25.txt)) with only the MSVC `cl.exe`/`link.exe` (VS 2022 Build Tools, `system-changes.md` row 16), the Windows SDK (row 17) and the vendored `nasm_rs` — **no system `nasm`, no `pkg-config`, no `-dev` package**; `build.rs` handles `TargetEnv::Msvc`. |
 | `opus-pure` 0.2.3 | Opus encode (M3) and decode (M2) | **no system package, no `build.rs`, no FFI, empty `[dependencies]`.** Already decided and linked ([ADR-0025](adr/0025-opus-in-rust-not-libopus.md)); listed for completeness. |
-| `webrtc-audio-processing` 0.3.3 (`webrtc-audio-processing-sys` 0.3.2) | echo cancellation (AEC3), the M3 decision by measurement | **a system package either way.** Without `bundled` it probes `pkg-config` for `webrtc-audio-processing` and needs `libwebrtc-audio-processing-dev`. With `bundled` it statically compiles the vendored C++ and needs the autotools chain plus `libclang` (bindgen); it failed here with `autotools` absent. Neither path builds on this host today. **Not taken:** the measurement chose the pure-Rust `Nlms` canceller instead — behind `ZR_AEC=nlms` — with the pure-Rust `sonora` AEC3 now the *default* (`ZR_AEC`, Track 1B acceptance 2026-11-27), and headset-only under `ZR_AEC=off`/`headset-only` ([ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md)). |
-| `nokhwa` 0.10 (`input-native`) / `v4l` 0.14 | camera capture adapter, compile-checked only | **a system package, and that cost was decisive: not used.** Both reach `v4l2-sys-mit` 0.3.0, whose `build.rs` runs `bindgen` unconditionally — it ships no pregenerated bindings and has no feature that skips generation — so it needs `libclang.so` (`libclang-dev`), and this host has **no sudo** to install it (`docs/system-changes.md` row 8). The other branch the pre-flight named was taken: a hand-written ioctl binding over `libc` (`crates/zoom-client-media/src/camera_v4l.rs`), **no package at all**. The risk of hand-written FFI — a struct layout the kernel disagrees with, silently — is closed by measuring `<linux/videodev2.h>` on the machine and asserting every size, offset and derived ioctl number at compile time (`docs/perf/raw/m3-v4l2-abi-2026-11-23.txt`). |
+| `webrtc-audio-processing` 0.3.3 (`webrtc-audio-processing-sys` 0.3.2) | echo cancellation (AEC3), the M3 decision by measurement | **a system package either way.** Without `bundled` it probes `pkg-config` for `webrtc-audio-processing` and needs `libwebrtc-audio-processing-dev`. With `bundled` it statically compiles the vendored C++ and needs the autotools chain plus `libclang` (bindgen); it failed here with `autotools` absent. Neither path builds on this host today. **Not taken:** the measurement chose the pure-Rust `Nlms` canceller instead — behind `OPENROOM_AEC=nlms` — with the pure-Rust `sonora` AEC3 now the *default* (`OPENROOM_AEC`, Track 1B acceptance 2026-11-27), and headset-only under `OPENROOM_AEC=off`/`headset-only` ([ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md)). |
+| `nokhwa` 0.10 (`input-native`) / `v4l` 0.14 | camera capture adapter, compile-checked only | **a system package, and that cost was decisive: not used.** Both reach `v4l2-sys-mit` 0.3.0, whose `build.rs` runs `bindgen` unconditionally — it ships no pregenerated bindings and has no feature that skips generation — so it needs `libclang.so` (`libclang-dev`), and this host has **no sudo** to install it (`docs/system-changes.md` row 8). The other branch the pre-flight named was taken: a hand-written ioctl binding over `libc` (`crates/openroom-client-media/src/camera_v4l.rs`), **no package at all**. The risk of hand-written FFI — a struct layout the kernel disagrees with, silently — is closed by measuring `<linux/videodev2.h>` on the machine and asserting every size, offset and derived ioctl number at compile time (`docs/perf/raw/m3-v4l2-abi-2026-11-23.txt`). |
 | `windows` 0.62.2 (`Win32_Media_MediaFoundation`, `Win32_Media_Audio`, `Win32_System_Com`, `Win32_System_Com_StructuredStorage`, `Win32_System_Variant`, `Win32_Foundation`, `Graphics_Capture`, `Graphics_DirectX_Direct3D11`, `Win32_Graphics_Direct3D11`, `Win32_System_WinRT_Graphics_Capture`) | camera, screen and system-audio capture adapters on Windows | **no system package.** The crate is a Rust projection of the SDK headers - no `bindgen` step, no `libclang` - and Media Foundation, Windows Graphics Capture, D3D11 and WASAPI are parts of Windows, so nothing is installed or shipped. Windows target only, behind `--features camera-mf` / `screen-wgc` / `audio-device`. Each is compile-checked; `camera_mf` opened this host's camera on 2026-11-26, `screen_wgc` opened its primary display on 2026-12-02 ([receipt](perf/raw/screen-wgc-2026-12-02.txt)), and the system-audio backend (`loopback_win.rs`, WASAPI process loopback behind `audio-device`) type-checks on the MSVC Windows host. |
 
 Two candidates the directive names are unchanged by this: Opus stays `opus-pure`
@@ -167,7 +167,7 @@ feature pulls `mundy` → `zbus` → `zvariant` → `zvariant_derive` and
 `zbus_names`: four crates with "unmaintained, no safe upgrade" advisories,
 compiled into every Linux build, in exchange for asking the desktop portal
 whether the system prefers light or dark. This application answers that from
-its own token table (`crates/zoom-desktop/src/theme.rs`, `PREFERRED_MODE`), so
+its own token table (`crates/openroom-desktop/src/theme.rs`, `PREFERRED_MODE`), so
 the feature buys nothing. `cargo deny` confirms the tree is gone from
 `Cargo.lock` and the desktop build still succeeds. Revisit if system-theme
 following is wanted *and* the zbus tree has moved on.

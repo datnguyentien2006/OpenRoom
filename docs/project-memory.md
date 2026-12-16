@@ -1,4 +1,6 @@
-# ZOOM RUST (ZoomRS) — AI PROJECT MEMORY & SYSTEM RULES
+# OPENROOM — AI PROJECT MEMORY & SYSTEM RULES
+
+> **Interim checkout note (rename Phase 5 pending):** the repository folder is still `C:\Zoom-Rust` while the OpenRoom rename lands. Scripts derive the checkout root dynamically (script-relative paths or `ToWslPath`), so they work from either folder name; `C:\OpenRoom` references in this file describe the post-handoff layout. The outer folder rename to `C:\OpenRoom` is the final manual handoff step after closing OpenCode.
 
 > **Tài liệu bộ nhớ dự án (Agent Memory / System Rules)** được trích xuất và tổng hợp toàn diện từ phiên làm việc kỹ thuật giữa chủ sở hữu dự án và Claude (59 lượt trao đổi kỹ thuật chuyên sâu). Tài liệu được chuẩn hoá để nạp trực tiếp vào System Prompt / Rule File của AI Coding Agents (Cursor `.cursorrules`, Claude Projects `CLAUDE.md`, Antigravity, OpenCode, Craft Anything).
 
@@ -8,13 +10,13 @@
 
 | Thành phần / Module | Đường dẫn cục bộ / Remote | Vai trò & Đặc tả |
 | :--- | :--- | :--- |
-| **Workspace chính** | `C:\Zoom-Rust` | Toàn bộ mã nguồn dự án Zoom Rust (Rust backend + TypeScript/HTML frontend). |
-| **Git Remote** | `https://github.com/datnguyentien2006/zoom-rust-td.git` | Private repository. Được phép push khi đã quét sạch mã nhạy cảm (`sensitive-pattern scan`). |
+| **Workspace chính** | `C:\OpenRoom` | Toàn bộ mã nguồn dự án OpenRoom (Rust backend + TypeScript/HTML frontend). |
+| **Git Remote** | `https://github.com/datnguyentien2006/openroom-td.git` | Private repository. Được phép push khi đã quét sạch mã nhạy cảm (`sensitive-pattern scan`). |
 | **Framework nghiên cứu** | `C:\craft-anything` | Nghiên cứu APK Zoom gốc (`us.zoom.videomeetings` v7.2.5.45052), tạo ledger bằng chứng và phân tích kiến trúc. |
-| **UI Prototypes** | `C:\Zoom-Rust\docs\ui\prototype\` | 4 file HTML giao diện mẫu chuẩn: `1_welcome_portal.html`, `2_room_dashboard_qr.html`, `3_prejoin_lobby.html`, `4_meeting_room.html`. |
-| **Cấu hình định danh** | `C:\Zoom-Rust\IDENTITY.toml` | Nơi tập trung duy nhất quản lý tên sản phẩm ("Zoom Rust"), prefix crate (`zoom-*`), và metadata. |
-| **Môi trường chạy chính** | **WSL2 (Ubuntu Linux)** | Toàn bộ lệnh build, clippy, test, và zoomd daemon chạy trong WSL2 để tránh xung đột bảo mật Windows. |
-| **Entry Point Script** | `C:\Zoom-Rust\scripts\*.ps1` | Các script PowerShell điều khiển chạy từ host Windows (ví dụ: `scripts\e2e.ps1`, `scripts\gate.ps1`). |
+| **UI Prototypes** | `C:\OpenRoom\docs\ui\prototype\` | 4 file HTML giao diện mẫu chuẩn: `1_welcome_portal.html`, `2_room_dashboard_qr.html`, `3_prejoin_lobby.html`, `4_meeting_room.html`. |
+| **Cấu hình định danh** | `C:\OpenRoom\IDENTITY.toml` | Nơi tập trung duy nhất quản lý tên sản phẩm ("OpenRoom"), prefix crate (`openroom-*`), và metadata. |
+| **Môi trường chạy chính** | **WSL2 (Ubuntu Linux)** | Toàn bộ lệnh build, clippy, test, và openroomd daemon chạy trong WSL2 để tránh xung đột bảo mật Windows. |
+| **Entry Point Script** | `C:\OpenRoom\scripts\*.ps1` | Các script PowerShell điều khiển chạy từ host Windows (ví dụ: `scripts\e2e.ps1`, `scripts\gate.ps1`). |
 
 ---
 
@@ -24,11 +26,11 @@
    - Chỉ tái hiện lại **chức năng** của Zoom.
    - **Tuyệt đối cấm**: Không sử dụng logo, asset, chuỗi bản quyền, biểu tượng thương hiệu của Zoom; không sao chép code decompile từ APK; không cố gắng tương thích giao thức độc quyền của Zoom.
    - Sử dụng bộ icon riêng (`web/src/icons.ts` - 24×24 SVG stroke set) và nhận diện thương hiệu trung tính.
-2. **Quản lý tên sản phẩm ("Zoom Rust")**:
-   - Tên thương mại tạm thời là "Zoom Rust" (tên nội bộ ZoomRS).
+2. **Quản lý tên sản phẩm ("OpenRoom")**:
+   - Tên thương mại tạm thời là "OpenRoom" (tên nội bộ OpenRoom).
    - Tên sản phẩm, nhãn hiển thị và package identifier bắt buộc phải khai báo tập trung tại `IDENTITY.toml` và các file cấu hình tương ứng, tuyệt đối không rải rác hardcode trong code để dễ đổi tên khi public.
 3. **Vệ sinh Repo & Bảo mật Git**:
-   - Thư mục `Zoom-APK/`, các file binary `.apk`, `.dex`, `.so`, file khóa `.pem`, `.key`, và `zoomd.toml` thật có thông tin nhạy cảm bắt buộc nằm trong `.gitignore`.
+   - Thư mục `Zoom-APK/`, các file binary `.apk`, `.dex`, `.so`, file khóa `.pem`, `.key`, và `openroomd.toml` thật có thông tin nhạy cảm bắt buộc nằm trong `.gitignore`.
    - Trước mỗi lần commit hoặc push: chạy kiểm tra `git ls-files` và quét pattern nhạy cảm (`sensitive-pattern scan`). Tuyệt đối không tự ý viết lại lịch sử git (`force push` / `rewrite history`).
 
 ---
@@ -36,7 +38,7 @@
 ## 3. MÔI TRƯỜNG THỰC THI & RÀNG BUỘC WINDOWS (CRITICAL INVARIANTS)
 
 1. **Smart App Control (SAC) trên Windows 11**:
-   - **CẬP NHẬT 2026-11-25**: SAC đã **TẮT** trên máy Windows này (người dùng tự thực hiện). Binary `.exe` native build tại chỗ, chưa ký, **không còn bị SAC chặn** — đây là điều kiện để bring-up `zoom-desktop.exe`.
+   - **CẬP NHẬT 2026-11-25**: SAC đã **TẮT** trên máy Windows này (người dùng tự thực hiện). Binary `.exe` native build tại chỗ, chưa ký, **không còn bị SAC chặn** — đây là điều kiện để bring-up `openroom-desktop.exe`.
    - Lịch sử: SAC từng chặn thực thi binary `.exe` mới build chưa có chữ ký số uy tín (Event ID 4551).
    - **Quy tắc bất biến (vẫn giữ)**: KHÔNG BAO GIỜ tự đề xuất hoặc tìm cách tắt SAC trên máy người dùng. Lần tắt này do người dùng thực hiện và ra lệnh ghi lại; tắt SAC không bật lại được nếu không cài lại Windows.
 2. **Môi trường Build & Test: WSL2**:
@@ -54,12 +56,12 @@
 ## 4. KIẾN TRÚC HỆ THỐNG & SFU MEDIA PLANE
 
 ### 4.1. Phân tầng Workspace Crate (ADR-0011)
-- `zoom-domain`: Thực thể nghiệp vụ thuần túy (User, Room, Entitlements, Roles, MuteMode). Không I/O, không network, không hardcode bất kỳ con số giới hạn nào.
-- `zoom-app`: Xử lý nghiệp vụ ứng dụng: Argon2id hashing, quản lý phòng, hub fan-out sự kiện không nghẽn, kiểm tra quyền hạn server-side cho mọi thao tác của Host.
-- `zoom-http`: Adapter giao tiếp mạng: HTTP API, WebSocket signaling qua Axum, trao đổi SDP, phục vụ web static asset kèm bộ lọc chống tấn công Path Traversal.
-- `zoom-proto`: Hợp đồng wire dùng chung — mọi body REST và message WebSocket, chỉ phụ thuộc `serde` + `serde_json`. Server và cả hai client đọc cùng một định nghĩa, nên một field đổi tên là lỗi biên dịch chứ không phải lỗi im lặng (ADR-0023).
-- `zoomd`: Binary daemon thực thi chính, khởi tạo qua cấu hình `zoomd.toml`.
-- `zoom-client-core` / `zoom-client-media` / `zoom-desktop`: Client desktop Rust (iced, không web runtime) chạy song song với client web, không thay thế. Ở M0 mới có nền móng — state machine join, frame I420, trait capture/playback, cửa sổ + token thiết kế; đồ thị phụ thuộc giữa các crate được **test cưỡng chế**, không chỉ ghi trong tài liệu (ADR-0023).
+- `openroom-domain`: Thực thể nghiệp vụ thuần túy (User, Room, Entitlements, Roles, MuteMode). Không I/O, không network, không hardcode bất kỳ con số giới hạn nào.
+- `openroom-app`: Xử lý nghiệp vụ ứng dụng: Argon2id hashing, quản lý phòng, hub fan-out sự kiện không nghẽn, kiểm tra quyền hạn server-side cho mọi thao tác của Host.
+- `openroom-http`: Adapter giao tiếp mạng: HTTP API, WebSocket signaling qua Axum, trao đổi SDP, phục vụ web static asset kèm bộ lọc chống tấn công Path Traversal.
+- `openroom-proto`: Hợp đồng wire dùng chung — mọi body REST và message WebSocket, chỉ phụ thuộc `serde` + `serde_json`. Server và cả hai client đọc cùng một định nghĩa, nên một field đổi tên là lỗi biên dịch chứ không phải lỗi im lặng (ADR-0023).
+- `openroomd`: Binary daemon thực thi chính, khởi tạo qua cấu hình `openroomd.toml`.
+- `openroom-client-core` / `openroom-client-media` / `openroom-desktop`: Client desktop Rust (iced, không web runtime) chạy song song với client web, không thay thế. Ở M0 mới có nền móng — state machine join, frame I420, trait capture/playback, cửa sổ + token thiết kế; đồ thị phụ thuộc giữa các crate được **test cưỡng chế**, không chỉ ghi trong tài liệu (ADR-0023).
 - `web/`: Toàn bộ mã nguồn giao diện người dùng.
 
 ### 4.2. SFU Media Plane (WebRTC)
@@ -105,7 +107,7 @@
 4. **Tách biệt Danh tính Công khai và Token Bí mật (Security Invariant)**:
    - **Mã định danh công khai (`public_id`)**: Ngẫu nhiên, hiển thị trong danh sách người tham gia, là đích nhắm của các thao tác Host (mute, kick, transfer).
    - **Token bí mật (`secret_token`)**: Chuỗi ngẫu nhiên 128-bit, lưu trong `sessionStorage` của client. Server chỉ lưu SHA-256 hash của token trong bộ nhớ/snapshot.
-   - Truyền token qua WebSocket: Client gửi header `Sec-WebSocket-Protocol: ["zr.v1", "zr.auth.<token>"]`. Server chỉ chọn phản hồi `zr.v1` để đảm bảo token không bao giờ bị phản hồi ngược lại. Không bao giờ ghi token vào log.
+   - Truyền token qua WebSocket: Client gửi header `Sec-WebSocket-Protocol: ["or.v1", "or.auth.<token>"]`. Server chỉ chọn phản hồi `or.v1` để đảm bảo token không bao giờ bị phản hồi ngược lại. Không bao giờ ghi token vào log.
 5. **Mã QR và Link tham gia**:
    - Link mời chứa ID và mật khẩu trong **URL FRAGMENT (`#join=...`)**, tuyệt đối không đặt trong Query String (`?pwd=...`).
    - Client đọc fragment, giải mã thông tin và gọi ngay `history.replaceState` để xóa sạch fragment khỏi thanh địa chỉ trình duyệt, đảm bảo mật khẩu không lọt vào server log hay browser history.
@@ -115,7 +117,7 @@
 
 ## 6. ĐẶC TẢ GIAO DIỆN & TRUNG THỰC HÌNH ẢNH (UI PARITY SPEC)
 
-Bốn file HTML trong `docs/ui/prototype/` là **ĐẶC TẢ HÌNH ẢNH CHUẨN** (Visual Specification) của Zoom Rust:
+Bốn file HTML trong `docs/ui/prototype/` là **ĐẶC TẢ HÌNH ẢNH CHUẨN** (Visual Specification) của OpenRoom:
 
 1. **Danh mục 4 Màn hình chính**:
    - `1_welcome_portal.html`: Cổng chào (Tạo phòng họp / Vào phòng họp).
@@ -142,7 +144,7 @@ Bốn file HTML trong `docs/ui/prototype/` là **ĐẶC TẢ HÌNH ẢNH CHUẨN
 ## 7. CƠ CHẾ ĐIỀU HÀNH PHÒNG HỌP & BẢO MẬT (MODERATION & CONTROL)
 
 1. **Phân quyền Host & Co-host**:
-   - Kiểm tra quyền hạn nghiêm ngặt ở phía Server (`zoom-app`) cho mọi hành động: Tắt tiếng (Mute), Mời ra khỏi phòng (Remove/Kick), Khóa phòng (Lock Room), Chuyển Host (Transfer Host).
+   - Kiểm tra quyền hạn nghiêm ngặt ở phía Server (`openroom-app`) cho mọi hành động: Tắt tiếng (Mute), Mời ra khỏi phòng (Remove/Kick), Khóa phòng (Lock Room), Chuyển Host (Transfer Host).
 2. **Chế độ Mute theo Phòng (`mute_mode` - ADR-0018)**:
    - `allow` (Mặc định): Thành viên bị Host tắt tiếng vẫn có thể tự bật mic lại (giống Zoom tiêu chuẩn).
    - `strict` (Nghiêm ngặt): Thành viên bị Host tắt tiếng sẽ bị vô hiệu hóa nút mic kèm giải thích rõ, không thể tự bật lại cho đến khi rời phòng và vào lại.
@@ -152,7 +154,7 @@ Bốn file HTML trong `docs/ui/prototype/` là **ĐẶC TẢ HÌNH ẢNH CHUẨN
    - Phiên media SFU bị hủy lập tức, socket bị ngắt kết nối.
    - Không thể kết nối lại vào phòng bằng cùng token đó kể cả sau khi server khởi động lại. Trong chế độ ẩn danh, xóa `sessionStorage` cho phép vào lại như khách mới; biện pháp ngăn chặn triệt để là Host khóa phòng hoặc đổi mật khẩu.
 4. **Bảo vệ Cấu hình Test Clock**:
-   - Biến môi trường dịch chuyển đồng hồ `ZOOMD_TEST_CLOCK=1` (dùng cho test bộ đếm 30h) bắt buộc phải kiểm tra và in cảnh báo lớn khi chạy. Cấu hình production tuyệt đối không cho phép kích hoạt.
+   - Biến môi trường dịch chuyển đồng hồ `OPENROOMD_TEST_CLOCK=1` (dùng cho test bộ đếm 30h) bắt buộc phải kiểm tra và in cảnh báo lớn khi chạy. Cấu hình production tuyệt đối không cho phép kích hoạt.
 
 ---
 
@@ -198,7 +200,7 @@ Mọi Agent khi thực hiện công việc trên repo này **BẮT BUỘC** ph�
    - Chạy bộ kiểm thử so sánh độ đồng nhất `npm run parity` và xuất kết quả ảnh so sánh vào `docs/ui/parity/`.
 2. **Cập nhật Cấu hình Capacity & Thời lượng** — **ĐÃ XONG** (ADR-0015/0020):
    - Cấu hình mặc định: phòng họp 20 người, thời lượng không giới hạn (`duration = 0`).
-   - Gói lớn 100 người / 30 giờ (108000 s) vẫn được cấu hình và kiểm thử (zoomd.toml.example, unit test trong `crates/zoomd/src/main.rs`).
+   - Gói lớn 100 người / 30 giờ (108000 s) vẫn được cấu hình và kiểm thử (openroomd.toml.example, unit test trong `crates/openroomd/src/main.rs`).
 3. **Thực thi Load Test trên SFU đơn luồng** — **ĐÃ XONG** (spike S6):
    - 20 client tổng hợp, mỗi client nhận 19 stream theo layer policy: 0.24 core media thread, 144.6 Mbps, 31.7k pps, 0 mất gói; soak 30 phút ở 0.232 core phẳng, RSS 345 -> 349 MB.
    - Các mốc 30/40/60 người: 0.59 / 0.99 / 1.00 core; trần ~100k pps ở 40 người; 60 người rớt phiên.

@@ -1,7 +1,7 @@
 # ADR-0028 — Throttling drops whole GOPs, not every other frame
 
 **Status:** accepted (2026-11-20), implemented the same day in
-`crates/zoom-client-media/src/policy.rs` (`DecodeAction::decode` +
+`crates/openroom-client-media/src/policy.rs` (`DecodeAction::decode` +
 `DecodeState`) and `.../src/pipeline.rs` (one `DecodeState` per slot). The
 property is pinned by three unit tests in `policy.rs`, a deterministic 40-stream
 integration test (`tests/throttle.rs`), and a live run forced into `Throttle` at
@@ -14,7 +14,7 @@ result in [`../perf/desktop-budgets.md`](../perf/desktop-budgets.md#the-governor
 
 ## Context
 
-`zoom-client-media::policy` degrades a stream in three steps: `Full`, `Throttle`,
+`openroom-client-media::policy` degrades a stream in three steps: `Full`, `Throttle`,
 `Skip`. `Throttle` is the middle one, and its whole job is to halve a stream's
 decode work without tearing it.
 
@@ -88,7 +88,7 @@ on a gap; `DecodeState` deliberately knows nothing about it.
 
 ## Verification
 
-`cargo test -p zoom-client-media` and `cargo fmt --check`, green. Three unit tests
+`cargo test -p openroom-client-media` and `cargo fmt --check`, green. Three unit tests
 own the *schedule*:
 
 - `throttle_decodes_whole_gops_alternately` — four GOPs of four units each decode
@@ -109,7 +109,7 @@ break. It is proved twice:
   30 fps). The same file runs the unit-alternating scheme over the same clip and
   asserts it **does** tear, so the control shows the clip has a chain to break.
 - **Live, forced into `Throttle`:** the governor is pinned at level 2 with
-  `ZR_GOVERNOR_PIN=2` — a measurement knob on the media thread that the product
+  `OPENROOM_GOVERNOR_PIN=2` — a measurement knob on the media thread that the product
   never sets — so a host whose own load never reaches `Throttle` can hold it. A
   40-publisher, 60 s run reads **video 35 981 units / 35 981 frames / 0 errors,
   0 keyframe requests, 0 gaps** (`docs/perf/raw/desktop-budget-throttle-2026-11-20T22-49-55.json`,

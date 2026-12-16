@@ -4,10 +4,10 @@ import { defineConfig } from "@playwright/test";
 // Separate from the functional suite because it measures, it does not drive
 // media, and it writes docs/ui/parity/ rather than asserting behaviour.
 //
-// Run through `scripts/e2e.ps1 -Parity`: it starts the zoomd the shell needs and
-// sets ZR_BASE_URL. `npm run parity` alone expects a server already on :8080.
+// Run through `scripts/e2e.ps1 -Parity`: it starts the openroomd the shell needs and
+// sets OPENROOM_BASE_URL. `npm run parity` alone expects a server already on :8080.
 
-const baseURL = process.env.ZR_BASE_URL ?? "http://localhost:8080";
+const baseURL = process.env.OPENROOM_BASE_URL ?? "http://localhost:8080";
 
 export default defineConfig({
   testDir: "./e2e/parity",

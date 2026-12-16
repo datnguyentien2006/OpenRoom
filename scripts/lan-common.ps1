@@ -6,7 +6,7 @@
 # revert removes exactly what setup created. Nothing here is elevated and
 # nothing here writes anything.
 
-$LanRulePrefix = "ZoomRS-LAN"
+$LanRulePrefix = "OpenRoom-LAN"
 
 # The interface that carries the default route: the one a phone on the LAN would
 # have to reach. Detected at run time, never hardcoded — the hotspot subnet here
@@ -76,7 +76,7 @@ function Test-Elevated {
     return ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# A Windows path as WSL sees it, for a config file zoomd (running in WSL) reads.
+# A Windows path as WSL sees it, for a config file openroomd (running in WSL) reads.
 function ToWslPath([string]$p) {
     $q = $p -replace '\\', '/'
     if ($q -match '^([A-Za-z]):/(.*)$') { $q = "/mnt/" + $Matches[1].ToLower() + "/" + $Matches[2] }

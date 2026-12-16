@@ -9,7 +9,7 @@
 // sessionStorage dies with the tab and is not shared between tabs; localStorage
 // would outlive both and leave a room credential on a borrowed machine. The
 // credential is never put in a URL, a query string or a cookie: it travels to
-// the socket as the `zr.auth.<token>` subprotocol and to the HTTP surface as a
+// the socket as the `or.auth.<token>` subprotocol and to the HTTP surface as a
 // bearer header, both of which stay out of history and `Referer`.
 
 export type Credential = {
@@ -26,8 +26,8 @@ export type Me = { participant_id: string; display_name: string };
 
 export type PendingJoin = { room: string; passcode: string };
 
-const CRED_KEY = "zr.participant";
-const NAME_KEY = "zr.name";
+const CRED_KEY = "or.participant";
+const NAME_KEY = "or.name";
 
 // A tab in a locked-down browser can refuse storage. None of this is worth an
 // exception: without a credential the person joins again, and without a name

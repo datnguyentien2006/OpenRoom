@@ -10,10 +10,10 @@
 <script>
 (function () {
   try {
-    var t = localStorage.getItem("zr.theme") || "system";
+    var t = localStorage.getItem("or.theme") || "system";
     var dark = t === "dark" || (t !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
     document.documentElement.dataset.theme = dark ? "dark" : "light";
-    var l = localStorage.getItem("zr.lang");
+    var l = localStorage.getItem("or.lang");
     if (l === "en" || l === "vi") document.documentElement.lang = l;
   } catch (e) {}
 })();

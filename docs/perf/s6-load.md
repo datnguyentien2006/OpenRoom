@@ -4,7 +4,7 @@
 the 4-hour soak §4.1, membership churn and two rooms §4.2.
 **Date:** 2026-11-19
 **Code:** `spikes/s6-load/` (throwaway; ~700 lines of Rust, not product code) —
-driving the **product** SFU, `crates/zoom-media`, not a spike copy of it. Every
+driving the **product** SFU, `crates/openroom-media`, not a spike copy of it. Every
 number below comes from a `--release` build of the tree as committed, after the
 fix in §5.4.
 **Environment:** WSL2 Ubuntu 24.04 (kernel 6.18), rustc 1.100.0, release
@@ -19,11 +19,11 @@ Neither answered the question the capacity pivot in the project memory actually
 asks: **at the product's own nominal rates, how many participants does the
 shipped single-thread media plane carry, and where does it start to break?**
 
-This harness drives `zoom_media::sfu::spawn` directly — the same code the daemon
+This harness drives `openroom_media::sfu::spawn` directly — the same code the daemon
 runs — with N synthetic participants:
 
 - each participant publishes **one video m-line carrying two simulcast rids**
-  (`q`, `h` — the names `zoom-media`'s policy selects by) and one audio m-line;
+  (`q`, `h` — the names `openroom-media`'s policy selects by) and one audio m-line;
 - each participant subscribes to **every other participant**, offering one video
   and one audio m-line per wanted publisher, exactly the SDP shape
   `POST /api/rooms/{id}/offer` produces for `kind: "sub"`;
@@ -49,7 +49,7 @@ Opus packets — valid RTP payload formats, not decodable pictures.
 | audio | 50 pps, 80 B | Opus payload shape (20 ms cadence), RTP payload only |
 | keyframes | IDR every 2 s, and immediately on a PLI from the SFU | the encoder answers the SFU |
 
-The two rates are `zoom_media::sfu::Config`'s own `low_bps` / `high_bps`
+The two rates are `openroom_media::sfu::Config`'s own `low_bps` / `high_bps`
 defaults. At the shipped defaults (`top_h = 6`) a 20-participant subscriber is
 served **6 `h` + 13 `q` video streams + 19 audio streams = 8.06 Mbps**, which is
 the number in the product's gallery spec.
@@ -223,7 +223,7 @@ approaching 60.
 ### 3.2 Why 40 loses 20 % and 60 collapses
 
 The loss is not bandwidth and not packet loss — it is the **wait-for-keyframe
-gate under worst-case churn**. `zoom-media` reshuffles its ranking every
+gate under worst-case churn**. `openroom-media` reshuffles its ranking every
 `rank_period = 5 s` (deliberately worst-case: a real product ranks by who is
 speaking), and every reshuffle that changes a route's layer makes the route
 wait for a keyframe before forwarding again. Over 60 s the median subscriber saw
@@ -394,7 +394,7 @@ matters, and it is flat.
 clients for a 40-leg roster throughout: 22 more than the room has seats. These
 are legs whose owner has disconnected but whose session is not yet reaped — the
 SFU removes a client only when `rtc.is_alive()` goes false (`reap` in
-`crates/zoom-media/src/sfu.rs`), and with 43–44 closes a minute that surplus
+`crates/openroom-media/src/sfu.rs`), and with 43–44 closes a minute that surplus
 implies a close-to-reap lag of **≈30 s** (inferred from the two rates). It is
 bounded, never counted as a stale route, and gone within 1.5 s of the stop.
 
@@ -506,7 +506,7 @@ bigger box.
    and the session continues; everything else (ICE, DTLS, SRTP) still
    disconnects. Regression test:
    `a_malformed_video_payload_costs_one_frame_not_the_session` in
-   `crates/zoom-media/tests/enforcement.rs` — it fails on the old behaviour
+   `crates/openroom-media/tests/enforcement.rs` — it fails on the old behaviour
    (`parse_errors = 0`, then `publishers = 0`) and passes now.
 5. **Surviving a bad frame is not surviving a client that only sends bad
    frames.** Dropping each corrupt access unit protects the room from one bad
@@ -649,26 +649,26 @@ bigger box.
 ## 7. Reproducing it
 
 ```bash
-# in WSL2, from /mnt/c/Zoom-Rust/spikes/s6-load
-CARGO_TARGET_DIR=$HOME/zoomrs-target cargo build --release
+# in WSL2, from /mnt/c/<checkout>/spikes/s6-load
+CARGO_TARGET_DIR=$HOME/openroom-target cargo build --release
 
 # the sweep (three 60 s runs per point; JSON lands in ~/s6-runs)
 for n in 20 30 40 60; do
   for r in 1 2 3; do
-    $HOME/zoomrs-target/release/s6-load --peers $n --seconds 60 --out ~/s6-runs/$n-$r.json
+    $HOME/openroom-target/release/s6-load --peers $n --seconds 60 --out ~/s6-runs/$n-$r.json
   done
 done
 
 # the separated control: SFU on CPU 0, generator on 1-15 (refuses overlap)
 for n in 20 30; do
   for r in 1 2 3; do
-    $HOME/zoomrs-target/release/s6-load --peers $n --seconds 60 \
+    $HOME/openroom-target/release/s6-load --peers $n --seconds 60 \
       --sfu-cpu 0 --gen-cpus 1-15 --out ~/s6-runs/pin-$n-$r.json
   done
 done
 
 # the soak (30 minutes at the shipped default size)
-$HOME/zoomrs-target/release/s6-load --peers 20 --seconds 1800 --out ~/s6-runs/soak-20.json
+$HOME/openroom-target/release/s6-load --peers 20 --seconds 1800 --out ~/s6-runs/soak-20.json
 ```
 
 Every number in §2–§4 is a field of those JSON files — §2 and §3 report the

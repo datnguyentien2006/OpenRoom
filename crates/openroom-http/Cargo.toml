@@ -1,0 +1,25 @@
+[package]
+name = "openroom-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+openroom-app = { workspace = true }
+openroom-domain = { workspace = true }
+openroom-media = { workspace = true }
+openroom-proto = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+futures-util = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Real HTTP + WS clients for the integration tests: the gate is a live
+# server, not a `oneshot` into the router.
+reqwest = { version = "0.12", default-features = false, features = ["cookies", "json"] }
+tokio-tungstenite = "0.28"
+futures-util = "0.3"

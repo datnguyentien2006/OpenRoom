@@ -27,17 +27,17 @@ __pycache__/
 # existence. `scripts/gate.ps1` writes it; reports cite the run.
 /docs/perf/gate-latest.txt
 
-# zoomd's local run configuration (advertise IP is machine-specific).
-/zoomd.toml
+# openroomd's local run configuration (advertise IP is machine-specific).
+/openroomd.toml
 # The LAN setup's generated config: the detected LAN IP lives here, never in a
 # committed file (scripts/lan-setup.ps1 writes it).
-/zoomd.local.toml
+/openroomd.local.toml
 
 # The operator's ear-test recordings: raw captures and WAVs of the operator's
 # voice. They are calibration evidence, never product, and the voice must never
 # be committed. `scripts/sensitive-scan.ps1` rejects the path and *.wav/*.raw
 # as a second line of defence.
-/zr-ear/
+/openroom-ear/
 
 # Study inputs: the APKs are third-party binaries, ~286 MB, and are evidence,
 # not product. They stay on disk, out of version control.
@@ -48,7 +48,7 @@ __pycache__/
 # It is a run artifact, not a document.
 /docs/ui/parity/run.json
 
-# Project-local OpenCode config for Zoom-Rust sessions: the zr-qa-* QA subagents and the
+# Project-local OpenCode config for OpenRoom sessions: the zr-qa-* QA subagents and the
 # product-independent QA-loop rule. Machine-local, never committed - nothing inside it is
 # part of the product.
 /.opencode/
@@ -60,7 +60,7 @@ __pycache__/
 /.opencode/zr-cua-loop/
 
 # The audit and parity harnesses' output when a gate run redirects it here
-# (ZR_UI_OUT): screenshots, captures, parity.md, a11y.md, index.md, the render
+# (OPENROOM_UI_OUT): screenshots, captures, parity.md, a11y.md, index.md, the render
 # table. `-UpdateDocs` (or a deliberate `-Parity -Baseline`) writes the tracked
 # docs/ instead, so a `-Full` receipt's HEAD is the pushed HEAD.
 /.ui-out/

@@ -3,7 +3,7 @@
 // and DOM-write counts. Writes docs/perf/ui-render.md.
 //
 // The synthetic gallery is built through the shell's own tile primitives
-// (`window.__zr.tile`, the same code the meeting renders with) so the number
+// (`window.__or.tile`, the same code the meeting renders with) so the number
 // measures this bundle, not a reimplementation. It reuses the S2b method:
 // write-only-on-change updates, a logical write counter, and per-tick timings.
 
@@ -112,7 +112,7 @@ test("render cost: first paint, meeting (2 tiles), synthetic gallery 2 vs 25", a
   async function synth(nTiles: number, ticks: number): Promise<Sample> {
     return page.evaluate(
       async ({ n, k }: { n: number; k: number }) => {
-        const zr = (window as unknown as { __zr: any }).__zr;
+        const zr = (window as unknown as { __or: any }).__or;
         const root = document.getElementById("tiles") as HTMLElement;
         root.replaceChildren();
 
@@ -211,7 +211,7 @@ test("render cost: first paint, meeting (2 tiles), synthetic gallery 2 vs 25", a
   lines.push("");
   lines.push(
     "A **synthetic gallery** built through the shell's own tile primitives " +
-      "(`window.__zr.tile`): the same workload at 2 and 25 tiles — three tiles change per tick " +
+      "(`window.__or.tile`): the same workload at 2 and 25 tiles — three tiles change per tick " +
       "(flags + label), 300 ticks, write-only-on-change.",
   );
   lines.push("");

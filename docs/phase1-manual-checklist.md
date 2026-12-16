@@ -5,16 +5,16 @@ way to know that a real capture path, a real speaker, and a real second
 participant behave. **Use headphones** — two windows on one machine with open
 speakers will feed back and ruin the audio check.
 
-Everything below runs locally: one `zoomd`, two Chrome windows, one machine.
+Everything below runs locally: one `openroomd`, two Chrome windows, one machine.
 
 ## 0. Start the server
 
 ```powershell
-cd C:\Zoom-Rust
+cd <checkout>   # repo root folder (C:\Zoom-Rust until the Phase-5 rename, then C:\OpenRoom)
 .\scripts\e2e.ps1 -Serve
 ```
 
-It builds the web shell, starts `zoomd` from a generated config (accounts in
+It builds the web shell, starts `openroomd` from a generated config (accounts in
 memory: a restart forgets users), verifies `/healthz`, prints the URL
 (`http://localhost:8080`), and waits. `Ctrl+C` stops it.
 
@@ -92,11 +92,11 @@ With both windows in the room, in window A's DevTools console:
 // picture never moves, which is exactly how the Step 4 manual check failed.
 const room = document.getElementById('room-id').textContent;
 const held = JSON.parse(sessionStorage.getItem('zr.participant') ?? '{}');
-const me = window.__zr.roster().find((p) => p.role === 'host')?.participant_id;
+const me = window.__or.roster().find((p) => p.role === 'host')?.participant_id;
 // The decoded picture, not the tile's CSS box: the wrapper keeps its layout
 // size while `videoWidth`/`videoHeight` follow the layer.
 const size = () =>
-  window.__zr
+  window.__or
     .tiles()
     .filter((t) => t.id.startsWith('tile-remote'))
     .map((t) => `${t.w}x${t.h}`)
@@ -123,7 +123,7 @@ await sw('q');
 Expect the **remote** tile (not your own preview) to drop to roughly a quarter
 width within a second or two and stay there — the layer is pinned, the 5 s rank
 tick must not undo it. Then `to: 'h'` and expect it back at full size. If you
-want the numbers behind it, `await window.__zr.subStats()` shows
+want the numbers behind it, `await window.__or.subStats()` shows
 `frames`/`keyFrames` climbing across the switch.
 
 ## 7. What to report back
@@ -137,7 +137,7 @@ audio both ways (headphones):      echo/artefacts:
 mic/cam toggle propagation:        leave/rejoin:
 passcode + bad-credentials refusals:
 layer switch (optional step 6):    remote tile 1280 -> ___ -> ___
-per window: tiles seen, capture error (if any), `window.__zr.capture()`:
+per window: tiles seen, capture error (if any), `window.__or.capture()`:
 anything that felt wrong:
 ```
 
@@ -145,9 +145,9 @@ For the audio and tile questions, the page exposes the exact numbers — open ea
 window's DevTools console and paste:
 
 ```js
-JSON.stringify(await window.__zr.audioStats(), null, 1)  // inbound-rtp: totalSamplesReceived, totalAudioEnergy, concealedSamples
-JSON.stringify(window.__zr.capture())                    // {error, video, audio} for THIS window
-window.__zr.tiles()                                      // [{id, ready, w, h}] — which tiles this window rendered
+JSON.stringify(await window.__or.audioStats(), null, 1)  // inbound-rtp: totalSamplesReceived, totalAudioEnergy, concealedSamples
+JSON.stringify(window.__or.capture())                    // {error, video, audio} for THIS window
+window.__or.tiles()                                      // [{id, ready, w, h}] — which tiles this window rendered
 ```
 
 `totalSamplesReceived` and `totalAudioEnergy` are the only "I actually heard

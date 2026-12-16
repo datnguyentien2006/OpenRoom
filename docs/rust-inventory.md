@@ -11,15 +11,15 @@ sentence from being written. That sentence is in §6.
 
 | Crate | Role | Rust lines in `src/` | Rust lines in `tests/`+`benches/` | Total |
 |---|---|---:|---:|---:|
-| `zoom-domain` | rooms, seats, identity, display names — no I/O | 2 562 | 0 | 2 562 |
-| `zoom-app` | use-cases, auth, session cookie, ports | 3 279 | 0 | 3 279 |
-| `zoom-media` | str0m SFU: RTP fan-out, seats, RTCP | 1 883 | 712 | 2 595 |
-| `zoom-http` | axum router, API, WebSocket signalling | 1 977 | 1 198 | 3 175 |
-| `zoomd` | the binary: config, TLS, wiring | 535 | 856 | 1 391 |
-| `zoom-proto` | the wire: REST bodies and socket messages, shared with the clients ([ADR-0023](adr/0023-native-desktop-client.md)) | 270 | 143 | 413 |
+| `openroom-domain` | rooms, seats, identity, display names — no I/O | 2 562 | 0 | 2 562 |
+| `openroom-app` | use-cases, auth, session cookie, ports | 3 279 | 0 | 3 279 |
+| `openroom-media` | str0m SFU: RTP fan-out, seats, RTCP | 1 883 | 712 | 2 595 |
+| `openroom-http` | axum router, API, WebSocket signalling | 1 977 | 1 198 | 3 175 |
+| `openroomd` | the binary: config, TLS, wiring | 535 | 856 | 1 391 |
+| `openroom-proto` | the wire: REST bodies and socket messages, shared with the clients ([ADR-0023](adr/0023-native-desktop-client.md)) | 270 | 143 | 413 |
 | **total** | | **10 506** | **2 909** | **13 415** |
 
-28 `.rs` files. `zoom-domain` and `zoom-app` keep their tests in `#[cfg(test)]`
+28 `.rs` files. `openroom-domain` and `openroom-app` keep their tests in `#[cfg(test)]`
 modules inside `src/`, which is why their `tests/` column is zero rather than
 missing.
 
@@ -30,9 +30,9 @@ are measured here so the file stays a measurement rather than a memory.
 
 | Crate | Role | `src/` | `tests/` | Total |
 |---|---|---:|---:|---:|
-| `zoom-client-core` | join state machine, room-ID rules, signalling over injected transports | 658 | 354 | 1 012 |
-| `zoom-client-media` | I420 frame, capture/playback traits, synthetic source | 420 | 0 | 420 |
-| `zoom-desktop` | the iced app: window, theme tokens | 288 | 0 | 288 |
+| `openroom-client-core` | join state machine, room-ID rules, signalling over injected transports | 658 | 354 | 1 012 |
+| `openroom-client-media` | I420 frame, capture/playback traits, synthetic source | 420 | 0 | 420 |
+| `openroom-desktop` | the iced app: window, theme tokens | 288 | 0 | 288 |
 | **total** | | **1 366** | **354** | **1 720** |
 
 12 `.rs` files. The client's screens, grid and media path are M1–M3; these are
@@ -44,11 +44,11 @@ the M0 foundations only.
 manifests:
 
 ```
-crates/zoom-app/Cargo.toml         crates/zoom-client-core/Cargo.toml
-crates/zoom-domain/Cargo.toml      crates/zoom-client-media/Cargo.toml
-crates/zoom-http/Cargo.toml        crates/zoom-desktop/Cargo.toml
-crates/zoom-media/Cargo.toml       crates/zoom-proto/Cargo.toml
-crates/zoomd/Cargo.toml
+crates/openroom-app/Cargo.toml         crates/openroom-client-core/Cargo.toml
+crates/openroom-domain/Cargo.toml      crates/openroom-client-media/Cargo.toml
+crates/openroom-http/Cargo.toml        crates/openroom-desktop/Cargo.toml
+crates/openroom-media/Cargo.toml       crates/openroom-proto/Cargo.toml
+crates/openroomd/Cargo.toml
 ```
 
 No C, no C++, no assembly, no build script of our own. The only thing in a
@@ -64,7 +64,7 @@ reason:
 
 | Package | Version | Why it is in the tree | What it compiles / links |
 |---|---|---|---|
-| `openssl` + `openssl-sys` | 0.10.82 / 0.9.118 | `str0m`'s `openssl` feature: the DTLS-SRTP handshake for WebRTC media | **Links the system OpenSSL**, dynamically — `ldd` on the release `zoomd` shows `libssl.so.3` and `libcrypto.so.3`. Not vendored, not built from source. `openssl-sys`'s `build.rs` runs `cc` only to compile a small feature probe. |
+| `openssl` + `openssl-sys` | 0.10.82 / 0.9.118 | `str0m`'s `openssl` feature: the DTLS-SRTP handshake for WebRTC media | **Links the system OpenSSL**, dynamically — `ldd` on the release `openroomd` shows `libssl.so.3` and `libcrypto.so.3`. Not vendored, not built from source. `openssl-sys`'s `build.rs` runs `cc` only to compile a small feature probe. |
 | `ring` | 0.17.14 | rustls' crypto provider (`axum-server`'s `tls-rustls-ring`) — TLS for the HTTP side | `build.rs` compiles ring's own C and per-arch assembly with `cc`. (OpenH264's C++, below, is the other native code built from source.) |
 | `cc` | 1.x | build-time tool for the two above | Nothing is shipped; it is a compiler driver. |
 | `libc` | 0.2.191 | `tokio`, `socket2` | Bindings only — declares `extern "C"` symbols, compiles no code. |
@@ -78,8 +78,8 @@ Two more appear in `Cargo.lock` but are **not** in the Linux build:
 
 The Track 1A audio path adds a dependency that does **not** join this table:
 `nnnoiseless` 0.5.2 (`license = "BSD-3-Clause"`, from the crate's own metadata),
-the pure-Rust RNNoise port behind the desktop client's `ZR_NS` suppressor
-(`crates/zoom-client-media/src/ns.rs`). It has no `build.rs`, runs no
+the pure-Rust RNNoise port behind the desktop client's `OPENROOM_NS` suppressor
+(`crates/openroom-client-media/src/ns.rs`). It has no `build.rs`, runs no
 `cc`/`bindgen`, and needs no system package. With `default-features = false` —
 which drops the crate's `bin` CLI and its `dasp` resampling helpers — its only
 non-dev dependencies are Rust (`easyfft`, which pulls `rustfft`/`realfft`; the
@@ -90,12 +90,12 @@ why it was chosen over a hand-written gate
 
 The Track 1B audio path adds a second such dependency: `sonora` 0.3.0
 (`license = "BSD-3-Clause"`, from the crate's own `Cargo.toml`), the pure-Rust
-AEC3 port behind the desktop client's `ZR_AEC=aec3`
-(`crates/zoom-client-media/src/aec3.rs`, selected at the app layer in
-`crates/zoom-desktop/src/media.rs`). Like `nnnoiseless` it is pure Rust — **no
+AEC3 port behind the desktop client's `OPENROOM_AEC=aec3`
+(`crates/openroom-client-media/src/aec3.rs`, selected at the app layer in
+`crates/openroom-desktop/src/media.rs`). Like `nnnoiseless` it is pure Rust — **no
 `build.rs`, no `cc`, no `bindgen`, no system package** — and the command
 `cargo tree -e normal -p sonora@0.3.0` measures a 22-crate normal closure. It is
-the shipped default since the Track 1B acceptance (2026-11-27); `ZR_AEC=off`/
+the shipped default since the Track 1B acceptance (2026-11-27); `OPENROOM_AEC=off`/
 `headset-only` opts back to the headset-only `NoCanceller`. The audited `unsafe` picture is below, counted as source lines
 containing the `unsafe` keyword, of which `unsafe fn`, across the closure's
 `src`: `sonora` 18 / 4; `sonora-aec3` 25 / 11; `sonora-agc2` 0 / 0;
@@ -120,7 +120,7 @@ the vendored source and links four **static** archives into the client binary �
 so the client *does* compile and link C++ of its own now (decode in M2, encode in
 M3). It is easy to miss because the name ends in `-sys2`, so a `-sys$` grep does
 not match it; `cargo tree --workspace -e normal -i openh264-sys2` is the check
-(measured: `openh264-sys2` → `openh264` → `zoom-client-media` → `zoom-desktop`).
+(measured: `openh264-sys2` → `openh264` → `openroom-client-media` → `openroom-desktop`).
 Its archive sizes and licence (BSD-2-Clause, Cisco) are in
 [`desktop-rust-inventory.md`](desktop-rust-inventory.md).
 
@@ -144,31 +144,31 @@ included; those are noted below):
 ```
 $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
     echo "$(grep -o 'unsafe' "$f" | wc -l) $f"; done | sort -rn
-95 crates/zoom-client-media/src/codec_mf.rs
-71 crates/zoom-client-media/src/screen_pipewire.rs
-63 crates/zoom-client-media/src/camera_pipewire.rs
-54 crates/zoom-client-media/src/loopback_pipewire.rs
-36 crates/zoom-client-media/src/camera_mf.rs
-33 crates/zoom-client-media/src/screen_wgc.rs
-20 crates/zoom-client-media/src/loopback_win.rs
-19 crates/zoom-client-media/src/codec_vaapi.rs
-14 crates/zoom-client-media/src/camera_v4l.rs
-11 crates/zoom-client-media/src/record.rs
- 9 crates/zoom-client-media/src/screen_dbus.rs
- 8 crates/zoom-client-media/src/device.rs
- 7 crates/zoom-client-media/tests/aec3_no_alloc.rs
- 6 crates/zoom-desktop/src/win_timer.rs
- 4 crates/zoom-client-media/src/ns.rs
- 2 crates/zoom-client-media/tests/record_sigint.rs
- 2 crates/zoom-client-media/examples/capture_diag.rs
- 1 crates/zoom-desktop/src/gpu.rs
- 1 crates/zoom-desktop/src/camera.rs
- 1 crates/zoom-desktop/src/app.rs
- 1 crates/zoom-desktop/src/affinity.rs
- 1 crates/zoom-client-media/src/screen_portal.rs
- 1 crates/zoom-client-media/src/screen_backend.rs
- 1 crates/zoom-client-media/src/camera_supervisor.rs
- 1 crates/zoom-client-media/src/camera_backend.rs
+95 crates/openroom-client-media/src/codec_mf.rs
+71 crates/openroom-client-media/src/screen_pipewire.rs
+63 crates/openroom-client-media/src/camera_pipewire.rs
+54 crates/openroom-client-media/src/loopback_pipewire.rs
+36 crates/openroom-client-media/src/camera_mf.rs
+33 crates/openroom-client-media/src/screen_wgc.rs
+20 crates/openroom-client-media/src/loopback_win.rs
+19 crates/openroom-client-media/src/codec_vaapi.rs
+14 crates/openroom-client-media/src/camera_v4l.rs
+11 crates/openroom-client-media/src/record.rs
+ 9 crates/openroom-client-media/src/screen_dbus.rs
+ 8 crates/openroom-client-media/src/device.rs
+ 7 crates/openroom-client-media/tests/aec3_no_alloc.rs
+ 6 crates/openroom-desktop/src/win_timer.rs
+ 4 crates/openroom-client-media/src/ns.rs
+ 2 crates/openroom-client-media/tests/record_sigint.rs
+ 2 crates/openroom-client-media/examples/capture_diag.rs
+ 1 crates/openroom-desktop/src/gpu.rs
+ 1 crates/openroom-desktop/src/camera.rs
+ 1 crates/openroom-desktop/src/app.rs
+ 1 crates/openroom-desktop/src/affinity.rs
+ 1 crates/openroom-client-media/src/screen_portal.rs
+ 1 crates/openroom-client-media/src/screen_backend.rs
+ 1 crates/openroom-client-media/src/camera_supervisor.rs
+ 1 crates/openroom-client-media/src/camera_backend.rs
 ```
 
 Every file in the tree that contains the keyword is listed above, and no crate
@@ -253,7 +253,7 @@ The `libc`, `ring`,
 `openh264` dependencies use `unsafe` internally, as any FFI must; that is §3, not
 this section.
 
-The Track 1A audio files are the same case. `crates/zoom-client-media/src/ns.rs`
+The Track 1A audio files are the same case. `crates/openroom-client-media/src/ns.rs`
 (the suppressor) and `fade.rs` (the mic-open ramp) are pure Rust over the
 pure-Rust `nnnoiseless` crate and add **no `unsafe` of this repository's own**;
 `send.rs`, which carries the suppressor, gains none either. The dependency is not
@@ -337,8 +337,8 @@ cargo metadata --format-version 1 \
              if "cc" in [d["name"] for d in p.get("dependencies",[]) if d.get("kind")=="build"]])'
 
 # the binaries really link what the table says
-ldd "$HOME/zoomrs-target/release/zoomd" | grep -Ei 'ssl|crypto'
-ldd "$HOME/zoomrs-target/release/zoom-desktop"
+ldd "$HOME/openroom-target/release/openroomd" | grep -Ei 'ssl|crypto'
+ldd "$HOME/openroom-target/release/openroom-desktop"
 
 # wasm crates are target-gated, not built
 cargo tree -e normal -i wasm-bindgen   # -> "nothing to print"

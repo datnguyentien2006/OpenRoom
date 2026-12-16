@@ -3,9 +3,9 @@
 **Status:** accepted and implemented (2026-11-18)
 **Decision owner:** the operator (Phase 2a review, item 2)
 **Related:** ADR-0015 (capacity fixed at creation), ADR-0016 (a seat is the
-membership; "only leaving resets it"), `crates/zoom-domain/src/room.rs`
-(`MuteMode`, `Room::set_media_state`), `crates/zoom-http/src/ws.rs` (the gate
-sync), `crates/zoom-media/tests/enforcement.rs` (the RTP proof),
+membership; "only leaving resets it"), `crates/openroom-domain/src/room.rs`
+(`MuteMode`, `Room::set_media_state`), `crates/openroom-http/src/ws.rs` (the gate
+sync), `crates/openroom-media/tests/enforcement.rs` (the RTP proof),
 `web/src/screens/room.ts` (the control).
 
 **Landed:** the strict release route is `dcee6de` ("the way out of a strict
@@ -96,24 +96,24 @@ decides `""`/`absent` → `Strict` on its own.
 
 | rule | test |
 |---|---|
-| allow is the default (`MuteMode::default`) | `zoom-domain::room::tests::allow_is_the_default_mute_mode` |
-| **create body without `mute_mode` ⇒ allow** | `zoom-http::api::tests::a_create_without_mute_mode_makes_an_allow_room` |
-| allow mode accepts the guest's unmute and clears `host_muted`; the host may mute again | `zoom-domain::room::tests::an_allow_mode_room_accepts_the_participants_own_unmute` |
-| strict still refuses the guest's own claim | `zoom-domain::room::tests::a_host_mute_survives_the_participants_own_media_update` |
-| the mode survives the snapshot | `zoom-domain::room::tests::the_mute_mode_round_trips_through_the_snapshot` |
-| the mode survives a store restart; a store without the field keeps strict | `zoom-app::rooms::tests::the_mute_mode_survives_a_restart_and_legacy_stores_keep_strict` |
-| **stored snapshot without `mute_mode` ⇒ strict** | `zoom-app::rooms::tests::the_mute_mode_survives_a_restart_and_legacy_stores_keep_strict` (second half: a pre-2a JSON document loads as `Strict`) |
-| unknown create body value is 400; the **default** room: mute → guest's own unmute accepted, both windows hear `mic_muted: false` and `host_muted: false`; `state` reports the mode | `zoom-http::tests::smoke::an_allow_mode_room_lets_the_guest_take_their_mic_back` |
-| strict room: fan-out carries `host_muted: true` and the claim cannot clear it; `joined` says `strict` | `zoom-http::tests::smoke::moderation_is_enforced_over_http_and_fans_out` |
-| strict at the media plane: audio not forwarded even though the publisher keeps sending | `zoom-media::tests::enforcement::a_host_muted_publisher_audio_is_dropped_at_the_sfu` |
-| allow at the media plane: releasing the gate after the self-unmute forwards audio again, same session | `zoom-media::tests::enforcement::releasing_the_gate_after_a_self_unmute_forwards_audio_again` |
+| allow is the default (`MuteMode::default`) | `openroom-domain::room::tests::allow_is_the_default_mute_mode` |
+| **create body without `mute_mode` ⇒ allow** | `openroom-http::api::tests::a_create_without_mute_mode_makes_an_allow_room` |
+| allow mode accepts the guest's unmute and clears `host_muted`; the host may mute again | `openroom-domain::room::tests::an_allow_mode_room_accepts_the_participants_own_unmute` |
+| strict still refuses the guest's own claim | `openroom-domain::room::tests::a_host_mute_survives_the_participants_own_media_update` |
+| the mode survives the snapshot | `openroom-domain::room::tests::the_mute_mode_round_trips_through_the_snapshot` |
+| the mode survives a store restart; a store without the field keeps strict | `openroom-app::rooms::tests::the_mute_mode_survives_a_restart_and_legacy_stores_keep_strict` |
+| **stored snapshot without `mute_mode` ⇒ strict** | `openroom-app::rooms::tests::the_mute_mode_survives_a_restart_and_legacy_stores_keep_strict` (second half: a pre-2a JSON document loads as `Strict`) |
+| unknown create body value is 400; the **default** room: mute → guest's own unmute accepted, both windows hear `mic_muted: false` and `host_muted: false`; `state` reports the mode | `openroom-http::tests::smoke::an_allow_mode_room_lets_the_guest_take_their_mic_back` |
+| strict room: fan-out carries `host_muted: true` and the claim cannot clear it; `joined` says `strict` | `openroom-http::tests::smoke::moderation_is_enforced_over_http_and_fans_out` |
+| strict at the media plane: audio not forwarded even though the publisher keeps sending | `openroom-media::tests::enforcement::a_host_muted_publisher_audio_is_dropped_at_the_sfu` |
+| allow at the media plane: releasing the gate after the self-unmute forwards audio again, same session | `openroom-media::tests::enforcement::releasing_the_gate_after_a_self_unmute_forwards_audio_again` |
 | strict UI: the muted guest's control is disabled and reads "Muted by host" | `web/e2e/moderation.spec.ts` — "the host mutes a guest..." (strict room) |
 | allow UI: the default room's muted guest has a live control, his click releases the mute on both windows | `web/e2e/moderation.spec.ts` — "in the default (allow-mode) room..." |
-| the host release route clears only the host flag, leaves the mic down for every window, then accepts the guest's own unmute, and keeps `mute`'s matrix (a guest is refused) | `zoom-http::tests::smoke::a_strict_room_and_the_host_release_route_let_the_guest_speak_again` |
-| the release's domain rule and its permission matrix | `zoom-domain::room::tests::the_host_can_release_a_mute_and_the_permission_matrix_still_applies` |
-| the client leaves the mic down on a host release; only the participant's own unmute opens it | `zoom-client-media::mic::tests::a_host_release_never_opens_a_microphone_the_participant_did_not_open` |
+| the host release route clears only the host flag, leaves the mic down for every window, then accepts the guest's own unmute, and keeps `mute`'s matrix (a guest is refused) | `openroom-http::tests::smoke::a_strict_room_and_the_host_release_route_let_the_guest_speak_again` |
+| the release's domain rule and its permission matrix | `openroom-domain::room::tests::the_host_can_release_a_mute_and_the_permission_matrix_still_applies` |
+| the client leaves the mic down on a host release; only the participant's own unmute opens it | `openroom-client-media::mic::tests::a_host_release_never_opens_a_microphone_the_participant_did_not_open` |
 | strict UI: the row becomes the release (`Allow {name} to speak`), the guest is left muted, and his own unmute is what speaks | `web/e2e/moderation.spec.ts` — "the host releases a mute in a strict room..." |
-| `joined` and the roster carry `mute_mode` / `host_muted` | `zoom-app::hub::tests::messages_serialize_json` |
+| `joined` and the roster carry `mute_mode` / `host_muted` | `openroom-app::hub::tests::messages_serialize_json` |
 
 ## Consequences
 

@@ -1,7 +1,7 @@
 # ADR-0027 — The decode budget is the media thread's CPU
 
 **Status:** accepted (2026-11-20), implemented the same day:
-`zoom-desktop::media` reads `/proc/thread-self/stat`, and the budget probe's
+`openroom-desktop::media` reads `/proc/thread-self/stat`, and the budget probe's
 per-thread split is the evidence. Two 120 s meeting runs before and after are in
 [`../perf/desktop-budgets.md`](../perf/desktop-budgets.md#the-governors-input-is-the-media-thread).
 **Decision owner:** the operator, asked directly on 2026-11-20 after the M2
@@ -14,7 +14,7 @@ is part of the measured thread), and the M2 CPU result in
 
 ## Context
 
-The layer policy (`zoom-client-media::policy`) decides how much of each
+The layer policy (`openroom-client-media::policy`) decides how much of each
 participant's video to decode when the client cannot afford all of it. It has one
 input, `observe(load_cores, dt)`, and one budget, `budget_cores`, set to **1.0**
 by the app. The field's own name in the policy is `load`, and the app's constant
@@ -100,7 +100,7 @@ process's `utime + stime` over the window, and the 0.82-core bar from
   decode policy cannot reduce a rasteriser bill, and pretending otherwise cost
   frames. Total-CPU protection, when it is wanted, belongs to a product decision
   (render less, at 30 fps → 15 fps) rather than to the video layer policy.
-- `zoom-desktop::procstat` is now the single parser for `/proc/*/stat`, shared by
+- `openroom-desktop::procstat` is now the single parser for `/proc/*/stat`, shared by
   the governor and the probe, so the tick rate and the `(comm)` quoting rule are
   stated once.
 - This fixed the governor's **input**, not the throttle's **mechanism**: the

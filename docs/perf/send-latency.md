@@ -6,11 +6,11 @@ names the hop the app owns, and states plainly which part the repository cannot
 reach.
 
 The instrument is `web/e2e/send-latency.spec.ts`, run by
-`scripts\e2e.ps1 -SendLatency` (~78 s, opt-in `ZR_SEND_LATENCY=1`). It publishes
-from the real release `zoom-desktop` through the real WSLg default source — the
+`scripts\e2e.ps1 -SendLatency` (~78 s, opt-in `OPENROOM_SEND_LATENCY=1`). It publishes
+from the real release `openroom-desktop` through the real WSLg default source — the
 same leg the ear round heard — and reads each hop **on the side that owns it**,
-never from a guess. `ZR_CLIENT_OS=native` swaps the WSLg client for the Windows
-`zoom-desktop.exe` (the WASAPI leg the native ear round heard): hop (i) is then the
+never from a guess. `OPENROOM_CLIENT_OS=native` swaps the WSLg client for the Windows
+`openroom-desktop.exe` (the WASAPI leg the native ear round heard): hop (i) is then the
 capture probe's receipt rather than `pactl`, and the process sample reports `n/a`
 because Windows has no `/proc`.
 `docs/perf/raw/windows-native-audio-2026-11-26.txt` §5 uses that branch for the
@@ -21,7 +21,7 @@ because Windows has no `/proc`.
 | (i) Windows mic → WSLg RDP | Windows/WSLg | `pactl list sources`, the `RDPSource` line — the PulseAudio source's own configured latency. The RDP transport above it is not visible from inside WSL. |
 | (ii) cpal capture callback + ring | **this repo** | the client's `audio send` line: `period_frames`/`period_ms` (the granted device period), `dev_delay_ms` plus `dev_delay_p50_ms`/`dev_delay_p95_ms` (the backend's own capture-to-callback gap), `capture_queue_ms_avg/max` (the ring backlog the send path reads) |
 | (iii) Opus framing + encode | **this repo** | the same line: `frame_age_ms_avg/max` (a frame's oldest sample at the moment of the write), `encode_us_avg` |
-| (iv) str0m SFU forwarding | `zoomd` | the once-a-minute `sfu audio residence` line: UDP receive → subscriber send turn (`audio_res_*`, `audio_handoff_*`) |
+| (iv) str0m SFU forwarding | `openroomd` | the once-a-minute `sfu audio residence` line: UDP receive → subscriber send turn (`audio_res_*`, `audio_handoff_*`) |
 | (v) Chrome WebRTC playout | Chrome | the receiver's `inbound-rtp`: `jitterBufferDelay / jitterBufferEmittedCount` |
 
 ## The three receipts
@@ -31,7 +31,7 @@ buffer against the shipped 10 ms period, both on the `6a196a9` build. Column 2 i
 that commit's shipped default. Column 3 is the same shipped default after the L2b
 work. Every number is from its own run; none is derived from another column.
 
-| hop (ms) | legacy, `ZR_CAPTURE_PERIOD_MS=0` (`6a196a9`) | `6a196a9` shipped | **after-L2b shipped** |
+| hop (ms) | legacy, `OPENROOM_CAPTURE_PERIOD_MS=0` (`6a196a9`) | `6a196a9` shipped | **after-L2b shipped** |
 |---|---:|---:|---:|
 | (i) WSLg source configured latency | 10.0 | 10.0 | 10.0 |
 | (ii) backend capture-to-callback delay | 27.3 (mean) | 23.3 (mean) | **31.5 p50 / 88.2 p95** |
@@ -83,13 +83,13 @@ moves run to run, so the target figure is the distribution, not the best one.
 ## L2c: the PulseAudio audit, the audio-first loop, and the 10 ms benchmark
 
 After L2b the operator's ear still heard the native path ~300–400 ms slower than
-a same-machine **Chrome-to-Chrome** control (Chrome tab 1 → `zoomd` → Chrome tab
+a same-machine **Chrome-to-Chrome** control (Chrome tab 1 → `openroomd` → Chrome tab
 2, which never touches WSLg's microphone and lands at ~200–300 ms). That isolates
 the extra time to the WSLg/native capture leg, so L2c audited that leg directly.
 
 ### The PulseAudio audit (no `sudo`, no system edits)
 
-With the real `zoom-desktop` capturing through cpal, `pactl list source-outputs`
+With the real `openroom-desktop` capturing through cpal, `pactl list source-outputs`
 and a direct `parec` were compared on the same `RDPSource`:
 
 | reader | granted `Buffer Latency` | granted `Source Latency` |
@@ -119,7 +119,7 @@ structural delay source; it does not fix the burst.
 
 ### The 20 ms vs 10 ms benchmark (the framing lever)
 
-`ZR_OPUS_FRAME_MS=10` sends 10 ms frames. It halves the framing hop but Chrome's
+`OPENROOM_OPUS_FRAME_MS=10` sends 10 ms frames. It halves the framing hop but Chrome's
 playout buffer reacts badly to the doubled, tightly-spaced packet rate:
 
 | hop (ms) | `2f42cc7` (L2b) | after-L2c, 20 ms | after-L2c, 10 ms (run 1 / run 2) |
@@ -146,7 +146,7 @@ not by the send path.
 10 ms takes ~10 ms off hop (iii) and moves `rtp_dropped`/`capture_overrun` by
 nothing — but Chrome's adaptive buffer grew from ~26 ms to 153 ms and then 248 ms
 across two runs. The net is **worse**, reproducibly, so **20 ms stays the default
-and 10 ms stays an opt-in knob** (`ZR_OPUS_FRAME_MS=10`), not a shipped change.
+and 10 ms stays an opt-in knob** (`OPENROOM_OPUS_FRAME_MS=10`), not a shipped change.
 
 The `dev_delay` (hop ii) is the least stable number in every run: across L2b and
 the three L2c runs its **p50 spans 29–58 ms and its p95 spans 87–111 ms**, because
@@ -196,7 +196,7 @@ contradiction.
 ### Under video load (Step 4)
 
 The Step 4 question is not "how fast is video" but "does video make audio worse".
-One run with `ZR_CAMERA=synthetic`, so the client publishes both simulcast layers
+One run with `OPENROOM_CAMERA=synthetic`, so the client publishes both simulcast layers
 and the microphone at once (`-SendLatency`, label `under-video`):
 
 | quantity | value |
@@ -239,7 +239,7 @@ open-time snapshot.
 
 Raw: `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt`.
 
-**The defect-1 before/after pair (`ZR_CAMERA=synthetic`).** The Step 4 manual
+**The defect-1 before/after pair (`OPENROOM_CAMERA=synthetic`).** The Step 4 manual
 check saw the unbounded video drain double `capture_queue_ms_max` (33 → 66 ms)
 with audible crackle; the drain is now capped at two access units per pass, and
 the deterministic proof of that bound is the unit test
@@ -265,7 +265,7 @@ binary, so the pair proves **no regression under video**, not the fix;
 
 The directive asked for the `PULSE_LATENCY_MSEC` before/after and its
 overrun/crackle threshold. It was measured with the device probe
-(`crates/zoom-client-media/examples/audio_device.rs capture 8`), two reps of an
+(`crates/openroom-client-media/examples/audio_device.rs capture 8`), two reps of an
 8 s window per setting, and the honest answer is that **it is not a capture lever
 on this host**: the ALSA `pulse` plugin grants the same 320-frame (6.7 ms) period
 at every requested latency, and the delay distribution does not move.
@@ -285,7 +285,7 @@ not survive repetition: six-second *means* of identical configurations came out
 burstiness — so a mean is not a number to quote, which is why the client now
 reports p50/p95 as well.
 
-What *is* deterministic is the period: `ZR_CAPTURE_PERIOD_MS=0`
+What *is* deterministic is the period: `OPENROOM_CAPTURE_PERIOD_MS=0`
 (`BufferSize::Default`) grants 512 frames / 10.7 ms; 10 ms grants 320 / 6.7; 5 ms
 grants 160 / 3.3. The 10 ms default is kept because 5 ms buys no measurable delay
 (the same noise band) and leaves the ring a pump shallower.
@@ -331,7 +331,7 @@ does not:
 - **Works — cpal's callback timestamp.** `cpal::InputCallbackInfo::timestamp()`
   gives a `StreamInstant` pair (`capture`, `callback`); `callback − capture` is the
   backend's own capture-to-callback gap, per callback. It is implemented in
-  `crates/zoom-client-media/src/device.rs` and exposed three ways:
+  `crates/openroom-client-media/src/device.rs` and exposed three ways:
   `capture_delay_us_avg` (the mean), and `capture_delay_us_pct(0.50/0.95)` over a
   bounded 4096-sample window. On this host the mean swings 23–68 ms between
   identical 8 s runs, so **F2 should align to the p50, not the mean**: the
@@ -347,21 +347,21 @@ does not:
 
 ```powershell
 # L2b baseline (config A/B): legacy BufferSize::Default vs the shipped 10 ms period
-$env:ZR_SEND_LATENCY_LABEL='legacy'; $env:ZR_CAPTURE_PERIOD_MS='0'
+$env:OPENROOM_SEND_LATENCY_LABEL='legacy'; $env:OPENROOM_CAPTURE_PERIOD_MS='0'
 .\scripts\e2e.ps1 -SendLatency
-Remove-Item Env:\ZR_CAPTURE_PERIOD_MS
+Remove-Item Env:\OPENROOM_CAPTURE_PERIOD_MS
 
 # the shipped 20 ms framing (product default)
-$env:ZR_SEND_LATENCY_LABEL='20ms'
+$env:OPENROOM_SEND_LATENCY_LABEL='20ms'
 .\scripts\e2e.ps1 -SendLatency
 
 # the opt-in 10 ms framing benchmark (not shipped; Chrome buffers far more)
-$env:ZR_SEND_LATENCY_LABEL='10ms'; $env:ZR_OPUS_FRAME_MS='10'
+$env:OPENROOM_SEND_LATENCY_LABEL='10ms'; $env:OPENROOM_OPUS_FRAME_MS='10'
 .\scripts\e2e.ps1 -SendLatency
-Remove-Item Env:\ZR_OPUS_FRAME_MS
+Remove-Item Env:\OPENROOM_OPUS_FRAME_MS
 ```
 
 Each run writes `docs/perf/raw/send-latency-<label>-<stamp>.txt`. The device probe
-is `cargo run -p zoom-client-media --features audio-device --release --example
-audio_device -- capture 8`, and it honours `ZR_CAPTURE_PERIOD_MS` and
+is `cargo run -p openroom-client-media --features audio-device --release --example
+audio_device -- capture 8`, and it honours `OPENROOM_CAPTURE_PERIOD_MS` and
 `PULSE_LATENCY_MSEC` from the environment.

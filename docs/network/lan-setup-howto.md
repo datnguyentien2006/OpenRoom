@@ -1,7 +1,7 @@
 # Phone on the LAN — what to run, what it exposes, how to undo it
 
 This is Option A of [`second-device.md`](second-device.md): WSL **mirrored
-networking**, so a phone on the same network can reach `zoomd` at this
+networking**, so a phone on the same network can reach `openroomd` at this
 machine's own LAN address — HTTPS/WSS on **8443** and the SFU's media on
 **UDP 7000**. `-AllowPlainHttp` adds plain HTTP on **8080** for the Android
 quick path, which is opt-in because it carries the passcode in clear text.
@@ -22,12 +22,12 @@ commands below are the record of what was run and the way to re-run or undo it.
 |---|---|---|
 | `networkingMode=mirrored` | `%USERPROFILE%\.wslconfig`, under `[wsl2]` | WSL stops hiding behind a NAT address and shares the host's LAN address |
 | `hostAddressLoopback=true` | `%USERPROFILE%\.wslconfig`, under `[experimental]` | with mirrored mode, WSL otherwise treats the host's own LAN address as local, so SFU media replies to a browser **on this same PC** loop back inside WSL and ICE never completes (a phone over the real LAN is unaffected) |
-| `ZoomRS-LAN-Tcp-8443` | Windows Defender Firewall **and** Hyper-V firewall | inbound HTTPS/WSS, Private profile, local subnet only |
-| `ZoomRS-LAN-Tcp-8080` | same | inbound plain HTTP, for the Android-Chrome flag path; **opt-in** via `-AllowPlainHttp` |
-| `ZoomRS-LAN-Udp-7000` | same | inbound SFU media |
-| `zoomd.local.toml` | repo root, **git-ignored** | the detected LAN address lives here, never in a committed file |
+| `OpenRoom-LAN-Tcp-8443` | Windows Defender Firewall **and** Hyper-V firewall | inbound HTTPS/WSS, Private profile, local subnet only |
+| `OpenRoom-LAN-Tcp-8080` | same | inbound plain HTTP, for the Android-Chrome flag path; **opt-in** via `-AllowPlainHttp` |
+| `OpenRoom-LAN-Udp-7000` | same | inbound SFU media |
+| `openroomd.local.toml` | repo root, **git-ignored** | the detected LAN address lives here, never in a committed file |
 
-`.wslconfig` is backed up to `.wslconfig.zoomrs-bak-<timestamp>` before it is
+`.wslconfig` is backed up to `.wslconfig.openroom-bak-<timestamp>` before it is
 touched; the path is printed. The script does **not** change the Hyper-V
 inbound default, the trust store, or any certificate.
 
@@ -54,8 +54,8 @@ Run these from the repo root. Steps 1 and 3 need **elevated** PowerShell
 # 4. Apply the networking change. This restarts WSL.
 wsl --shutdown
 
-# 5. Start zoomd with the generated config, from the repo root.
-wsl -d Ubuntu-24.04 -- bash -lc 'cd /mnt/c/Zoom-Rust && ./target/release/zoomd zoomd.local.toml'
+# 5. Start openroomd with the generated config, from the repo root.
+wsl -d Ubuntu-24.04 -- bash -lc 'cd /mnt/c/<checkout> && ./target/release/openroomd openroomd.local.toml'
 ```
 
 In another PowerShell window, without elevation:
@@ -86,9 +86,9 @@ open the invitation link or scan the QR on the share screen.
 wsl --shutdown
 ```
 
-`lan-revert.ps1` removes exactly the rules whose name starts with `ZoomRS-LAN`
+`lan-revert.ps1` removes exactly the rules whose name starts with `OpenRoom-LAN`
 from both firewall stores and restores the backup it recorded. It leaves
-`zoomd.local.toml` in place (it is git-ignored); delete it if you no longer want
+`openroomd.local.toml` in place (it is git-ignored); delete it if you no longer want
 it. If setup found the `.wslconfig` keys already present, it made no backup and
 revert leaves your settings alone.
 
@@ -100,11 +100,11 @@ Check in this order — each one explains a real failure mode:
 |---|---|---|
 | Link opens, then "site can't be reached" | guest Wi-Fi / AP isolation | the phone and this PC must be on the **same** subnet; many guest networks block client-to-client traffic |
 | Worked yesterday, not today | DHCP gave this machine a new address | re-run `lan-verify.ps1`; if the address changed, re-run `lan-setup.ps1` and `dev-cert.ps1` (the config and SAN follow the detected address) |
-| HTTPS times out, `lan-verify` says FAILED | a firewall rule did not apply | confirm the network is **Private**; `Get-NetFirewallRule -DisplayName 'ZoomRS-LAN*'` and `Get-NetFirewallHyperVRule -DisplayName 'ZoomRS-LAN*'` should list two each (three with `-AllowPlainHttp`) |
+| HTTPS times out, `lan-verify` says FAILED | a firewall rule did not apply | confirm the network is **Private**; `Get-NetFirewallRule -DisplayName 'OpenRoom-LAN*'` and `Get-NetFirewallHyperVRule -DisplayName 'OpenRoom-LAN*'` should list two each (three with `-AllowPlainHttp`) |
 | Browser warns about the certificate | the leaf's SAN lacks the LAN address | run `.\scripts\dev-cert.ps1` again, then `wsl --shutdown`; `lan-verify.ps1` prints what `/api/mode` advertises |
 | Video but no audio, or the call never connects | UDP 7000 blocked | the UDP rule must exist in **both** firewalls; some networks block UDP entirely |
 | The call never connects in this PC's **own** Chrome, while the phone works | `hostAddressLoopback` missing | SFU media replies to this host's LAN address loop back inside WSL; re-run `lan-setup.ps1` and `wsl --shutdown`. Inside WSL, `ip route get <LAN-IP>` must not answer `local ... dev lo` |
-| `wsl --shutdown` then nothing answers | zoomd not started, or started before the switch | start it again (step 5); check `lan-verify.ps1` |
+| `wsl --shutdown` then nothing answers | openroomd not started, or started before the switch | start it again (step 5); check `lan-verify.ps1` |
 
 ## The phone side
 

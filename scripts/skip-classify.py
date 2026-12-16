@@ -8,7 +8,7 @@ classes:
                anonymous); running its tier is the fix, not editing the spec
   lan-only     the spec needs a LAN origin (`-Lan`); the default venue is
                loopback, so it skips by design
-  env-gated    an opt-in probe that only runs when its ZR_* switch is set
+  env-gated    an opt-in probe that only runs when its OPENROOM_* switch is set
                (audio-latency, clientload, native-interop, native-publish speech)
   venue-missing  anything else: a spec that was supposed to run and did not.
                This is a failure, not a footnote.
@@ -38,7 +38,7 @@ import sys
 # names (scripts/e2e.ps1 -Perf: audio-latency, clientload, native-interop). A
 # spec that *should* run in the tier that invoked it is deliberately not here:
 # `native-publish.spec.ts`'s tone and consent tests run under `-Native`, and
-# their skip reasons carry the `ZR_NATIVE_PUBLISH` switch, so `reason_class`
+# their skip reasons carry the `OPENROOM_NATIVE_PUBLISH` switch, so `reason_class`
 # keeps them benign in the plain/parity/audit steps without a blanket file rule
 # that would also hide a consent test that skipped for the wrong reason.
 BY_FILE = {
@@ -58,7 +58,7 @@ def reason_class(reason: str) -> str:
         return "auth-mode"
     if "lan origin" in low or "not a lan" in low or "-lan" in low:
         return "lan-only"
-    if "opt-in" in low or "needs zr_" in low or "set zr_" in low:
+    if "opt-in" in low or "needs openroom_" in low or "set openroom_" in low:
         return "env-gated"
     return "venue-missing"
 

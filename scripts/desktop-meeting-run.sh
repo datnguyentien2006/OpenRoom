@@ -7,11 +7,11 @@
 # A meeting run is not the synthetic grid: it needs a room with people in it.
 # So this script brings up the whole stack on loopback —
 #
-#   1. `zoomd`, from a generated anonymous config, advertising 127.0.0.1:7000;
+#   1. `openroomd`, from a generated anonymous config, advertising 127.0.0.1:7000;
 #   2. N publishers (`spikes/s6-load` in its `--api-base` mode) replaying real
 #      encoded H.264 (simulcast q+h) and Opus into a room it creates by joining;
-#   3. the desktop client, told to join that room (`ZR_ROOM`) and measure itself
-#      (`ZR_BUDGET_SCREEN=meeting`), which is what writes the probe JSON.
+#   3. the desktop client, told to join that room (`OPENROOM_ROOM`) and measure itself
+#      (`OPENROOM_BUDGET_SCREEN=meeting`), which is what writes the probe JSON.
 #
 # The client is a *receiver* here: it holds a seat, subscribes to every other
 # member, decodes in software (no GPU on this machine) and renders through the
@@ -23,18 +23,18 @@
 set -u
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export CARGO_TARGET_DIR="$HOME/zoomrs-target"
+export CARGO_TARGET_DIR="$HOME/openroom-target"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
-BIN="$CARGO_TARGET_DIR/release/zoom-desktop"
-ZOOMD="$CARGO_TARGET_DIR/release/zoomd"
+BIN="$CARGO_TARGET_DIR/release/openroom-desktop"
+OPENROOMD="$CARGO_TARGET_DIR/release/openroomd"
 LOAD_BIN="$ROOT/spikes/s6-load/target/release/s6-load"
 ASSETS="$ROOT/spikes/s6-load/assets"
-LOG="/tmp/zr-meeting"
+LOG="/tmp/openroom-meeting"
 
 case "${1:-}" in
   build)
     cd "$ROOT" || exit 1
-    cargo build --release -p zoom-desktop -p zoomd || exit 1
+    cargo build --release -p openroom-desktop -p openroomd || exit 1
     # s6-load is its own workspace, so its target dir is its own (the global
     # CARGO_TARGET_DIR would otherwise send the binary somewhere the path below
     # does not look).
@@ -49,7 +49,7 @@ case "${1:-}" in
     peers="${5:-19}"
     window="${6:-120}"
 
-    for f in "$BIN" "$ZOOMD" "$LOAD_BIN"; do
+    for f in "$BIN" "$OPENROOMD" "$LOAD_BIN"; do
       if [ ! -x "$f" ]; then
         echo "desktop-meeting-run: missing $f (run 'build' first)" >&2
         exit 3
@@ -67,10 +67,10 @@ case "${1:-}" in
 
     # A server left behind by an interrupted run keeps the port and answers
     # /healthz, so the next run would measure the wrong process. Stop it first.
-    pkill -f 'zoomrs-target/release/zoomd' >/dev/null 2>&1
+    pkill -f 'openroom-target/release/openroomd' >/dev/null 2>&1
     sleep 0.5
 
-    cfg="$LOG/zoomd.meeting.toml"
+    cfg="$LOG/openroomd.meeting.toml"
     # Anonymous mode, loopback media, rate limits off: this is an instrument
     # config, not a deployment. `advertise` is loopback because every process
     # here is in this WSL instance.
@@ -118,8 +118,8 @@ port = 7000
 TOML
 
     cd "$ROOT" || exit 1
-    "$ZOOMD" "$cfg" > "$LOG/zoomd.log" 2>&1 &
-    zoomd_pid=$!
+    "$OPENROOMD" "$cfg" > "$LOG/openroomd.log" 2>&1 &
+    openroomd_pid=$!
 
     up=0
     for _ in $(seq 1 80); do
@@ -130,9 +130,9 @@ TOML
       sleep 0.25
     done
     if [ "$up" -ne 1 ]; then
-      echo "desktop-meeting-run: zoomd never answered on 8080" >&2
-      tail -20 "$LOG/zoomd.log" >&2
-      kill "$zoomd_pid" 2>/dev/null
+      echo "desktop-meeting-run: openroomd never answered on 8080" >&2
+      tail -20 "$LOG/openroomd.log" >&2
+      kill "$openroomd_pid" 2>/dev/null
       exit 1
     fi
 
@@ -144,7 +144,7 @@ TOML
       *"$room"*) ;;
       *)
         echo "desktop-meeting-run: could not create room $room: $created" >&2
-        kill "$zoomd_pid" 2>/dev/null
+        kill "$openroomd_pid" 2>/dev/null
         exit 1
         ;;
     esac
@@ -175,23 +175,23 @@ TOML
     # bash would not treat it as one. Set only when non-empty, so the default is
     # the product's own Pulse latency.
     env WGPU_BACKEND="${WGPU_BACKEND:-vulkan}" \
-      ZR_SERVER="http://127.0.0.1:8080" ZR_ROOM="$room" ZR_NAME="Probe" \
-      ZR_BUDGET_COMMIT="$commit" ZR_BUDGET_MACHINE="${ZR_BUDGET_MACHINE:-wsl2-lavapipe}" \
-      ZR_BUDGET_PROBE="$probe" ZR_BUDGET_SCREEN="meeting" \
-      ZR_BUDGET_SECONDS="$window" \
+      OPENROOM_SERVER="http://127.0.0.1:8080" OPENROOM_ROOM="$room" OPENROOM_NAME="Probe" \
+      OPENROOM_BUDGET_COMMIT="$commit" OPENROOM_BUDGET_MACHINE="${OPENROOM_BUDGET_MACHINE:-wsl2-lavapipe}" \
+      OPENROOM_BUDGET_PROBE="$probe" OPENROOM_BUDGET_SCREEN="meeting" \
+      OPENROOM_BUDGET_SECONDS="$window" \
       ${PULSE_LATENCY_MSEC:+PULSE_LATENCY_MSEC=$PULSE_LATENCY_MSEC} \
       timeout "$limit" "$BIN" > "$LOG/client.log" 2>&1
     rc=$?
 
     kill "$load_pid" 2>/dev/null
-    kill "$zoomd_pid" 2>/dev/null
+    kill "$openroomd_pid" 2>/dev/null
     wait "$load_pid" 2>/dev/null
-    wait "$zoomd_pid" 2>/dev/null
+    wait "$openroomd_pid" 2>/dev/null
 
     if [ "$rc" -ne 0 ]; then
       echo "desktop-meeting-run: client exited $rc (124 = it never wrote $probe)" >&2
-      echo "--- zoomd tail ---" >&2
-      tail -5 "$LOG/zoomd.log" >&2
+      echo "--- openroomd tail ---" >&2
+      tail -5 "$LOG/openroomd.log" >&2
       echo "--- load tail ---" >&2
       tail -5 "$LOG/load.log" >&2
       echo "--- client tail ---" >&2

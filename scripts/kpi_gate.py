@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hard KPI gate runner (W2-L14): evaluates docs/perf/kpi-thresholds.json
 against measured KPI_METRIC values from the Rust KPI probe binaries
-(crates/zoom-client-media/tests/kpi_gate.rs and the zoom-desktop
+(crates/openroom-client-media/tests/kpi_gate.rs and the openroom-desktop
 kpi_tests module) plus optional release-binary size/stamp checks.
 
 Exit 1 on ANY missing, invalid, or breaching required KPI. Structural
@@ -25,7 +25,7 @@ METRIC_RE = re.compile(r"KPI_METRIC (\{.*\})")
 def cargo_env():
     import os
     env = dict(os.environ)
-    env["ZR_KPI"] = "1"
+    env["OPENROOM_KPI"] = "1"
     return env
 
 
@@ -61,8 +61,8 @@ def collect_from_cargo(profile, platform):
         tgt = []
         feats = []
     jobs = [
-        ("media kpi probes", tool + ["test"] + rel + ["-p", "zoom-client-media", "--test", "kpi_gate"] + feats + tgt + ["--", "--nocapture"]),
-        ("desktop kpi probes", tool + ["test"] + rel + ["-p", "zoom-desktop", "--bin", "zoom-desktop"] + feats + tgt + ["kpi", "--", "--nocapture"]),
+        ("media kpi probes", tool + ["test"] + rel + ["-p", "openroom-client-media", "--test", "kpi_gate"] + feats + tgt + ["--", "--nocapture"]),
+        ("desktop kpi probes", tool + ["test"] + rel + ["-p", "openroom-desktop", "--bin", "openroom-desktop"] + feats + tgt + ["kpi", "--", "--nocapture"]),
     ]
     for label, cmd in jobs:
         out = run_cargo(cmd, label)
@@ -119,8 +119,8 @@ def collect_binaries():
     metrics = {}
     sha = head_sha()
     stamp_ok = 1
-    for name, exe in (("binary_size_zoomd_mb", "zoomd.exe"),
-                      ("binary_size_zoom_desktop_mb", "zoom-desktop.exe")):
+    for name, exe in (("binary_size_openroomd_mb", "openroomd.exe"),
+                      ("binary_size_openroom_desktop_mb", "openroom-desktop.exe")):
         path = ROOT / "target" / "x86_64-pc-windows-msvc" / "release" / exe
         if not path.exists():
             print(f"[kpi] FAIL binary missing: {path}")

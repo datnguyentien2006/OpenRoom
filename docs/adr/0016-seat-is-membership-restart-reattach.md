@@ -3,11 +3,11 @@
 **Status:** accepted (2026-11-18)
 **Decision owner:** the operator (Phase 2a review, item 3)
 **Related:** ADR-0015 (capacity and deadline fixed at creation), ADR-0011
-(where the rule lives: zoom-domain), `crates/zoomd/tests/restart.rs` (the proof).
+(where the rule lives: openroom-domain), `crates/openroomd/tests/restart.rs` (the proof).
 
 ## Context
 
-The restart requirement is real: zoomd runs as one process, and a stop must
+The restart requirement is real: openroomd runs as one process, and a stop must
 not end every meeting it hosted. The room store (deadline, lock, cap, members'
 seats) is persisted and reloaded — but persistence alone was not enough.
 Restoring a room whose members are all *seated* hit a wall in the domain:
@@ -43,10 +43,10 @@ Restoring a room whose members are all *seated* hit a wall in the domain:
 The deadline needed no new mechanism: `[meetings] rooms` already carries it,
 and the restart proof jumps past it with `[meetings] clock_offset_secs`, a
 config-set offset applied to the one clock every deadline read goes through
-(`zoom-http::clock`). It is a test instrument, not a feature, and it is gated
+(`openroom-http::clock`). It is a test instrument, not a feature, and it is gated
 as one: a nonzero offset is refused at start unless the process carries
-`ZOOMD_TEST_CLOCK=1`, and an accepted offset logs a loud warning naming the
-shift. The key is deliberately absent from `zoomd.toml.example`. On the
+`OPENROOMD_TEST_CLOCK=1`, and an accepted offset logs a loud warning naming the
+shift. The key is deliberately absent from `openroomd.toml.example`. On the
 restarted process's first tick, a room whose deadline the downtime outlived
 is ended with reason `expired` — the server's decision, recorded identically
 to a live expiry.
@@ -60,15 +60,15 @@ member-readable role surface.
 
 | rule | test |
 |---|---|
-| stop + restart keeps deadline (byte-identical), lock, roles | `zoomd::tests::restart::a_stop_and_restart_keeps_the_deadline_roles_and_lock` |
+| stop + restart keeps deadline (byte-identical), lock, roles | `openroomd::tests::restart::a_stop_and_restart_keeps_the_deadline_roles_and_lock` |
 | re-attach over real WS hands back the persisted seat | same test (WS phase) |
-| downtime past the deadline ends the room, `ended_by: "expired"` | `zoomd::tests::restart::a_downtime_that_outlives_the_deadline_ends_the_room` |
+| downtime past the deadline ends the room, `ended_by: "expired"` | `openroomd::tests::restart::a_downtime_that_outlives_the_deadline_ends_the_room` |
 | join into an ended room refused at the upgrade | same test (final assertion) |
-| re-attach preserves role / host-mute / media / `joined_at`, no dupe seat | `zoom-domain::room::tests::join_twice_re_attaches_to_the_untouched_seat` |
-| leave then join is a fresh guest seat | `zoom-domain::room::tests::a_re_join_after_leave_is_a_fresh_guest_seat` |
-| a nonzero clock offset is refused without `ZOOMD_TEST_CLOCK=1`, and installed with it | `zoomd::tests::restart::a_nonzero_clock_offset_without_the_test_flag_is_refused`, `zoom-http::clock::tests` |
+| re-attach preserves role / host-mute / media / `joined_at`, no dupe seat | `openroom-domain::room::tests::join_twice_re_attaches_to_the_untouched_seat` |
+| leave then join is a fresh guest seat | `openroom-domain::room::tests::a_re_join_after_leave_is_a_fresh_guest_seat` |
+| a nonzero clock offset is refused without `OPENROOMD_TEST_CLOCK=1`, and installed with it | `openroomd::tests::restart::a_nonzero_clock_offset_without_the_test_flag_is_refused`, `openroom-http::clock::tests` |
 
-Both zoomd tests run the real binary (`CARGO_BIN_EXE_zoomd`) against real
+Both openroomd tests run the real binary (`CARGO_BIN_EXE_openroomd`) against real
 HTTP and WS — no in-process router shortcuts.
 
 ## Consequences

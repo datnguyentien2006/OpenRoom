@@ -2948,6 +2948,139 @@ dependencies = [
 ]
 
 [[package]]
+name = "openroom-app"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "getrandom 0.3.4",
+ "openroom-domain",
+ "openroom-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "openroom-client-core"
+version = "0.1.0"
+dependencies = [
+ "openroom-proto",
+ "serde",
+ "serde_json",
+ "toml",
+ "unicode-general-category",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "openroom-client-media"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "libc",
+ "nnnoiseless",
+ "openh264",
+ "openroom-client-core",
+ "openroom-media",
+ "openroom-proto",
+ "opus-pure",
+ "serde_json",
+ "socket2 0.5.10",
+ "sonora",
+ "str0m",
+ "tracing",
+ "tungstenite 0.28.0",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "openroom-desktop"
+version = "0.1.0"
+dependencies = [
+ "iced",
+ "iced_test",
+ "openroom-client-core",
+ "openroom-client-media",
+ "openroom-proto",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "openroom-domain"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "subtle",
+ "unicode-general-category",
+ "unicode-normalization",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "openroom-http"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "openroom-app",
+ "openroom-domain",
+ "openroom-media",
+ "openroom-proto",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tracing",
+]
+
+[[package]]
+name = "openroom-media"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "socket2 0.5.10",
+ "str0m",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "openroom-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "openroomd"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "axum-server",
+ "futures-util",
+ "openroom-app",
+ "openroom-domain",
+ "openroom-http",
+ "openroom-media",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "openssl"
 version = "0.10.82"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5836,136 +5969,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zoom-app"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "getrandom 0.3.4",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "zoom-domain",
- "zoom-proto",
-]
-
-[[package]]
-name = "zoom-client-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "toml",
- "unicode-general-category",
- "unicode-normalization",
- "zoom-proto",
-]
-
-[[package]]
-name = "zoom-client-media"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "libc",
- "nnnoiseless",
- "openh264",
- "opus-pure",
- "serde_json",
- "socket2 0.5.10",
- "sonora",
- "str0m",
- "tracing",
- "tungstenite 0.28.0",
- "windows 0.62.2",
- "windows-core 0.62.2",
- "windows-sys 0.61.2",
- "zoom-client-core",
- "zoom-media",
- "zoom-proto",
-]
-
-[[package]]
-name = "zoom-desktop"
-version = "0.1.0"
-dependencies = [
- "iced",
- "iced_test",
- "serde_json",
- "tracing",
- "tracing-subscriber",
- "windows-sys 0.61.2",
- "zoom-client-core",
- "zoom-client-media",
- "zoom-proto",
-]
-
-[[package]]
-name = "zoom-domain"
-version = "0.1.0"
-dependencies = [
- "sha2",
- "subtle",
- "unicode-general-category",
- "unicode-normalization",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "zoom-http"
-version = "0.1.0"
-dependencies = [
- "axum",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.28.0",
- "tracing",
- "zoom-app",
- "zoom-domain",
- "zoom-media",
- "zoom-proto",
-]
-
-[[package]]
-name = "zoom-media"
-version = "0.1.0"
-dependencies = [
- "serde",
- "socket2 0.5.10",
- "str0m",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "zoom-proto"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "zoomd"
-version = "0.1.0"
-dependencies = [
- "axum",
- "axum-server",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.28.0",
- "toml",
- "tracing",
- "tracing-subscriber",
- "zoom-app",
- "zoom-domain",
- "zoom-http",
- "zoom-media",
-]

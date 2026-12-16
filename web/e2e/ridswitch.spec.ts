@@ -1,4 +1,4 @@
-﻿// Gate 2 â€” the rid-switch + PLI drill, against the PRODUCT SFU (zoomd).
+﻿// Gate 2 â€” the rid-switch + PLI drill, against the PRODUCT SFU (openroomd).
 //
 // S5 proved the mechanism on the spike. This repeats it through the shipped
 // stack, with the shipped policy (rank tick every 5 s, budget from config):

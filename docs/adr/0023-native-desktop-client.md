@@ -34,49 +34,49 @@ chosen: pure-Rust toolkit, retained-mode-free Elm architecture
 
 ## Decision
 
-**The desktop client is `crates/zoom-desktop`, an iced 0.14.0 application, built
+**The desktop client is `crates/openroom-desktop`, an iced 0.14.0 application, built
 on three new crates whose dependency edges are enforced by a test.**
 
 ```
-zoom-proto        wire types shared by server and clients (serde only)
+openroom-proto        wire types shared by server and clients (serde only)
    ^
-zoom-client-core  signalling, join state machine, reconnect, roster, chat/hand
+openroom-client-core  signalling, join state machine, reconnect, roster, chat/hand
    ^              no UI, no OS APIs, no iced, no window
-zoom-client-media str0m media client; codec/capture/playback TRAITS
+openroom-client-media str0m media client; codec/capture/playback TRAITS
    ^              per-OS adapters behind cfg, behind the traits
-zoom-desktop      iced app: Model-Update-View, theme from docs/ui/design.md
+openroom-desktop      iced app: Model-Update-View, theme from docs/ui/design.md
 ```
 
 Rules the arrows carry:
 
-1. **`zoom-proto` depends on `serde` and `serde_json` and nothing else.** It is
+1. **`openroom-proto` depends on `serde` and `serde_json` and nothing else.** It is
    the wire, not the domain: the server keeps its rules in
-   `zoom-domain`/`zoom-app`, and moving a type here must not move a rule. This
+   `openroom-domain`/`openroom-app`, and moving a type here must not move a rule. This
    is an allow-list in the layering test, not a ban-list, so a new dependency
    here has to be argued for rather than merely not-yet-forbidden.
-2. **`zoom-client-core` has no UI and no OS API.** No `iced`, no `winit`, no
+2. **`openroom-client-core` has no UI and no OS API.** No `iced`, no `winit`, no
    `wgpu`, no window, no clipboard, no filesystem path for credentials. It is
    driven by injected transports (traits) so its tests are ordinary tests.
-3. **`zoom-client-media` depends on `zoom-client-core` only through the wire
+3. **`openroom-client-media` depends on `openroom-client-core` only through the wire
    types**, and holds capture/playback/codec behind traits. OS adapters
    (`cfg(target_os = ...)`) are leaves; the crate builds and tests without a
    camera, a microphone or a display.
-4. **`zoom-desktop` is the only crate allowed to know iced exists.**
+4. **`openroom-desktop` is the only crate allowed to know iced exists.**
 
-**Enforcement:** `crates/zoom-client-core/tests/layering.rs` parses every
+**Enforcement:** `crates/openroom-client-core/tests/layering.rs` parses every
 member's `Cargo.toml`, builds the actual dependency graph and fails on a
 forbidden edge (see the test for the exact matrix). A rule that is only written
 down is a rule that drifts.
 
 Two notes on what the graph says *today*, so the document and the manifests
 agree. The arrows above are what each crate **may** use, not what it must: at M0
-`zoom-client-media` declares no dependency on `zoom-client-core`, because
+`openroom-client-media` declares no dependency on `openroom-client-core`, because
 nothing travels on that edge yet — cargo warns on an unused dependency and the
 gate turns warnings into errors, so each arrow is drawn with the first code that
 crosses it. The wire crate's rule is the one strengthened from "in the diagram"
 to "exactly this": `serde` and `serde_json`, enforced as an allow-list.
 
-**Runtime shape:** no async runtime in the client. `zoom-client-core` is
+**Runtime shape:** no async runtime in the client. `openroom-client-core` is
 blocking (sockets on their own threads), `str0m` is sans-io, and iced already
 owns the main loop. The desktop app talks to the network through channels, so a
 stalled socket cannot stall a frame. This keeps idle RSS and start-up low, and
@@ -119,14 +119,14 @@ The consequence above, that "no `cfg(windows)` code path in this client has been
 compiled", no longer holds. `cargo check --target x86_64-pc-windows-gnu` from
 WSL — with the mingw-w64 linker the earlier note said the image lacked — now
 compiles all four client crates, including the whole iced/wgpu tree in
-`zoom-desktop`. Full result and the one fix it needed:
+`openroom-desktop`. Full result and the one fix it needed:
 [`../perf/m2-closure.md`](../perf/m2-closure.md) §4.
 
 The fix was the crypto provider, and it belongs here because it is a decision,
 not a build flag. It was refused first inside a *dependency's* build script:
 `openssl-sys`, pulled by str0m's `openssl` feature (ADR-0009/0010), tried to
 expand the Linux OpenSSL headers with the mingw compiler and the host has no
-Windows OpenSSL. Rather than cross-build OpenSSL, `zoom-client-media` now selects
+Windows OpenSSL. Rather than cross-build OpenSSL, `openroom-client-media` now selects
 str0m's provider per platform — `openssl` on unix, unchanged, and the
 Windows-native **`wincrypto`** (CNG) on Windows — so a Windows build needs no
 OpenSSL headers or DLL.
@@ -145,7 +145,7 @@ still never *run*" — no longer holds. A native MSVC venue (the Build Tools and
 SDK of `docs/system-changes.md` rows 15–18, driven through `vcvars64`) built and
 **executed** Windows binaries of this repository for the first time:
 
-- `zoom-desktop.exe` (16.0 MB, `--features audio-device,camera-mf`) built for
+- `openroom-desktop.exe` (16.0 MB, `--features audio-device,camera-mf`) built for
   `x86_64-pc-windows-msvc` and answered `--version` with the
   `[audio: audio-device]` tag, so the binary that ran carried the real WASAPI
   path (`perf/raw/windows-native-2026-11-26.txt`);
@@ -169,15 +169,15 @@ above), and this is the first real confirmation of a Windows build end to end.
 ## Amendment — the SFU's Windows provider is `aws-lc-rs` (2026-11-30)
 
 "The per-platform provider is `wincrypto` on Windows" above is a statement about
-the *client*, `zoom-client-media`, and it stays: that client is always the DTLS
+the *client*, `openroom-client-media`, and it stays: that client is always the DTLS
 initiator and its handshakes complete. It was never a statement about the other
-end. The SFU (`crates/zoom-media`, i.e. `zoomd`) is the DTLS **responder**, and
+end. The SFU (`crates/openroom-media`, i.e. `openroomd`) is the DTLS **responder**, and
 `wincrypto`'s handshake match treats any status that is not `SEC_E_OK`/`SEC_I_*`
 as a permanent `Failed` while its `handle_timeout` is a no-op, so a benign
 non-handshake status wedges the responder for good: 8/8 native attempts reached
 ICE `Completed` and never emitted `MediaAdded`
 (`perf/raw/windows-loopback-dtls-2026-11-26.txt` §4,
-`perf/raw/bwe-native-ab-2026-11-29.txt` §3). `crates/zoom-media/Cargo.toml` now
+`perf/raw/bwe-native-ab-2026-11-29.txt` §3). `crates/openroom-media/Cargo.toml` now
 selects str0m's `aws-lc-rs` on `cfg(windows)`; unix keeps `openssl` and the
 client keeps `wincrypto`.
 
@@ -190,7 +190,7 @@ the fix (`crypto-bigint` 0.7.6) cannot be adopted because `dimpl` →
 `elliptic-curve 0.13` pins `crypto-bigint ^0.5`. `cargo deny --workspace check`
 and `cargo audit` therefore fail on it, and `deny.toml` forbids ignoring a
 fixable vulnerability. `aws-lc-rs` is str0m's own default backend, is
-advisory-clean, and completes DTLS as the responder: on the native `zoomd.exe` it
+advisory-clean, and completes DTLS as the responder: on the native `openroomd.exe` it
 runs `web/e2e/screen.spec.ts` **7/7**, the share-and-decode and the
 late-join/re-share survival test included. It is not pure Rust — `aws-lc-sys`
 compiles from source with cmake and a C toolchain (the host's Visual Studio Build

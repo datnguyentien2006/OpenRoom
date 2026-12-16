@@ -191,7 +191,7 @@ was done.
 ## 5. Reproducing it
 
 ```bash
-# in WSL2, from /mnt/c/Zoom-Rust/spikes/s1-sfu
+# in WSL2, from /mnt/c/<checkout>/spikes/s1-sfu
 export CARGO_TARGET_DIR=$HOME/s1-target
 cargo build --release
 

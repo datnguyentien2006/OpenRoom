@@ -11,10 +11,10 @@ otherwise. With version `0.1.0` on an x86_64 host, for example:
 
 | Artifact | Name | Notes |
 | --- | --- | --- |
-| Debian package | `zoom-desktop_0.1.0_amd64.deb` | binary in `/usr/bin`, launcher in `/usr/share/applications`, icon in the hicolor scalable theme |
-| Portable tarball | `zoom-desktop-0.1.0-linux-x86_64.tar.gz` | self-contained, unpacks under a single top-level directory |
-| AppDir | `zoom-desktop.AppDir/` | `AppRun` at the root, the binary under `usr/bin` |
-| AppImage | `zoom-desktop-0.1.0-x86_64.AppImage` | only with `--appimage`, and only when `appimagetool` is on `PATH` |
+| Debian package | `openroom-desktop_0.1.0_amd64.deb` | binary in `/usr/bin`, launcher in `/usr/share/applications`, icon in the hicolor scalable theme |
+| Portable tarball | `openroom-desktop-0.1.0-linux-x86_64.tar.gz` | self-contained, unpacks under a single top-level directory |
+| AppDir | `openroom-desktop.AppDir/` | `AppRun` at the root, the binary under `usr/bin` |
+| AppImage | `openroom-desktop-0.1.0-x86_64.AppImage` | only with `--appimage`, and only when `appimagetool` is on `PATH` |
 | Checksums | `SHA256SUMS` | the hashes of the file artifacts above; the AppDir is a directory, so it is not listed |
 
 The version comes from `[workspace.package]` in `Cargo.toml`; the architecture
@@ -30,7 +30,7 @@ bash scripts/package-linux.sh [--out-dir DIR] [--skip-build] [--appimage]
 ```
 
 `--skip-build` reuses a release binary already under `<out-dir>/build`. Without
-it, the script builds `zoom-desktop` in release mode with the Linux media
+it, the script builds `openroom-desktop` in release mode with the Linux media
 backends enabled.
 
 ## Verifying a built package

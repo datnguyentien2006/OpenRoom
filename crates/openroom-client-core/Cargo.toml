@@ -1,0 +1,22 @@
+[package]
+name = "openroom-client-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The desktop client's protocol half: join state machine, room-ID rules, credentials held in memory. No UI, no window, no OS API."
+
+[dependencies]
+openroom-proto = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-general-category = { workspace = true }
+# The wire bodies are JSON; the server's own encoder/decoder is serde_json, so a
+# client that agreed with a different JSON library would be agreeing with
+# nothing in particular.
+serde_json = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+# The layering test reads every member's manifest; the workspace already pins
+# this version for the gate's own tooling.
+toml = { workspace = true }

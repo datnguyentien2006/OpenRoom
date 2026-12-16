@@ -107,7 +107,7 @@
     },
     {
       "id": "desktop_msaa_default_off",
-      "description": "zoom-desktop MSAA default (no env) does not select 4x sampling",
+      "description": "openroom-desktop MSAA default (no env) does not select 4x sampling",
       "unit": "bool1",
       "comparator": "==",
       "threshold": 1,
@@ -159,8 +159,8 @@
       "provenance": "W2-L12 pending-first encoder contract"
     },
     {
-      "id": "binary_size_zoom_desktop_mb",
-      "description": "Release zoom-desktop.exe size (decimal MB), only with --check-binaries",
+      "id": "binary_size_openroom_desktop_mb",
+      "description": "Release openroom-desktop.exe size (decimal MB), only with --check-binaries",
       "unit": "MB",
       "comparator": "<=",
       "threshold": 25,
@@ -170,8 +170,8 @@
       "provenance": "5ebed41 actual 19.61 MB; budgets installer ceiling 30 MiB"
     },
     {
-      "id": "binary_size_zoomd_mb",
-      "description": "Release zoomd.exe size (decimal MB), only with --check-binaries",
+      "id": "binary_size_openroomd_mb",
+      "description": "Release openroomd.exe size (decimal MB), only with --check-binaries",
       "unit": "MB",
       "comparator": "<=",
       "threshold": 15,
@@ -189,7 +189,7 @@
       "platform": "all",
       "profile": "all",
       "binaries": true,
-      "provenance": "build-native-zoomd.ps1 / vcvars release builds stamp clean HEAD"
+      "provenance": "build-native-openroomd.ps1 / vcvars release builds stamp clean HEAD"
     }
   ],
   "operator_only": [

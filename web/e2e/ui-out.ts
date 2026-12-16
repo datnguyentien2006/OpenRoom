@@ -1,6 +1,6 @@
 // Where the audit and parity harnesses write, and where their inputs live.
 //
-// A gate run (`scripts/e2e.ps1 -Audit` / `-Parity`) points `ZR_UI_OUT` at a
+// A gate run (`scripts/e2e.ps1 -Audit` / `-Parity`) points `OPENROOM_UI_OUT` at a
 // git-ignored directory, so the run leaves the tracked `docs/ui/` untouched and
 // the gate receipt's HEAD is the pushed HEAD. A deliberate documentation update
 // (`-UpdateDocs`, or `-Parity -Baseline`) leaves it unset and the artefacts land
@@ -12,7 +12,7 @@
 import { join, resolve } from "node:path";
 
 const repo = resolve(process.cwd(), "..");
-const redirect = process.env.ZR_UI_OUT?.trim();
+const redirect = process.env.OPENROOM_UI_OUT?.trim();
 
 /** The directory the audit/parity reports are written to (screenshots, parity/, .md). */
 export const UI_ROOT = redirect ? resolve(repo, redirect) : resolve(repo, "docs/ui");

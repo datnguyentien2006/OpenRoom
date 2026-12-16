@@ -7,7 +7,7 @@
 #   1. the added lines of `git diff --cached` (or `git diff` when nothing is
 #      staged), so a secret cannot ride in a modified tracked file;
 #   2. the contents of every untracked, non-ignored file;
-#   3. every changed/untracked path name, so a .wav/.raw or a zr-ear/ file is
+#   3. every changed/untracked path name, so a .wav/.raw or a openroom-ear/ file is
 #      refused even when its bytes are not text.
 #
 # Exit 0 = clean, 1 = at least one hit (printed). Never writes to the repo.
@@ -31,7 +31,7 @@ Set-Location $root
 # blocked the push that closes that row; the keyword carries no secret, and a
 # real `passwd: <value>` assignment is untouched.
 $contentPattern = '(?i)((password|(?<!NO)passwd|secret|api[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=](?!:)\s*["'']?[^\s"'']{4,}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,})'
-$pathPattern = '(?i)(\.wav$|\.raw$|(^|[\\/])zr-ear([\\/]|$))'
+$pathPattern = '(?i)(\.wav$|\.raw$|(^|[\\/])openroom-ear([\\/]|$))'
 
 $hits = New-Object System.Collections.Generic.List[string]
 

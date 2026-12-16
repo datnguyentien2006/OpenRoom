@@ -14,11 +14,11 @@
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/openroom-target}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 # The filter matches both tests by their shared word: ...never_accumulate_latency
 # and ...stay_inside_the_latency_bound.
-cargo test -p zoom-client-media --lib -- --nocapture latency
+cargo test -p openroom-client-media --lib -- --nocapture latency
 
 echo "audio-latency: the virtual-time latency bounds held (see the lines above)"

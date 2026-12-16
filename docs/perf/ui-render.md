@@ -22,7 +22,7 @@ A real per-update cost over the **live two-tile gallery**: 50 microphone toggles
 |---|---|---|---|---|---|
 | 2-tile meeting, mic toggle (real) | 50 | 0.2 ms | 0.4 ms | 0.5 ms | 399 |
 
-A **synthetic gallery** built through the shell's own tile primitives (`window.__zr.tile`): the same workload at 2 and 25 tiles — three tiles change per tick (flags + label), 300 ticks, write-only-on-change.
+A **synthetic gallery** built through the shell's own tile primitives (`window.__or.tile`): the same workload at 2 and 25 tiles — three tiles change per tick (flags + label), 300 ticks, write-only-on-change.
 
 | tiles | build (add N tiles) | p50/tick | p95/tick | max | ticks | logical writes | DOM mutations |
 |---|---|---|---|---|---|---|---|

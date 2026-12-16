@@ -1,6 +1,6 @@
 ﻿# Phase-1 browser gate entry point.
 #
-# Starts a real zoomd (in WSL2, from a generated config), runs the Playwright
+# Starts a real openroomd (in WSL2, from a generated config), runs the Playwright
 # suite against it in real Chrome with fake media devices, then stops it.
 # Every verdict in the suite comes from the pages' own RTP counters.
 #
@@ -11,8 +11,8 @@
 #   .\scripts\e2e.ps1 -Drill             # rid-switch + PLI drill only
 #   .\scripts\e2e.ps1 -Audio             # audio gate only (tone in, energy out)
 #   .\scripts\e2e.ps1 -Native            # the NATIVE client publishes; Chrome receives
-#                                        #   (opt-in; spawns zoom-desktop in WSL)
-#   .\scripts\e2e.ps1 -NativeServer      # serve from the native Windows zoomd.exe on
+#                                        #   (opt-in; spawns openroom-desktop in WSL)
+#   .\scripts\e2e.ps1 -NativeServer      # serve from the native Windows openroomd.exe on
 #                                        #   127.0.0.1 (no WSL NAT hop: HD media)
 #   .\scripts\e2e.ps1 -NativeServer -Serve   # same, but for a human to drive
 #   .\scripts\e2e.ps1 -Perf              # the opt-in perf probes (audio-latency,
@@ -39,10 +39,10 @@ param(
   [switch]$Drill,
   [switch]$Audio,
   [switch]$Native,
-  # Serve from the native Windows `zoomd.exe` instead of WSL. The WSL2 NAT hop
+  # Serve from the native Windows `openroomd.exe` instead of WSL. The WSL2 NAT hop
   # caps a publisher's estimate at ~114 kbps (`docs/perf/raw/bwe-native-ab-2026-11-29.txt`),
   # which blurs the gallery and the Stage on every client; loopback has no hop.
-  # Requires `.\scripts\build-native-zoomd.ps1` (builds the MSVC release zoomd
+  # Requires `.\scripts\build-native-openroomd.ps1` (builds the MSVC release openroomd
   # and proves its embedded SHA is HEAD's; `binary-sha.sh` cannot see this exe).
   [switch]$NativeServer,
   # The interface address the native venue's SDP answer advertises first. Needed
@@ -77,8 +77,8 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $web = Join-Path $root "web"
-$tmp = Join-Path $env:TEMP "zoom-rust-e2e"
-$zoomd = "/home/usertiendat/zoomrs-target/release/zoomd"
+$tmp = Join-Path $env:TEMP "openroom-e2e"
+$openroomd = "/home/usertiendat/openroom-target/release/openroomd"
 
 function ToWsl([string]$p) {
   $q = $p -replace '\\', '/'
@@ -105,7 +105,7 @@ function Invoke-Native([string]$exe, [string[]]$argv, [switch]$Quiet) {
 if ($Tls -and $Lan) { throw "-Tls and -Lan are mutually exclusive" }
 # The TLS and LAN gates exist to exercise the WSL venue (the Secure cookie is
 # dropped on a non-loopback origin, which is the point of the LAN run), and the
-# native client gate spawns a WSL `zoom-desktop` that cannot reach a Windows
+# native client gate spawns a WSL `openroom-desktop` that cannot reach a Windows
 # loopback server under NAT. Both are refused here rather than silently testing
 # something else.
 if ($NativeServer -and ($Tls -or $Lan)) { throw "-NativeServer serves plain HTTP on 127.0.0.1; it is incompatible with -Tls/-Lan" }
@@ -143,7 +143,7 @@ if ($NativeServer) {
   }
   $advertiseToml = "[`"${lanIp}:7000`", `"127.0.0.1:7000`"]"
   $mediaIp = "${lanIp}, 127.0.0.1"
-  Write-Host "server: native Windows zoomd.exe (no WSL NAT hop)"
+  Write-Host "server: native Windows openroomd.exe (no WSL NAT hop)"
 } else {
   $wslIp = ((Invoke-Native wsl @("-d", $Distro, "--", "hostname", "-I") -Quiet).out -join " " -split '\s+')[0]
   if (-not $wslIp) { throw "no WSL eth0 address from 'wsl -d $Distro -- hostname -I'" }
@@ -187,7 +187,7 @@ Write-Host "wsl networking mode: $netMode"
 
 $cert = $null
 if ($Tls) {
-  $dir = Join-Path $env:LOCALAPPDATA "mkcert\zoomrs"
+  $dir = Join-Path $env:LOCALAPPDATA "mkcert\openroom"
   $cert = Join-Path $dir "dev.pem"
   $key = Join-Path $dir "dev-key.pem"
   if (-not (Test-Path $cert) -or -not (Test-Path $key)) {
@@ -197,29 +197,29 @@ if ($Tls) {
 }
 
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-$cfg = Join-Path $tmp "zoomd.e2e.toml"
-$log = Join-Path $tmp "zoomd.e2e.log"
+$cfg = Join-Path $tmp "openroomd.e2e.toml"
+$log = Join-Path $tmp "openroomd.e2e.log"
 
 # A server left behind by an interrupted run keeps the port and answers
 # /healthz, so the gate would happily test the wrong binary in the wrong auth
 # mode. Stop it first and refuse to continue while the port is still held.
 if ($NativeServer) {
-  # A native zoomd left behind by an interrupted run keeps the port and answers
+  # A native openroomd left behind by an interrupted run keeps the port and answers
   # /healthz, so the gate would test the wrong binary in the wrong auth mode.
   # Stop it first and refuse to continue while the port is still held.
-  Get-Process zoomd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Get-Process openroomd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
   Start-Sleep -Milliseconds 500
   $held = (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Measure-Object).Count
-  if ($held -gt 0) { throw "port $Port is still held on Windows after stopping zoomd; free it before running the gate" }
+  if ($held -gt 0) { throw "port $Port is still held on Windows after stopping openroomd; free it before running the gate" }
 } else {
-  # The [z] bracket keeps pkill from matching this script's own command line.
-  $stopZoomd = "pkill -f 'zoom[d]' >/dev/null 2>&1; " +
+  # The [o] bracket keeps pkill from matching this script's own command line.
+  $stopOpenroomd = "pkill -f 'openroom[d]' >/dev/null 2>&1; " +
     "for i in `$(seq 1 25); do ss -ltn 2>/dev/null | grep -q ':$Port ' || exit 0; sleep 0.2; done; " +
-    "pkill -9 -f 'zoom[d]' >/dev/null 2>&1; sleep 0.3"
-  Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", $stopZoomd) -Quiet | Out-Null
+    "pkill -9 -f 'openroom[d]' >/dev/null 2>&1; sleep 0.3"
+  Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", $stopOpenroomd) -Quiet | Out-Null
   $stillHeld = (Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "ss -ltn 2>/dev/null | grep -c ':$Port ' || true") -Quiet).out -join ""
   if (($stillHeld -replace '\D', '') -ne "0" -and $stillHeld.Trim() -ne "") {
-    throw "port $Port is still held inside WSL after stopping zoomd; free it before running the gate"
+    throw "port $Port is still held inside WSL after stopping openroomd; free it before running the gate"
   }
 }
 Set-Content -Path $log -Value "" -Encoding ASCII
@@ -304,38 +304,38 @@ try {
   Pop-Location
 }
 
-# --- zoomd -------------------------------------------------------------------
+# --- openroomd -------------------------------------------------------------------
 
 if ($NativeServer) {
   # Media on 127.0.0.1: no vEthernet hop, so a publisher's estimate is not pinned
   # at the WSL2 NAT floor. The binary is the MSVC release build, which is the one
   # the client's loopback tests and the operator's manual test also run.
-  $nativeZoomd = Join-Path $root "target\x86_64-pc-windows-msvc\release\zoomd.exe"
-  if (-not (Test-Path $nativeZoomd)) {
-    throw ("missing $nativeZoomd - build it first:`n" +
-      "  .\scripts\build-native-zoomd.ps1")
+  $nativeOpenroomd = Join-Path $root "target\x86_64-pc-windows-msvc\release\openroomd.exe"
+  if (-not (Test-Path $nativeOpenroomd)) {
+    throw ("missing $nativeOpenroomd - build it first:`n" +
+      "  .\scripts\build-native-openroomd.ps1")
   }
   # Prove the exe is HEAD's before booting it. `scripts/binary-sha.sh` checks the
   # WSL release binaries, which is what every other browser step boots; this
   # Windows exe is not under `$HOME`, so a stale build would otherwise be what
-  # the venue measures. `zoomd --version` prints the SHA its build.rs stamped.
+  # the venue measures. `openroomd --version` prints the SHA its build.rs stamped.
   $headSha = (& git -C $root rev-parse HEAD).Trim()
-  $verLine = (& $nativeZoomd --version 2>&1 | Select-Object -First 1)
+  $verLine = (& $nativeOpenroomd --version 2>&1 | Select-Object -First 1)
   $shaMatch = [regex]::Match("$verLine", '\(git ([0-9a-fA-F]{7,40})\)')
   if (-not $shaMatch.Success) {
-    throw "the native zoomd at $nativeZoomd reports no git SHA ($verLine); rebuild with .\scripts\build-native-zoomd.ps1"
+    throw "the native openroomd at $nativeOpenroomd reports no git SHA ($verLine); rebuild with .\scripts\build-native-openroomd.ps1"
   }
   if ($shaMatch.Groups[1].Value -ne $headSha) {
-    throw "the native zoomd at $nativeZoomd was built from $($shaMatch.Groups[1].Value), HEAD is $headSha; rebuild with .\scripts\build-native-zoomd.ps1"
+    throw "the native openroomd at $nativeOpenroomd was built from $($shaMatch.Groups[1].Value), HEAD is $headSha; rebuild with .\scripts\build-native-openroomd.ps1"
   }
-  Write-Host "native zoomd: $verLine"
+  Write-Host "native openroomd: $verLine"
   if (-not $env:RUST_LOG) { $env:RUST_LOG = "info" }
-  Write-Host "zoomd binary: $nativeZoomd"
-  $server = Start-Process -FilePath $nativeZoomd -ArgumentList @($cfg) -WorkingDirectory $root `
+  Write-Host "openroomd binary: $nativeOpenroomd"
+  $server = Start-Process -FilePath $nativeOpenroomd -ArgumentList @($cfg) -WorkingDirectory $root `
     -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 } else {
-  # The [z] bracket keeps pkill from matching this script's own command line.
-  $launch = "cd /mnt/c/Zoom-Rust && exec $zoomd $cfgWsl >> $logWsl 2>&1"
+  # The [o] bracket keeps pkill from matching this script's own command line.
+  $launch = "cd $(ToWsl $root) && exec $openroomd $cfgWsl >> $logWsl 2>&1"
   $server = Start-Process wsl -PassThru -WindowStyle Hidden -ArgumentList @("-d", $Distro, "--", "bash", "-lc", $launch)
 }
 
@@ -348,33 +348,33 @@ for ($i = 0; $i -lt 60; $i++) {
   Start-Sleep -Milliseconds 400
 }
 if (-not $up) {
-  Write-Host "zoomd did not answer on $baseUrl/healthz. Log tail:"
+  Write-Host "openroomd did not answer on $baseUrl/healthz. Log tail:"
   if (Test-Path $log) { Get-Content $log -Tail 20 | ForEach-Object { Write-Host "  $_" } }
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
   exit 1
 }
 # The health answer must come from the process this run started. A foreign
-# server cannot be ruled out by /healthz alone (any zoomd answers it), so the
+# server cannot be ruled out by /healthz alone (any openroomd answers it), so the
 # log line that only a successful bind prints is the proof.
-if (-not (Select-String -Path $log -Pattern "zoomd up \(http \+ ws \+ media\)" -Quiet)) {
-  Write-Host "zoomd did not bind its own port. Log tail:"
+if (-not (Select-String -Path $log -Pattern "openroomd up \(http \+ ws \+ media\)" -Quiet)) {
+  Write-Host "openroomd did not bind its own port. Log tail:"
   Get-Content $log -Tail 20 | ForEach-Object { Write-Host "  $_" }
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
   throw "the server answering $baseUrl is not the one this run started"
 }
-Write-Host "zoomd up (pid $($server.Id), log $log)"
+Write-Host "openroomd up (pid $($server.Id), log $log)"
 
 # --- manual serving mode -----------------------------------------------------
 # Same config, same binary, no tests: for the human checklist in
-# docs/phase1-manual-checklist.md. Ctrl+C stops zoomd.
+# docs/phase1-manual-checklist.md. Ctrl+C stops openroomd.
 if ($Serve) {
   Write-Host ""
   Write-Host "serving $baseUrl - open it in Chrome. Ctrl+C to stop."
   try {
     while ($true) { Start-Sleep -Seconds 60 }
   } finally {
-    if ($NativeServer) { Get-Process zoomd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
-    else { Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'zoom[d]'") -Quiet | Out-Null }
+    if ($NativeServer) { Get-Process openroomd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+    else { Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'openroom[d]'") -Quiet | Out-Null }
     Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
   }
   exit 0
@@ -382,18 +382,18 @@ if ($Serve) {
 
 # --- suite -------------------------------------------------------------------
 
-$env:ZR_BASE_URL = $baseUrl
+$env:OPENROOM_BASE_URL = $baseUrl
 # The audit and parity harnesses write reports and screenshots under docs/ui/.
 # By default the gate redirects them into a git-ignored directory so a `-Full`
 # receipt's HEAD is the pushed HEAD and the tree it names is clean; `-UpdateDocs`
 # is the deliberate opt-in that writes the tracked files.
 if ($UpdateDocs) {
-  Remove-Item Env:\ZR_UI_OUT -ErrorAction SilentlyContinue
+  Remove-Item Env:\OPENROOM_UI_OUT -ErrorAction SilentlyContinue
   Write-Host "docs: writing audit/parity artefacts into the tracked docs/ui/ (-UpdateDocs)"
 } else {
-  $env:ZR_UI_OUT = ".ui-out"
+  $env:OPENROOM_UI_OUT = ".ui-out"
 }
-$env:ZR_IGNORE_HTTPS_ERRORS = "0"
+$env:OPENROOM_IGNORE_HTTPS_ERRORS = "0"
 # Known 440 Hz tone as the fake microphone's input (web/e2e/fixtures/tone.wav,
 # regenerated by fixtures/make-tone.mjs). The audio gate measures the receiver's
 # decoded energy, so the signal has to be deterministic.
@@ -401,11 +401,11 @@ $tone = Join-Path $web "e2e\fixtures\tone.wav"
 if (-not (Test-Path $tone)) {
   throw "missing $tone - run: node web/e2e/fixtures/make-tone.mjs"
 }
-$env:ZR_AUDIO_FILE = $tone
+$env:OPENROOM_AUDIO_FILE = $tone
 if ($Tls) {
-  $spki = ((Invoke-Native wsl @("-d", $Distro, "--", "bash", "/mnt/c/Zoom-Rust/scripts/spki.sh", (ToWsl $cert)) -Quiet).out -join "").Trim()
+  $spki = ((Invoke-Native wsl @("-d", $Distro, "--", "bash", "$(ToWsl $root)/scripts/spki.sh", (ToWsl $cert)) -Quiet).out -join "").Trim()
   if (-not $spki) { throw "could not compute the certificate SPKI hash" }
-  $env:ZR_CHROME_SPKI = $spki
+  $env:OPENROOM_CHROME_SPKI = $spki
   Write-Host "chrome trusts the dev cert by SPKI: $spki"
 }
 
@@ -414,10 +414,10 @@ if ($Drill -and $Spec.Count -eq 0) { $Spec = @("ridswitch.spec.ts") }
 if ($Audio -and $Spec.Count -eq 0) { $Spec = @("audio.spec.ts") }
 # The native smoke gate: the Rust client publishes through the SFU and this
 # Chrome reads the receiver's own getStats. Opt-in because it spawns the WSL
-# desktop binary; the spec skips itself without ZR_NATIVE_PUBLISH.
+# desktop binary; the spec skips itself without OPENROOM_NATIVE_PUBLISH.
 if ($Native) {
-  $env:ZR_NATIVE_PUBLISH = "1"
-  # The release `zoom-desktop` this gate boots must be HEAD's: a warm target dir
+  $env:OPENROOM_NATIVE_PUBLISH = "1"
+  # The release `openroom-desktop` this gate boots must be HEAD's: a warm target dir
   # can hold one from an older commit, and "the native gate passed" would then
   # describe code that was never committed. Prove it before spawning anything.
   $shaCheck = Invoke-Native wsl @("-d", $Distro, "--", "bash", (ToWsl (Join-Path $root "scripts/binary-sha.sh")))
@@ -427,25 +427,25 @@ if ($Native) {
   if ($Spec.Count -eq 0) { $Spec = @("native-publish.spec.ts") }
   # A local speech WAV, if the operator set one, rides the same path as the
   # tone. It is never committed; the spec skips the speech half without it.
-  Write-Host "native gate: publishing from $Distro (tone$(if ($env:ZR_SPEECH_WAV) { ' + speech' }))"
+  Write-Host "native gate: publishing from $Distro (tone$(if ($env:OPENROOM_SPEECH_WAV) { ' + speech' }))"
 }
 # The send-path latency harness: the real WSLg microphone, published from the
 # native client through the SFU, with each hop timed on the side that owns it.
-# Opt-in because it boots the release `zoom-desktop` and runs ~90 s per run;
-# its spec self-skips without ZR_SEND_LATENCY.
+# Opt-in because it boots the release `openroom-desktop` and runs ~90 s per run;
+# its spec self-skips without OPENROOM_SEND_LATENCY.
 if ($SendLatency) {
-  $env:ZR_SEND_LATENCY = "1"
-  if ($env:ZR_CLIENT_OS -eq "native") {
-    # The publisher is the Windows MSVC exe, not the WSL `zoom-desktop` that
+  $env:OPENROOM_SEND_LATENCY = "1"
+  if ($env:OPENROOM_CLIENT_OS -eq "native") {
+    # The publisher is the Windows MSVC exe, not the WSL `openroom-desktop` that
     # binary-sha.sh checks, so prove *this* exe's HEAD and microphone feature: a
     # stale Windows build must not measure the code and claim it passed. The WSL
-    # zoomd (the SFU) is still HEAD-checked below.
-    $exe = if ($env:ZR_DESKTOP_EXE) { $env:ZR_DESKTOP_EXE } else {
-      Join-Path $root "target\x86_64-pc-windows-msvc\release\zoom-desktop.exe"
+    # openroomd (the SFU) is still HEAD-checked below.
+    $exe = if ($env:OPENROOM_DESKTOP_EXE) { $env:OPENROOM_DESKTOP_EXE } else {
+      Join-Path $root "target\x86_64-pc-windows-msvc\release\openroom-desktop.exe"
     }
     if (-not (Test-Path $exe)) {
       throw ("no native client at $exe; build it with:`n" +
-        "  cargo build --release -p zoom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc")
+        "  cargo build --release -p openroom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc")
     }
     $headSha = ((Invoke-Native git @("-C", $root, "rev-parse", "HEAD") -Quiet).out -join "").Trim()
     if (-not $headSha) { throw "could not read HEAD with 'git -C $root rev-parse HEAD'" }
@@ -461,10 +461,10 @@ if ($SendLatency) {
       throw "the native client was built without --features audio-device: the real microphone is absent"
     }
     Write-Host "native client: $verLine"
-    $shaCheck = Invoke-Native wsl @("-d", $Distro, "--", "bash", (ToWsl (Join-Path $root "scripts/binary-sha.sh")), "zoomd")
-    if ($shaCheck.code -ne 0) { throw "the release zoomd is not HEAD's; rebuild with .\scripts\gate.ps1 -Full" }
+    $shaCheck = Invoke-Native wsl @("-d", $Distro, "--", "bash", (ToWsl (Join-Path $root "scripts/binary-sha.sh")), "openroomd")
+    if ($shaCheck.code -ne 0) { throw "the release openroomd is not HEAD's; rebuild with .\scripts\gate.ps1 -Full" }
   } else {
-    # It boots the release WSL `zoom-desktop` as the publisher, so the same HEAD
+    # It boots the release WSL `openroom-desktop` as the publisher, so the same HEAD
     # proof the -Native gate makes applies: a stale binary must not measure the code.
     $shaCheck = Invoke-Native wsl @("-d", $Distro, "--", "bash", (ToWsl (Join-Path $root "scripts/binary-sha.sh")))
     if ($shaCheck.code -ne 0) {
@@ -472,7 +472,7 @@ if ($SendLatency) {
     }
   }
   if ($Spec.Count -eq 0) { $Spec = @("send-latency.spec.ts") }
-  if ($env:ZR_CLIENT_OS -eq "native") {
+  if ($env:OPENROOM_CLIENT_OS -eq "native") {
     Write-Host "send-latency: publishing from the native Windows client ($exe)"
   } else {
     Write-Host "send-latency: publishing the real WSLg microphone from $Distro"
@@ -482,7 +482,7 @@ if ($SendLatency) {
 # audits) and their specs self-skip without their opt-in env, so they run here
 # and nowhere else. This is the fourth skip class the classifier allows.
 if ($Perf) {
-  $env:ZR_LATENCY = "1"; $env:ZR_CLIENTLOAD = "1"; $env:ZR_INTEROP = "1"
+  $env:OPENROOM_LATENCY = "1"; $env:OPENROOM_CLIENTLOAD = "1"; $env:OPENROOM_INTEROP = "1"
   if ($Spec.Count -eq 0) { $Spec = @("audio-latency.spec.ts", "clientload.spec.ts", "native-interop.spec.ts") }
   Write-Host "perf tier: $($Spec -join ', ') (long: the client-load and latency audits)"
 }
@@ -499,7 +499,7 @@ if ($Audit -and $Spec.Count -eq 0) { $Spec = @("--config", "playwright.audit.con
 # Parity is its own config too: it compares the shell against the prototypes and
 # writes docs/ui/parity.md plus the raw captures, rather than asserting behaviour.
 if ($Parity -and $Spec.Count -eq 0) { $Spec = @("--config", "playwright.parity.config.ts") }
-if ($Baseline) { $env:ZR_PARITY_BASELINE = "write" }
+if ($Baseline) { $env:OPENROOM_PARITY_BASELINE = "write" }
 $tests += $Spec
 if ($Repeat -gt 0) { $tests += @("--repeat-each", "$Repeat") }
 # A machine-readable report beside the human one, so the skip classifier judges
@@ -514,8 +514,8 @@ try {
   $code = $run.code
 } finally {
   Pop-Location
-  if ($NativeServer) { Get-Process zoomd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
-  else { Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'zoom[d]'") -Quiet | Out-Null }
+  if ($NativeServer) { Get-Process openroomd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+  else { Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'openroom[d]'") -Quiet | Out-Null }
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
 }
 
@@ -570,7 +570,7 @@ if ($Repeat -gt 0 -and (Test-Path $report)) {
 # Classify the skips. A venue-missing skip (a spec that should have run and did
 # not) fails the run; -AllowSkippedBrowser is the recorded override.
 if (Test-Path $report) {
-  $classify = "python3 /mnt/c/Zoom-Rust/scripts/skip-classify.py '$(ToWsl $report)'"
+  $classify = "python3 $(ToWsl $root)/scripts/skip-classify.py '$(ToWsl $report)'"
   if ($AllowSkippedBrowser) { $classify += " --allow-skipped" }
   if ($InjectVenueSkip) { $classify += " --inject-venue '$InjectVenueSkip'" }
   Write-Host ""

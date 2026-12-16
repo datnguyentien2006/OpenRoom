@@ -135,7 +135,7 @@ test.describe.serial("collab: chat and raise hand", () => {
 
   test("a chat body is rendered as literal text: no markup, no executing handler", async () => {
     const { alice, bob } = fixture.pair;
-    const payload = '<img src=x onerror="window.__zrxss=1">';
+    const payload = '<img src=x onerror="window.__orxss=1">';
 
     await sendChat(alice, payload);
 
@@ -158,7 +158,7 @@ test.describe.serial("collab: chat and raise hand", () => {
     // attribute handler ran.
     const fact = await alice.evaluate(() => ({
       img: document.querySelector("#chat-list img") !== null,
-      fire: (window as unknown as { __zrxss?: number }).__zrxss,
+      fire: (window as unknown as { __orxss?: number }).__orxss,
     }));
     expect(fact.img).toBe(false);
     expect(fact.fire).toBeUndefined();
@@ -218,7 +218,7 @@ test.describe.serial("collab: chat and raise hand", () => {
     // same `onLocalSpeaking` the meter does, so the ring is exercised end to end
     // without a live microphone. It is never contradicted: the analyser only fires
     // on a state change, and its first verdict agrees.
-    await alice.evaluate(() => window.__zr.speaking(true));
+    await alice.evaluate(() => window.__or.speaking(true));
 
     // Her own tile takes the ring (`#tile-local` is this seat).
     await h.poll(

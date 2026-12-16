@@ -1,7 +1,7 @@
 # Desktop client — accessibility status
 
 **Status:** M1, first honest audit. Written against iced 0.14.0 as built in
-`crates/zoom-desktop`, on the machine in
+`crates/openroom-desktop`, on the machine in
 [`perf/desktop-budgets.md`](perf/desktop-budgets.md).
 **Scope:** the native client only. The browser client's audit is separate
 ([`ui/a11y.md`](ui/a11y.md), axe-core, 90 states, no violations) and says

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Linux distribution artifacts for the Zoom-Rust desktop client:
+# Build the Linux distribution artifacts for the OpenRoom desktop client:
 # a .deb, a portable tarball, an AppDir and (optionally) an AppImage, plus a
 # SHA256SUMS file covering every produced artifact.
 #
@@ -89,7 +89,7 @@ case "$(uname -m)" in
 esac
 
 ASSETS="$ROOT/packaging/linux"
-for a in zoom-desktop.desktop zoom-desktop.svg AppRun README-linux.txt; do
+for a in openroom-desktop.desktop openroom-desktop.svg AppRun README-linux.txt; do
   if [ ! -f "$ASSETS/$a" ]; then
     echo "package-linux: error: missing packaging asset: $ASSETS/$a" >&2
     exit 1
@@ -101,7 +101,7 @@ done
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
-BIN="$OUT_DIR/build/release/zoom-desktop"
+BIN="$OUT_DIR/build/release/openroom-desktop"
 
 # The binary stamps 'git rev-parse HEAD', not the working tree, so an artifact
 # built with uncommitted changes still reports a clean HEAD. Say so loudly.
@@ -112,11 +112,11 @@ fi
 
 # --- build ------------------------------------------------------------------
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  # ZR_GIT_SHA must be *unset* so build.rs runs `git rev-parse HEAD` itself; a
+  # OPENROOM_GIT_SHA must be *unset* so build.rs runs `git rev-parse HEAD` itself; a
   # set-but-empty value would win and stamp an empty SHA into --version.
-  unset ZR_GIT_SHA
+  unset OPENROOM_GIT_SHA
   CARGO_TARGET_DIR="$OUT_DIR/build" \
-    cargo build --release -p zoom-desktop \
+    cargo build --release -p openroom-desktop \
       --features audio-device,audio-pipewire,camera-v4l,camera-pipewire,screen-portal
 fi
 
@@ -128,7 +128,7 @@ fi
 
 # Staging lives under the system temp dir (an ext4 path) so file modes survive
 # into the deb/tar even when OUT_DIR is on a DrvFs mount where chmod is a no-op.
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/zoom-desktop-pkg.XXXXXX")"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/openroom-desktop-pkg.XXXXXX")"
 cleanup() { rm -rf "$STAGE"; }
 trap cleanup EXIT
 
@@ -195,27 +195,27 @@ mkdir -p "$PKGROOT/DEBIAN" \
          "$PKGROOT/usr/share/applications" \
          "$PKGROOT/usr/share/icons/hicolor/scalable/apps"
 
-cp "$BIN" "$PKGROOT/usr/bin/zoom-desktop"
-chmod 0755 "$PKGROOT/usr/bin/zoom-desktop"
-cp "$ASSETS/zoom-desktop.desktop" "$PKGROOT/usr/share/applications/zoom-desktop.desktop"
-chmod 0644 "$PKGROOT/usr/share/applications/zoom-desktop.desktop"
-cp "$ASSETS/zoom-desktop.svg" "$PKGROOT/usr/share/icons/hicolor/scalable/apps/zoom-desktop.svg"
-chmod 0644 "$PKGROOT/usr/share/icons/hicolor/scalable/apps/zoom-desktop.svg"
+cp "$BIN" "$PKGROOT/usr/bin/openroom-desktop"
+chmod 0755 "$PKGROOT/usr/bin/openroom-desktop"
+cp "$ASSETS/openroom-desktop.desktop" "$PKGROOT/usr/share/applications/openroom-desktop.desktop"
+chmod 0644 "$PKGROOT/usr/share/applications/openroom-desktop.desktop"
+cp "$ASSETS/openroom-desktop.svg" "$PKGROOT/usr/share/icons/hicolor/scalable/apps/openroom-desktop.svg"
+chmod 0644 "$PKGROOT/usr/share/icons/hicolor/scalable/apps/openroom-desktop.svg"
 
 INSTALLED_KIB="$(du -sk "$PKGROOT/usr" | cut -f1)"
 
 {
-  printf 'Package: zoom-desktop\n'
+  printf 'Package: openroom-desktop\n'
   printf 'Version: %s\n' "$VERSION"
   printf 'Architecture: %s\n' "$DEB_ARCH"
-  printf 'Maintainer: Zoom-Rust Maintainers <maintainers@zoom-rust.invalid>\n'
+  printf 'Maintainer: OpenRoom Maintainers <maintainers@openroom.invalid>\n'
   printf 'Installed-Size: %s\n' "$INSTALLED_KIB"
   printf 'Depends: %s\n' "$DEPS_CSV"
   printf 'Recommends: libpipewire-0.3-0, xdg-desktop-portal\n'
   printf 'Section: net\n'
   printf 'Priority: optional\n'
-  printf 'Description: Zoom-Rust desktop client\n'
-  printf ' A native, GPU-rendered desktop client for the Zoom-Rust stack.\n'
+  printf 'Description: OpenRoom desktop client\n'
+  printf ' A native, GPU-rendered desktop client for the OpenRoom stack.\n'
   printf ' .\n'
   printf ' The media backends run in-process; PipeWire and the xdg-desktop-portal\n'
   printf ' are reached through dlopen at runtime, so they are Recommends rather\n'
@@ -223,21 +223,21 @@ INSTALLED_KIB="$(du -sk "$PKGROOT/usr" | cut -f1)"
 } > "$PKGROOT/DEBIAN/control"
 chmod 0644 "$PKGROOT/DEBIAN/control"
 
-DEB_BASE="zoom-desktop_${VERSION}_${DEB_ARCH}.deb"
+DEB_BASE="openroom-desktop_${VERSION}_${DEB_ARCH}.deb"
 dpkg-deb --build --root-owner-group "$PKGROOT" "$OUT_DIR/$DEB_BASE"
 
 # --- portable tarball -------------------------------------------------------
-TAR_NAME="zoom-desktop-${VERSION}-linux-${TAR_ARCH}"
+TAR_NAME="openroom-desktop-${VERSION}-linux-${TAR_ARCH}"
 TAR_BASE="${TAR_NAME}.tar.gz"
 TARROOT="$STAGE/$TAR_NAME"
 mkdir -p "$TARROOT"
 
-cp "$BIN" "$TARROOT/zoom-desktop"
-chmod 0755 "$TARROOT/zoom-desktop"
-cp "$ASSETS/zoom-desktop.desktop" "$TARROOT/zoom-desktop.desktop"
-chmod 0644 "$TARROOT/zoom-desktop.desktop"
-cp "$ASSETS/zoom-desktop.svg" "$TARROOT/zoom-desktop.svg"
-chmod 0644 "$TARROOT/zoom-desktop.svg"
+cp "$BIN" "$TARROOT/openroom-desktop"
+chmod 0755 "$TARROOT/openroom-desktop"
+cp "$ASSETS/openroom-desktop.desktop" "$TARROOT/openroom-desktop.desktop"
+chmod 0644 "$TARROOT/openroom-desktop.desktop"
+cp "$ASSETS/openroom-desktop.svg" "$TARROOT/openroom-desktop.svg"
+chmod 0644 "$TARROOT/openroom-desktop.svg"
 cp "$ASSETS/README-linux.txt" "$TARROOT/README-linux.txt"
 chmod 0644 "$TARROOT/README-linux.txt"
 
@@ -248,24 +248,24 @@ tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' \
     -C "$STAGE" -cf - "$TAR_NAME" | gzip -n > "$OUT_DIR/$TAR_BASE"
 
 # --- AppDir -----------------------------------------------------------------
-APPDIR="$OUT_DIR/zoom-desktop.AppDir"
+APPDIR="$OUT_DIR/openroom-desktop.AppDir"
 rm -rf "$APPDIR"   # drop a stale tree from an earlier run
 mkdir -p "$APPDIR/usr/bin"
 
 cp "$ASSETS/AppRun" "$APPDIR/AppRun"
 chmod 0755 "$APPDIR/AppRun"
-cp "$ASSETS/zoom-desktop.desktop" "$APPDIR/zoom-desktop.desktop"
-chmod 0644 "$APPDIR/zoom-desktop.desktop"
-cp "$ASSETS/zoom-desktop.svg" "$APPDIR/zoom-desktop.svg"
-chmod 0644 "$APPDIR/zoom-desktop.svg"
-cp "$BIN" "$APPDIR/usr/bin/zoom-desktop"
-chmod 0755 "$APPDIR/usr/bin/zoom-desktop"
+cp "$ASSETS/openroom-desktop.desktop" "$APPDIR/openroom-desktop.desktop"
+chmod 0644 "$APPDIR/openroom-desktop.desktop"
+cp "$ASSETS/openroom-desktop.svg" "$APPDIR/openroom-desktop.svg"
+chmod 0644 "$APPDIR/openroom-desktop.svg"
+cp "$BIN" "$APPDIR/usr/bin/openroom-desktop"
+chmod 0755 "$APPDIR/usr/bin/openroom-desktop"
 
 # --- AppImage (optional) ----------------------------------------------------
 APPIMAGE_BASE=""
 if [ "$DO_APPIMAGE" -eq 1 ]; then
   if command -v appimagetool >/dev/null 2>&1; then
-    APPIMAGE_BASE="zoom-desktop-${VERSION}-${TAR_ARCH}.AppImage"
+    APPIMAGE_BASE="openroom-desktop-${VERSION}-${TAR_ARCH}.AppImage"
     ARCH="$TAR_ARCH" appimagetool --no-appstream "$APPDIR" "$OUT_DIR/$APPIMAGE_BASE"
   else
     echo "appimage: skipped (appimagetool not on PATH)"
@@ -289,7 +289,7 @@ for base in "${ARTIFACTS[@]}"; do
   sha="$(cd "$OUT_DIR" && sha256sum "$base" | cut -d' ' -f1)"
   printf '  %-46s %8s  %s\n' "$base" "$size" "$sha"
 done
-echo "  $(printf '%-46s %8s' 'zoom-desktop.AppDir/' '(dir)')  (not in SHA256SUMS)"
+echo "  $(printf '%-46s %8s' 'openroom-desktop.AppDir/' '(dir)')  (not in SHA256SUMS)"
 if [ -n "$APPIMAGE_BASE" ]; then
   echo "  appimage: built"
 fi
