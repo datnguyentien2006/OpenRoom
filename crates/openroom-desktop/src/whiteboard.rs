@@ -286,8 +286,9 @@ pub struct WbState {
     pub committed_cache: Rc<canvas::Cache>,
     /// Live-overlay geometry cache (see the type docs).
     pub live_cache: Rc<canvas::Cache>,
-    /// The whiteboard ticker: present only while a live stroke or a laser
-    /// trail is active, mirroring the reaction ticker's gating.
+    /// The whiteboard ticker: present only while something needs the clock
+    /// (a live stroke, a laser trail, an unconfirmed optimistic commit or an
+    /// incomplete snapshot assembly), mirroring the reaction ticker's gating.
     pub wb_ticker: Option<crate::grid::Ticker>,
 }
 
@@ -380,9 +381,9 @@ impl WbState {
     /// rate limit makes unreachable in practice.
     pub fn note_pending_commit(&mut self, id: ObjectId) {
         if self.pending_commits.len() >= PENDING_COMMITS_MAX
-            && let Some((&oldest, _)) = self.pending_commits.iter().next()
+            && let Some((&victim, _)) = self.pending_commits.iter().next()
         {
-            self.pending_commits.remove(&oldest);
+            self.pending_commits.remove(&victim);
         }
         self.pending_commits.insert(id, 0);
     }
