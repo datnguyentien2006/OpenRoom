@@ -639,6 +639,10 @@ pub struct Client {
     /// peer can send on ids this SFU never registered without limit, and the
     /// log must not grow with it.
     dc_unregistered_data_logged: bool,
+    /// Whether the one allowed line about an unknown data-channel label has
+    /// been logged for this session. Labels are peer-chosen strings, so
+    /// without this a peer could grow the log with opens alone.
+    dc_unknown_label_logged: bool,
 
     // Publisher side.
     pub pub_camera: Option<Mid>,
@@ -1476,6 +1480,7 @@ impl Sfu {
             needs_resync: false,
             sub_dc_ignored_logged: 0,
             dc_unregistered_data_logged: false,
+            dc_unknown_label_logged: false,
             pub_camera: None,
             pub_screen: None,
             pub_audio: None,
@@ -2286,12 +2291,18 @@ impl Sfu {
                                         }
                                     }
                                     None => {
-                                        tracing::debug!(
-                                            client = c.id,
-                                            participant = %c.label,
-                                            dc_label = %dc_label,
-                                            "datachannel open with unknown label, ignoring"
-                                        );
+                                        // Once per session: the label is
+                                        // peer-chosen, so a repeat line per
+                                        // open would be unbounded.
+                                        if !c.dc_unknown_label_logged {
+                                            c.dc_unknown_label_logged = true;
+                                            tracing::debug!(
+                                                client = c.id,
+                                                participant = %c.label,
+                                                dc_label = %dc_label,
+                                                "datachannel open with unknown label, ignoring (logged once per session)"
+                                            );
+                                        }
                                     }
                                 }
                             }
