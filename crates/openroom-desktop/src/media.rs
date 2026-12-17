@@ -1443,7 +1443,8 @@ struct SendSetup {
     /// while the loop polls it at 1 Hz (FnF-4).
     transport_stats: Arc<Mutex<TransportStats>>,
     /// The shared data-channel readiness (see [`ChannelReadyState`]),
-    /// created by the media loop so both legs merge into one snapshot.
+    /// created by the media loop and reported by the send thread (the
+    /// subscriber leg has no data channels).
     channel_ready: ChannelReadyState,
 }
 
@@ -4151,9 +4152,9 @@ fn run_inner(
     // install, though the estimator itself is created further below.
     let pub_stats: Arc<Mutex<TransportStats>> = Arc::new(Mutex::new(TransportStats::default()));
     let mut sub_stats: Option<Arc<Mutex<TransportStats>>> = None;
-    // Data-channel readiness shared by both legs: the send thread reports
-    // the publisher leg into it (through its setup), this loop reports the
-    // subscriber leg, and either emits the merged snapshot.
+    // Data-channel readiness of the publisher leg: the send thread reports
+    // it (through its setup) and this loop emits the snapshot. The
+    // subscriber leg has no data channels to report.
     let channel_ready: ChannelReadyState = Arc::new(Mutex::new([false; 3]));
     let mut publisher = match publish {
         None => None,
@@ -4394,9 +4395,10 @@ fn run_inner(
                 if let Some(p) = &publisher {
                     p.send_reaction(kind);
                 } else {
-                    // No publisher, no channel to write on: a subscribe-only
-                    // meeting cannot send reactions (the pipeline owns the
-                    // subscriber behind a seam with no command path in).
+                    // Defensive only: every meeting opens a publisher leg
+                    // (data-only at worst), so there is normally a channel
+                    // to write on. Without one there is nothing to send on:
+                    // the subscriber owns no data channels.
                     tracing::debug!(kind = ?kind, "reaction dropped: no publisher");
                 }
             }
