@@ -2122,7 +2122,12 @@ fn start_wb_ticker(app: &mut App) {
 /// One whiteboard-clock tick: prune expired live strokes/lasers, refresh
 /// the live geometry, and drop the ticker once nothing is active.
 fn whiteboard_tick(app: &mut App) {
-    let now = reaction_now_ms();
+    whiteboard_tick_at(app, reaction_now_ms());
+}
+
+/// [`whiteboard_tick`] on an injected clock: the expiry decisions are
+/// tested without waiting for real time.
+fn whiteboard_tick_at(app: &mut App, now: u64) {
     if app.wb.take_expired_snapshot(now) {
         app.wb.snapshot.reset();
         request_wb_resync(app, now);
@@ -9485,5 +9490,92 @@ mod tests {
         assert_eq!(app.aec_session_override, Some(true));
         assert!(app.aec_enabled());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn text_submit_and_redo_arm_the_whiteboard_ticker() {
+        let mut app = app_for_tests();
+        app.wb.open = true;
+        app.wb.allow_draw = true;
+        app.wb.text_edit = Some(crate::whiteboard::WbTextEdit {
+            pos: openroom_proto::canvas::NormPoint { x: 100, y: 200 },
+            value: "hello".to_string(),
+        });
+        let _ = update(
+            &mut app,
+            Message::Whiteboard(crate::whiteboard::WbMsg::TextSubmit),
+        );
+        assert!(
+            app.wb.wb_ticker.is_some(),
+            "a text commit left no ticker to expire its optimistic object"
+        );
+
+        // Seed one redo entry (a local commit, then an undo), drop the
+        // ticker, and redo: the re-commit must arm it again.
+        app.wb.wb_ticker = None;
+        app.wb.scene.set_local_author(42);
+        let id = openroom_proto::canvas::ObjectId {
+            author: 42,
+            local_seq: 900,
+        };
+        let data = openroom_proto::canvas::CanvasObjectData::Rect {
+            style: openroom_proto::canvas::StrokeStyle {
+                color_rgba: 0xff00_00ff,
+                width_bp: 100,
+            },
+            min: openroom_proto::canvas::NormPoint { x: 10, y: 10 },
+            max: openroom_proto::canvas::NormPoint { x: 20, y: 20 },
+        };
+        app.wb
+            .scene
+            .apply_commit_broadcast_on_page(0, id, 1, 1, data.clone());
+        app.wb.scene.note_local_commit_on_page(0, id, data);
+        assert!(
+            app.wb.scene.undo().is_some(),
+            "the seeded commit did not undo"
+        );
+        let _ = update(
+            &mut app,
+            Message::Whiteboard(crate::whiteboard::WbMsg::Redo),
+        );
+        assert!(
+            app.wb.wb_ticker.is_some(),
+            "a redo commit left no ticker to expire its optimistic object"
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_optimistic_commit_is_rolled_back_and_resynced_on_tick() {
+        let mut app = app_for_tests();
+        let id = openroom_proto::canvas::ObjectId {
+            author: 42,
+            local_seq: 7,
+        };
+        let data = openroom_proto::canvas::CanvasObjectData::Rect {
+            style: openroom_proto::canvas::StrokeStyle {
+                color_rgba: 0xff00_00ff,
+                width_bp: 100,
+            },
+            min: openroom_proto::canvas::NormPoint { x: 10, y: 10 },
+            max: openroom_proto::canvas::NormPoint { x: 20, y: 20 },
+        };
+        app.wb
+            .scene
+            .apply_commit_broadcast_on_page(0, id, 3, 1, data);
+        assert!(
+            app.wb.scene.object(id).is_some(),
+            "the seed object is missing"
+        );
+        app.wb.pending_commits.insert(id, 1_000);
+        app.wb.last_resync_ms = None;
+        whiteboard_tick_at(&mut app, 1_000 + crate::whiteboard::PENDING_COMMIT_TTL_MS);
+        assert!(
+            app.wb.scene.object(id).is_none(),
+            "the unconfirmed object survived the tick"
+        );
+        assert!(
+            app.wb.last_resync_ms.is_some(),
+            "the tick did not request a resync"
+        );
     }
 }

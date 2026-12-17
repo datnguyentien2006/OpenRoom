@@ -635,10 +635,10 @@ pub struct Client {
     pub room: String,
     /// This session's open data channels, by kind (see [`SfuChannels`]).
     pub channels: SfuChannels,
-    /// Set when a reliable-channel write was skipped for backpressure;
-    /// cleared on the next successful write to that session. The client is
-    /// expected to resync (Turn 2+); until then its overlay may be missing
-    /// the reactions that were skipped.
+    /// Set when a reliable-channel write was skipped for backpressure and
+    /// kept until the peer's ResyncRequest is served (or the peer leaves):
+    /// a later successful write does not prove the skipped payload arrived.
+    /// Until the resync, its overlay may be missing what was skipped.
     pub needs_resync: bool,
     /// Data-channel labels already logged as ignored on this subscriber
     /// leg: one bit per known kind (`dc_kind_bit`). The SFU never registers
@@ -3147,9 +3147,10 @@ impl Sfu {
     }
 
     /// One backpressure-guarded write of a whiteboard payload, with the
-    /// reliable tier's `needs_resync` bookkeeping (cleared on a successful
-    /// reliable write, raised -- with one transition warning -- on a
-    /// reliable backpressure drop). Returns whether the payload was queued.
+    /// reliable tier's `needs_resync` bookkeeping (raised -- with one
+    /// transition warning -- on a reliable backpressure drop; cleared only
+    /// by a served ResyncRequest, never by a later write). Returns whether
+    /// the payload was queued.
     fn wb_write_one(&mut self, idx: usize, kind: DataChannelKind, bytes: &[u8]) -> bool {
         match try_write_channel(&mut self.clients[idx], kind, bytes) {
             WriteOutcome::Written => {
