@@ -1362,3 +1362,145 @@
   from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: none; }
 }
+
+/* -- whiteboard (Wave 4) ----------------------------------------------------- */
+
+/* While the board is up it owns the stage: the tiles step aside (they are
+   still in the DOM, just not painted) and the panel takes the stage's flex
+   space. The canvas wrap keeps its own box; the 16:9 sheet is letterboxed
+   inside it by the ContentRect in room.ts. */
+.stage.wb-open #tiles {
+  display: none;
+}
+
+.wb-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.wb-panel[hidden] {
+  display: none;
+}
+
+.wb-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+}
+
+.wb-title {
+  margin: 0;
+  font-size: 1rem;
+  color: #f4f4f5;
+}
+
+.wb-pages {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-left: auto;
+}
+
+.wb-page-btn {
+  min-width: 32px;
+  padding-inline: var(--sp-2);
+  font-size: 1.05rem;
+  line-height: 1;
+}
+
+.wb-page-label {
+  min-width: 92px;
+  text-align: center;
+  color: #d4d4d8;
+  font-size: 0.9rem;
+}
+
+.wb-allow[aria-pressed="true"] {
+  border-color: var(--border-strong);
+}
+
+.wb-canvas-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 220px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: #26262b;
+}
+
+/* The sheet itself is painted by JS (white, letterboxed); the element just
+   fills the wrap so pointer coordinates map 1:1 onto CSS pixels. */
+.wb-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.wb-text-input {
+  position: absolute;
+  z-index: 2;
+  width: 240px;
+  max-width: calc(100% - 16px);
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: #ffffff;
+  color: #111827;
+  font-size: 0.95rem;
+}
+
+.wb-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-4);
+}
+
+.wb-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.wb-tool[aria-pressed="true"],
+.wb-width[aria-pressed="true"] {
+  background: var(--border-strong);
+  color: #ffffff;
+}
+
+.wb-swatches {
+  gap: var(--sp-2);
+}
+
+.wb-swatch {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  background: var(--wb-swatch);
+  cursor: pointer;
+  padding: 0;
+}
+
+.wb-swatch:hover {
+  border-color: #ffffff;
+}
+
+.wb-swatch[aria-pressed="true"] {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--wb-swatch);
+}
+
+.wb-swatch:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}

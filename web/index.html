@@ -315,6 +315,64 @@
           <span class="muted" data-i18n="room.empty.body"></span>
         </div>
         <p id="room-error" class="banner danger" role="alert" hidden></p>
+        <!-- Whiteboard (Wave4-T2): a 16:9 sheet over the stage while it is up.
+             The canvas is sized devicePixelRatio-aware in JS and every stroke
+             is mapped through the letterbox ContentRect, so the wrap may be
+             any shape. Tool/colour/width choices live on the buttons
+             themselves (data-wb-*), painted by room.ts. -->
+        <section id="wb-panel" class="wb-panel" hidden aria-labelledby="wb-title" data-i18n-aria-label="wb.panel">
+          <div class="wb-head">
+            <h2 id="wb-title" class="wb-title" data-i18n="wb.title">Whiteboard</h2>
+            <div class="wb-pages" role="group" data-i18n-aria-label="wb.pages">
+              <button type="button" id="wb-page-prev" class="btn btn-ghost wb-page-btn" data-i18n-aria-label="wb.prevPage" data-i18n-title="wb.prevPage">&#8249;</button>
+              <span id="wb-page-label" class="wb-page-label"></span>
+              <button type="button" id="wb-page-next" class="btn btn-ghost wb-page-btn" data-i18n-aria-label="wb.nextPage" data-i18n-title="wb.nextPage">&#8250;</button>
+              <button type="button" id="wb-add-page" class="btn btn-ghost wb-page-btn" data-i18n-aria-label="wb.addPage" data-i18n-title="wb.addPage">+</button>
+            </div>
+            <button type="button" id="wb-allow" class="btn btn-secondary wb-allow" aria-pressed="true" hidden data-i18n="wb.allowDraw">Allow participants to draw</button>
+            <button type="button" id="wb-close" class="icon-btn" data-i18n-aria-label="common.close" data-i18n-title="common.close">
+              <span data-icon="close"></span>
+            </button>
+          </div>
+          <div id="wb-canvas-wrap" class="wb-canvas-wrap">
+            <canvas id="wb-canvas" class="wb-canvas"></canvas>
+            <input id="wb-text-input" class="wb-text-input" type="text" autocomplete="off" hidden
+                   data-i18n-placeholder="wb.textPlaceholder" data-i18n-aria-label="wb.textPlaceholder">
+          </div>
+          <div class="wb-toolbar" role="toolbar" data-i18n-aria-label="wb.tools">
+            <div class="wb-group" role="group" data-i18n-aria-label="wb.tools">
+              <button type="button" class="btn btn-ghost wb-tool" data-wb-tool="pen" aria-pressed="true" data-i18n="wb.pen">Pen</button>
+              <button type="button" class="btn btn-ghost wb-tool" data-wb-tool="highlighter" aria-pressed="false" data-i18n="wb.highlighter">Highlighter</button>
+              <button type="button" class="btn btn-ghost wb-tool" data-wb-tool="arrow" aria-pressed="false" data-i18n="wb.arrow">Arrow</button>
+              <button type="button" class="btn btn-ghost wb-tool" data-wb-tool="rect" aria-pressed="false" data-i18n="wb.rect">Rectangle</button>
+              <button type="button" class="btn btn-ghost wb-tool" data-wb-tool="text" aria-pressed="false" data-i18n="wb.text">Text</button>
+              <button type="button" class="btn btn-ghost wb-tool" data-wb-tool="laser" aria-pressed="false" data-i18n="wb.laser">Laser</button>
+              <button type="button" class="btn btn-ghost wb-tool" data-wb-tool="eraser" aria-pressed="false" data-i18n="wb.eraser">Eraser</button>
+            </div>
+            <div class="wb-group wb-swatches" role="group" data-i18n-aria-label="wb.colors">
+              <button type="button" class="wb-swatch" data-wb-color="0" style="--wb-swatch: #111827" aria-pressed="true"></button>
+              <button type="button" class="wb-swatch" data-wb-color="1" style="--wb-swatch: #dc2626" aria-pressed="false"></button>
+              <button type="button" class="wb-swatch" data-wb-color="2" style="--wb-swatch: #ea580c" aria-pressed="false"></button>
+              <button type="button" class="wb-swatch" data-wb-color="3" style="--wb-swatch: #d97706" aria-pressed="false"></button>
+              <button type="button" class="wb-swatch" data-wb-color="4" style="--wb-swatch: #16a34a" aria-pressed="false"></button>
+              <button type="button" class="wb-swatch" data-wb-color="5" style="--wb-swatch: #2563eb" aria-pressed="false"></button>
+              <button type="button" class="wb-swatch" data-wb-color="6" style="--wb-swatch: #7c3aed" aria-pressed="false"></button>
+              <button type="button" class="wb-swatch" data-wb-color="7" style="--wb-swatch: #db2777" aria-pressed="false"></button>
+            </div>
+            <div class="wb-group" role="group" data-i18n-aria-label="wb.widths">
+              <button type="button" class="btn btn-ghost wb-width" data-wb-width="50" aria-pressed="false" data-i18n="wb.thin">Thin</button>
+              <button type="button" class="btn btn-ghost wb-width" data-wb-width="130" aria-pressed="true" data-i18n="wb.medium">Medium</button>
+              <button type="button" class="btn btn-ghost wb-width" data-wb-width="280" aria-pressed="false" data-i18n="wb.thick">Thick</button>
+            </div>
+            <div class="wb-group">
+              <button type="button" id="wb-undo" class="btn btn-ghost" data-i18n="wb.undo">Undo</button>
+              <button type="button" id="wb-redo" class="btn btn-ghost" data-i18n="wb.redo">Redo</button>
+              <button type="button" id="wb-clear-mine" class="btn btn-ghost" data-i18n="wb.clearMine">Clear mine</button>
+              <button type="button" id="wb-clear-page" class="btn btn-ghost" data-i18n="wb.clearPage">Clear page</button>
+              <button type="button" id="wb-export" class="btn btn-secondary" data-i18n="wb.exportPng">Export PNG</button>
+            </div>
+          </div>
+        </section>
       </div>
 
       <aside id="panel-people" class="panel" hidden aria-labelledby="panel-people-title">
@@ -381,6 +439,10 @@
         <button type="button" id="b-reaction" class="ctl" aria-pressed="false" aria-haspopup="dialog"
                 data-i18n-aria-label="room.reactions" data-i18n-title="room.reactions">
           <span data-icon="reaction"></span>
+        </button>
+        <button type="button" id="b-whiteboard" class="ctl" aria-pressed="false"
+                data-i18n-aria-label="room.whiteboard" data-i18n-title="room.whiteboard">
+          <span data-icon="whiteboard"></span>
         </button>
         <button type="button" id="b-chat" class="ctl" aria-pressed="false"
                 data-i18n-aria-label="room.chat" data-i18n-title="room.chat">

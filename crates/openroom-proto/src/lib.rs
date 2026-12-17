@@ -22,6 +22,7 @@
 //!   silently ignored event.
 
 pub mod api;
+pub mod canvas;
 pub mod datachannel;
 pub mod ws;
 

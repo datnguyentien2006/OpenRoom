@@ -11,6 +11,7 @@
 
 pub mod sfu;
 mod trace;
+pub mod whiteboard;
 
 // The adapter-facing surface: everything openroomd/openroom-http need, without
 // importing str0m.

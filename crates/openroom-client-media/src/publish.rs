@@ -126,6 +126,38 @@ fn media_clock(rtp_ms: u64) -> MediaTime {
     Duration::from_millis(rtp_ms).into()
 }
 
+/// The channel one encoded canvas payload belongs on, read from its opcode
+/// byte (byte 1, after the version byte): the realtime verbs (laser move /
+/// broadcast `0x20`/`0x21`, stroke delta / broadcast `0x22`/`0x23`) ride
+/// `or-rt`; every other canvas opcode — the shared resync `0x01`, board
+/// control/state, object commit/erase, board clear, snapshot chunk — rides
+/// `or-rel`. `None` when the bytes carry no opcode byte, so the caller can
+/// fall back to the kind it asked for. This mirrors the pairing
+/// `openroom_proto::canvas::decode` enforces on receipt.
+pub(crate) fn canvas_channel_for_bytes(bytes: &[u8]) -> Option<DataChannelKind> {
+    match bytes.get(1).copied() {
+        Some(
+            openroom_proto::canvas::OP_LASER_MOVE
+            | openroom_proto::canvas::OP_LASER_BROADCAST
+            | openroom_proto::canvas::OP_STROKE_DELTA
+            | openroom_proto::canvas::OP_STROKE_DELTA_BROADCAST,
+        ) => Some(DataChannelKind::Realtime),
+        Some(
+            openroom_proto::canvas::OP_RESYNC_REQUEST
+            | openroom_proto::canvas::OP_BOARD_CONTROL
+            | openroom_proto::canvas::OP_BOARD_STATE_BROADCAST
+            | openroom_proto::canvas::OP_OBJECT_COMMIT
+            | openroom_proto::canvas::OP_OBJECT_COMMIT_BROADCAST
+            | openroom_proto::canvas::OP_OBJECT_ERASE
+            | openroom_proto::canvas::OP_OBJECT_ERASE_BROADCAST
+            | openroom_proto::canvas::OP_BOARD_CLEAR
+            | openroom_proto::canvas::OP_BOARD_CLEAR_BROADCAST
+            | openroom_proto::canvas::OP_BOARD_SNAPSHOT_CHUNK,
+        ) => Some(DataChannelKind::Reliable),
+        _ => None,
+    }
+}
+
 /// Latest per-(mid, rid) egress figures: (sanitised loss, packets, RTT ms).
 type EgressMediaMap = HashMap<(Mid, Option<String>), (Option<f32>, u64, Option<f32>)>;
 
@@ -560,7 +592,9 @@ impl Sender {
     }
 
     fn note_channel_event(&mut self, event: ChannelEvent) {
-        self.channel_events.push(event);
+        // `ChannelEvent` is no longer `Copy` (its canvas variant carries a
+        // heap payload), so one copy is cloned for the drain queue.
+        self.channel_events.push(event.clone());
         self.pending.push(Event::Channel(event));
     }
 
@@ -586,6 +620,21 @@ impl Sender {
         self.write_data(DataChannelKind::Reliable, &encode_reaction_send(kind))
     }
 
+    /// Write one already-encoded canvas message's bytes on the right data
+    /// channel: `or-rt` for laser moves and in-flight stroke deltas, `or-rel`
+    /// for everything else (resync, board control/state, commits, erases,
+    /// clears, snapshot chunks). The channel is taken from the payload's
+    /// opcode byte ([`canvas_channel_for_bytes`]) so a caller cannot put a
+    /// realtime verb on the reliable channel by mistake; `kind` is the
+    /// caller's channel and is used only when the bytes carry no readable
+    /// opcode. Delegates to [`Self::write_data`], so the kind's buffered-
+    /// amount high-water backpressure applies exactly as for reactions.
+    /// False exactly when [`Self::write_data`] refuses.
+    pub fn send_canvas(&mut self, kind: DataChannelKind, bytes: &[u8]) -> bool {
+        let channel = canvas_channel_for_bytes(bytes).unwrap_or(kind);
+        self.write_data(channel, bytes)
+    }
+
     fn on_channel_open(&mut self, id: ChannelId, label: String) {
         let Some(kind) = DataChannelKind::from_label(&label) else {
             return;
@@ -608,6 +657,11 @@ impl Sender {
     }
 
     fn on_channel_data(&mut self, data: str0m::channel::ChannelData) {
+        // Publisher only: the subscriber offers no data channels, so this is
+        // the sole inbound channel-data path. `channel_event_for` tries
+        // `datachannel::decode` first and, on `DecodeError::UnknownOpcode`,
+        // falls through to `canvas::decode` (see `crate::session`), so a
+        // canvas message arrives here as `ChannelEvent::Canvas`.
         let Some(&kind) = self.dc_by_id.get(&data.id) else {
             return;
         };
@@ -980,6 +1034,48 @@ mod tests {
         assert_eq!(sdp.matches("m=application ").count(), 1, "{sdp}");
         assert_eq!(sdp.matches("m=audio ").count(), 0, "{sdp}");
         assert_eq!(sdp.matches("m=video ").count(), 0, "{sdp}");
+    }
+
+    #[test]
+    fn canvas_bytes_route_to_their_contract_channel() {
+        use openroom_proto::canvas::{
+            CanvasScope, ToolKind, encode_board_control, encode_laser_move, encode_resync_request,
+            encode_stroke_delta,
+        };
+        let wb = CanvasScope::Whiteboard { page: 0 };
+        // Realtime verbs route to or-rt; the shared resync and a board
+        // control route to or-rel, whatever `kind` the caller asked for.
+        assert_eq!(
+            canvas_channel_for_bytes(&encode_laser_move(wb, 1, 2)),
+            Some(DataChannelKind::Realtime)
+        );
+        assert_eq!(
+            canvas_channel_for_bytes(&encode_stroke_delta(
+                wb,
+                1,
+                ToolKind::Pen,
+                openroom_proto::canvas::StrokeStyle {
+                    color_rgba: 0xFF00_00FF,
+                    width_bp: 100,
+                },
+                true,
+                &[openroom_proto::canvas::NormPoint { x: 0, y: 0 }],
+            )),
+            Some(DataChannelKind::Realtime)
+        );
+        assert_eq!(
+            canvas_channel_for_bytes(&encode_resync_request(1)),
+            Some(DataChannelKind::Reliable)
+        );
+        assert_eq!(
+            canvas_channel_for_bytes(&encode_board_control(
+                openroom_proto::canvas::BoardAction::Open
+            )),
+            Some(DataChannelKind::Reliable)
+        );
+        // No opcode byte, no routing opinion.
+        assert_eq!(canvas_channel_for_bytes(&[]), None);
+        assert_eq!(canvas_channel_for_bytes(&[1]), None);
     }
     /// The video clock is elapsed time, not a count of frames.
     ///

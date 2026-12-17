@@ -65,6 +65,7 @@ mod timer;
 #[cfg(test)]
 mod uitest;
 mod video;
+mod whiteboard;
 mod win_timer;
 
 use std::time::Instant;

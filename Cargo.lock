@@ -2965,6 +2965,7 @@ dependencies = [
 name = "openroom-client-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "openroom-proto",
  "serde",
  "serde_json",

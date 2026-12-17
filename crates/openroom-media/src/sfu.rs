@@ -21,10 +21,17 @@ use std::time::{Duration, Instant};
 // str0m itself on its dependency list.
 pub use str0m::change::{SdpAnswer, SdpOffer};
 
+use openroom_proto::canvas::{
+    BoardAction, CanvasMsg, MAX_SNAPSHOT_CHUNK_BYTES, ObjectId, encode_board_clear_broadcast,
+    encode_laser_broadcast, encode_object_commit_broadcast, encode_object_erase_broadcast,
+    encode_snapshot_chunk, encode_stroke_delta_broadcast,
+};
 use openroom_proto::datachannel::{
-    DataChannelKind, DataChannelMsg, ReactionRateLimiter, encode_reaction_broadcast,
+    DataChannelKind, DataChannelMsg, DecodeError, ReactionRateLimiter, encode_reaction_broadcast,
     sender_id_for_participant,
 };
+
+use crate::whiteboard::{WbOutcome, WbPeerLimiters, WbReject, WhiteboardRoomState};
 use serde::Serialize;
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::channel::ChannelId;
@@ -235,6 +242,10 @@ struct Sweep {
     /// `&mut self`, which the per-client borrow in `sweep` cannot give):
     /// sender client id, sender label, sender room, channel kind, payload.
     dc_inbox: Vec<(u64, String, String, DataChannelKind, Vec<u8>)>,
+    /// Publisher legs whose reliable channel opened this pass (client id,
+    /// label, room): a late-joiner whiteboard snapshot is due to each once
+    /// the sweep's borrows end (see Sfu::forward_all).
+    wb_join: Vec<(u64, String, String)>,
     dg_out: u64,
     b_out: u64,
     drops: u64,
@@ -925,6 +936,34 @@ pub struct Stats {
     pub dc_rt_dropped_backpressure: u64,
     pub dc_rel_dropped_backpressure: u64,
     pub dc_files_dropped_backpressure: u64,
+    /// Whiteboard objects accepted and broadcast since start.
+    pub wb_commits: u64,
+    /// Whiteboard objects removed (single erases count 1; a board clear
+    /// counts every object it removed).
+    pub wb_erases: u64,
+    /// Whiteboard snapshots sent to one peer (state broadcast + chunks),
+    /// late-joiner and resync paths together.
+    pub wb_snapshots_sent: u64,
+    /// Whiteboard realtime ops (laser/stroke delta) dropped by the
+    /// per-sender realtime limiter.
+    pub wb_rt_dropped_ratelimit: u64,
+    /// Whiteboard reliable ops dropped by the per-sender reliable
+    /// limiter (resync requests share this tier).
+    pub wb_rel_dropped_ratelimit: u64,
+    /// Whiteboard ops refused for permission (draw disabled, or a
+    /// control action reserved to the board owner).
+    pub wb_rejected_permission: u64,
+    /// Client-sent canvas broadcasts dropped: the SFU is the only
+    /// broadcaster, so a client broadcast is a spoof attempt.
+    pub wb_rejected_spoof: u64,
+    /// Whiteboard commits refused because the target page is at the
+    /// per-page object cap.
+    pub wb_rejected_cap: u64,
+    /// Board opens refused by the stage arbiter (a screen is authorized).
+    pub wb_rejected_stage: u64,
+    /// Other whiteboard refusals: bad page, page limit, duplicate or
+    /// missing object, screen-scope sticky op, undecodable canvas payload.
+    pub wb_rejected_invalid: u64,
     pub policy_ticks: u64,
     pub switches_total: u64,
     pub degrade_transitions: u64,
@@ -1170,6 +1209,31 @@ pub struct Sfu {
     dc_rt_dropped_backpressure: u64,
     dc_rel_dropped_backpressure: u64,
     dc_files_dropped_backpressure: u64,
+    /// Per-room authoritative whiteboard state, keyed by room id (the same
+    /// string accepted sessions carry; fan-out never crosses it). Created
+    /// lazily on a room's first canvas op; an entry holds at most 10 pages
+    /// by 2000 objects (see the whiteboard module), so the map is bounded
+    /// by rooms times that cap, never by peer input rate. The SFU has no
+    /// host notion (the roster lives in openroom-app), so board control is
+    /// owner-only -- see the whiteboard module docs.
+    boards: HashMap<String, WhiteboardRoomState>,
+    /// Per-participant whiteboard limiters (realtime/reliable/resync
+    /// buckets + laser sequence), keyed by label like reaction_limiters
+    /// and evicted on the same reap, so memory is flat over a 30 h run.
+    wb_limiters: HashMap<String, WbPeerLimiters>,
+    /// Next snapshot id handed to a late joiner / resyncing peer. Zero is
+    /// skipped so an id of 0 never names a real snapshot.
+    wb_snapshot_next: u32,
+    wb_commits: u64,
+    wb_erases: u64,
+    wb_snapshots_sent: u64,
+    wb_rt_dropped_ratelimit: u64,
+    wb_rel_dropped_ratelimit: u64,
+    wb_rejected_permission: u64,
+    wb_rejected_spoof: u64,
+    wb_rejected_cap: u64,
+    wb_rejected_stage: u64,
+    wb_rejected_invalid: u64,
 }
 
 impl Sfu {
@@ -1235,6 +1299,19 @@ impl Sfu {
             dc_rt_dropped_backpressure: 0,
             dc_rel_dropped_backpressure: 0,
             dc_files_dropped_backpressure: 0,
+            boards: HashMap::new(),
+            wb_limiters: HashMap::new(),
+            wb_snapshot_next: 0,
+            wb_commits: 0,
+            wb_erases: 0,
+            wb_snapshots_sent: 0,
+            wb_rt_dropped_ratelimit: 0,
+            wb_rel_dropped_ratelimit: 0,
+            wb_rejected_permission: 0,
+            wb_rejected_spoof: 0,
+            wb_rejected_cap: 0,
+            wb_rejected_stage: 0,
+            wb_rejected_invalid: 0,
         }
     }
 
@@ -1593,6 +1670,36 @@ impl Sfu {
             self.screen_allowed.remove(label);
         }
         tracing::info!(label = %label, %sharing, "screen gate");
+        if sharing {
+            // Stage arbiter (b): authorizing a screen closes an open board
+            // in the presenter's room (pages preserved) and tells the room.
+            // The media plane enforces this because it cannot stop the
+            // presenter's capture/encoder -- nor wait for its cooperation
+            // -- while the screen RTP it already gates is what leaves.
+            let mut rooms: Vec<String> = Vec::new();
+            for c in &self.clients {
+                if c.label == label && !rooms.contains(&c.room) {
+                    rooms.push(c.room.clone());
+                }
+            }
+            for room in rooms {
+                let closed = match self.boards.get_mut(&room) {
+                    Some(board) => board.on_screen_authorized(),
+                    None => false,
+                };
+                if closed {
+                    tracing::debug!(
+                        room = %room,
+                        label = %label,
+                        "whiteboard closed by screen authorization (stage arbiter)"
+                    );
+                    if let Some(board) = self.boards.get(&room) {
+                        let bytes = board.encode_state_broadcast();
+                        self.wb_fanout(&room, DataChannelKind::Reliable, &bytes);
+                    }
+                }
+            }
+        }
     }
 
     /// Force the layer of every route of one subscriber (by label) and pin it:
@@ -1990,6 +2097,9 @@ impl Sfu {
         // `&mut self`, which the per-client borrow above cannot give), the
         // same split `inbox` and `kf_relay` already make.
         let mut dc_inbox: Vec<(u64, String, String, DataChannelKind, Vec<u8>)> = Vec::new();
+        // Publisher reliable-channel opens this pass: due a late-joiner
+        // whiteboard snapshot in forward_all (needs &mut self, like dc_inbox).
+        let mut wb_join: Vec<(u64, String, String)> = Vec::new();
         let sock = self.socket.clone();
         let cap_bps = self.cfg.cap_bps;
         let cfg = &self.cfg;
@@ -2264,6 +2374,9 @@ impl Sfu {
                                     // so nothing can route to or from it.
                                     Some(dc_kind) if c.role == Role::Pub => {
                                         c.channels.set(dc_kind, id);
+                                        if dc_kind == DataChannelKind::Reliable {
+                                            wb_join.push((c.id, c.label.clone(), c.room.clone()));
+                                        }
                                         tracing::info!(
                                             client = c.id,
                                             participant = %c.label,
@@ -2396,6 +2509,7 @@ impl Sfu {
                 inbox,
                 kf_relay,
                 dc_inbox,
+                wb_join,
                 dg_out,
                 b_out,
                 drops,
@@ -2448,6 +2562,11 @@ impl Sfu {
                 self.handle_data_channel(sender_client, &label, &room, kind, &data, now_ms);
             }
         }
+        // Late joiners: a publisher leg that just opened its reliable
+        // channel is due the room board snapshot, if the room has one.
+        for (_client, label, room) in s.wb_join.drain(..) {
+            self.wb_send_snapshot(&room, &label);
+        }
     }
 
     /// Handle one inbound data-channel payload from `label` in `room`.
@@ -2493,8 +2612,128 @@ impl Sfu {
             );
             return;
         }
-        let msg = match openroom_proto::datachannel::decode(kind, data) {
-            Ok(msg) => msg,
+        // Canvas opcodes are unknown to the datachannel decoder by
+        // design; fall through to the canvas decoder on UnknownOpcode.
+        // The one shared opcode (0x01) needs the length check too: its
+        // three-byte canvas form arrives here as BadLength{expected: 2}.
+        match openroom_proto::datachannel::decode(kind, data) {
+            Ok(msg) => match msg {
+                DataChannelMsg::ReactionSend { kind: reaction } => {
+                    let allowed = self
+                        .reaction_limiters
+                        .entry(label.to_string())
+                        .or_default()
+                        .allow(now_ms);
+                    if !allowed {
+                        self.reaction_dropped_ratelimit += 1;
+                        tracing::debug!(
+                            client = sender_client,
+                            participant = %label,
+                            "reaction rate limited, dropping"
+                        );
+                        return;
+                    }
+                    self.reaction_seq = self.reaction_seq.wrapping_add(1);
+                    let seq = self.reaction_seq;
+                    let sender_id = sender_id_for_participant(label);
+                    let bytes = encode_reaction_broadcast(reaction, sender_id, seq);
+                    // Distinct participant labels in the sender's room, in
+                    // client order, the sender's own label among them.
+                    let mut labels: Vec<String> = Vec::new();
+                    for c in &self.clients {
+                        if c.room == room && !labels.contains(&c.label) {
+                            labels.push(c.label.clone());
+                        }
+                    }
+                    // One target per label: the first publisher leg with an
+                    // open reliable channel. A participant with no such leg
+                    // receives nothing (and is not a backpressure drop: there
+                    // was nowhere to write).
+                    let mut plan: Vec<usize> = Vec::new();
+                    for target in &labels {
+                        let legs = self
+                            .clients
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| &c.label == target)
+                            .map(|(i, c)| (i, c.role, c.channels.rel.is_some()));
+                        if let Some(idx) = pub_leg(legs) {
+                            plan.push(idx);
+                        }
+                    }
+                    // Every write the SFU makes rides the reliable channel: a
+                    // reaction is state whose loss or reordering changes its
+                    // meaning. The kind is named once so the high-water tier and
+                    // the counters below cannot drift from the channel written.
+                    let write_kind = DataChannelKind::Reliable;
+                    for idx in plan {
+                        match try_write_channel(&mut self.clients[idx], write_kind, &bytes) {
+                            WriteOutcome::Written => {
+                                let target = &mut self.clients[idx];
+                                // The target is draining again: clear the resync
+                                // flag if this session had raised it. The flag is
+                                // the reliable channel's, so only its own
+                                // successful write clears it - a realtime or files
+                                // write says nothing about the reactions the target
+                                // missed. (No counter moves on success.)
+                                if write_kind == DataChannelKind::Reliable && target.needs_resync {
+                                    target.needs_resync = false;
+                                }
+                                // Due next pass, so the queued SCTP data is
+                                // transmitted promptly.
+                                target.dirty = true;
+                            }
+                            WriteOutcome::DroppedBackpressure => {
+                                self.note_dc_backpressure(write_kind);
+                                let target = &mut self.clients[idx];
+                                // Only the reliable channel has resync state: a
+                                // dropped realtime message is superseded by the
+                                // next one, and a file chunk is re-sent by its own
+                                // protocol. The warning fires on the false -> true
+                                // transition only, not once per drop.
+                                if write_kind == DataChannelKind::Reliable {
+                                    let was_resyncing = target.needs_resync;
+                                    target.needs_resync = true;
+                                    if !was_resyncing {
+                                        tracing::warn!(
+                                            client = target.id,
+                                            participant = %target.label,
+                                            channel_kind = ?write_kind,
+                                            high_water = sfu_high_water(write_kind),
+                                            "datachannel backpressure: dropping payload, marking needs_resync"
+                                        );
+                                    }
+                                }
+                            }
+                            WriteOutcome::NoChannel => {}
+                        }
+                    }
+                }
+                DataChannelMsg::ReactionBroadcast { .. } => {
+                    tracing::debug!(
+                        client = sender_client,
+                        participant = %label,
+                        channel_kind = ?kind,
+                        "inbound reaction broadcast from a client ignored (the SFU is the only broadcaster)"
+                    );
+                }
+                DataChannelMsg::ResyncRequest => {
+                    tracing::debug!(
+                        client = sender_client,
+                        participant = %label,
+                        channel_kind = ?kind,
+                        "datachannel resync request (stub: no resync state to send yet)"
+                    );
+                }
+            },
+            Err(DecodeError::UnknownOpcode(_)) => {
+                self.handle_canvas_msg(sender_client, label, room, kind, data, now_ms);
+            }
+            Err(DecodeError::BadLength { expected: 2 })
+                if data.len() == 3 && data[1] == openroom_proto::canvas::OP_RESYNC_REQUEST =>
+            {
+                self.handle_canvas_msg(sender_client, label, room, kind, data, now_ms);
+            }
             Err(e) => {
                 tracing::debug!(
                     client = sender_client,
@@ -2504,120 +2743,448 @@ impl Sfu {
                     error = ?e,
                     "datachannel decode failed, dropping"
                 );
+            }
+        }
+    }
+
+    /// Handle one decoded canvas payload (whiteboard / annotation) from
+    /// `label` in `room`. Reached from `handle_data_channel` when the
+    /// datachannel decoder refuses the opcode as unknown (or the canvas
+    /// three-byte resync form as a bad length): channel pairing has
+    /// already been enforced by `openroom_proto::canvas::decode`.
+    ///
+    /// Authorship is always stamped here from the authenticated label
+    /// (`sender_id_for_participant`): a payload carries no author the SFU
+    /// trusts, and a broadcast variant arriving from a client is a spoof
+    /// attempt -- dropped and counted, never relayed, never a disconnect.
+    /// All fan-out rides `try_write_channel` via `wb_fanout` / `wb_write_one`:
+    /// laser and stroke deltas on `or-rt`, everything sticky on `or-rel`.
+    fn handle_canvas_msg(
+        &mut self,
+        sender_client: u64,
+        label: &str,
+        room: &str,
+        kind: DataChannelKind,
+        data: &[u8],
+        now_ms: u64,
+    ) {
+        let now = self
+            .started
+            .checked_add(Duration::from_millis(now_ms))
+            .unwrap_or(self.started);
+        let msg = match openroom_proto::canvas::decode(kind, data) {
+            Ok(m) => m,
+            Err(e) => {
+                self.wb_rejected_invalid += 1;
+                tracing::debug!(
+                    client = sender_client,
+                    participant = %label,
+                    channel_kind = ?kind,
+                    bytes = data.len(),
+                    error = ?e,
+                    "canvas decode failed, dropping"
+                );
                 return;
             }
         };
+        let actor_id = sender_id_for_participant(label);
         match msg {
-            DataChannelMsg::ReactionSend { kind: reaction } => {
-                let allowed = self
-                    .reaction_limiters
+            CanvasMsg::LaserMove { scope, x, y } => {
+                if !self.wb_allow_rt(label, now, sender_client) {
+                    return;
+                }
+                let seq = self
+                    .wb_limiters
                     .entry(label.to_string())
                     .or_default()
-                    .allow(now_ms);
+                    .next_laser_seq();
+                let bytes = encode_laser_broadcast(scope, actor_id, seq, x, y);
+                self.wb_fanout(room, kind, &bytes);
+            }
+            CanvasMsg::StrokeDelta {
+                scope,
+                local_seq,
+                tool,
+                style,
+                is_start,
+                points,
+            } => {
+                if !self.wb_allow_rt(label, now, sender_client) {
+                    return;
+                }
+                let bytes = encode_stroke_delta_broadcast(
+                    scope, actor_id, local_seq, tool, style, is_start, &points,
+                );
+                self.wb_fanout(room, kind, &bytes);
+            }
+            CanvasMsg::ResyncRequest { domain } => {
+                let allowed = self
+                    .wb_limiters
+                    .entry(label.to_string())
+                    .or_default()
+                    .allow_resync(now);
                 if !allowed {
-                    self.reaction_dropped_ratelimit += 1;
+                    self.wb_rel_dropped_ratelimit += 1;
                     tracing::debug!(
                         client = sender_client,
                         participant = %label,
-                        "reaction rate limited, dropping"
+                        "whiteboard resync rate limited, dropping"
                     );
                     return;
                 }
-                self.reaction_seq = self.reaction_seq.wrapping_add(1);
-                let seq = self.reaction_seq;
-                let sender_id = sender_id_for_participant(label);
-                let bytes = encode_reaction_broadcast(reaction, sender_id, seq);
-                // Distinct participant labels in the sender's room, in
-                // client order, the sender's own label among them.
-                let mut labels: Vec<String> = Vec::new();
-                for c in &self.clients {
-                    if c.room == room && !labels.contains(&c.label) {
-                        labels.push(c.label.clone());
-                    }
-                }
-                // One target per label: the first publisher leg with an
-                // open reliable channel. A participant with no such leg
-                // receives nothing (and is not a backpressure drop: there
-                // was nowhere to write).
-                let mut plan: Vec<usize> = Vec::new();
-                for target in &labels {
-                    let legs = self
-                        .clients
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| &c.label == target)
-                        .map(|(i, c)| (i, c.role, c.channels.rel.is_some()));
-                    if let Some(idx) = pub_leg(legs) {
-                        plan.push(idx);
-                    }
-                }
-                // Every write the SFU makes rides the reliable channel: a
-                // reaction is state whose loss or reordering changes its
-                // meaning. The kind is named once so the high-water tier and
-                // the counters below cannot drift from the channel written.
-                let write_kind = DataChannelKind::Reliable;
-                for idx in plan {
-                    match try_write_channel(&mut self.clients[idx], write_kind, &bytes) {
-                        WriteOutcome::Written => {
-                            let target = &mut self.clients[idx];
-                            // The target is draining again: clear the resync
-                            // flag if this session had raised it. The flag is
-                            // the reliable channel's, so only its own
-                            // successful write clears it - a realtime or files
-                            // write says nothing about the reactions the target
-                            // missed. (No counter moves on success.)
-                            if write_kind == DataChannelKind::Reliable && target.needs_resync {
-                                target.needs_resync = false;
-                            }
-                            // Due next pass, so the queued SCTP data is
-                            // transmitted promptly.
-                            target.dirty = true;
-                        }
-                        WriteOutcome::DroppedBackpressure => {
-                            self.note_dc_backpressure(write_kind);
-                            let target = &mut self.clients[idx];
-                            // Only the reliable channel has resync state: a
-                            // dropped realtime message is superseded by the
-                            // next one, and a file chunk is re-sent by its own
-                            // protocol. The warning fires on the false -> true
-                            // transition only, not once per drop.
-                            if write_kind == DataChannelKind::Reliable {
-                                let was_resyncing = target.needs_resync;
-                                target.needs_resync = true;
-                                if !was_resyncing {
-                                    tracing::warn!(
-                                        client = target.id,
-                                        participant = %target.label,
-                                        channel_kind = ?write_kind,
-                                        high_water = sfu_high_water(write_kind),
-                                        "datachannel backpressure: dropping payload, marking needs_resync"
-                                    );
-                                }
-                            }
-                        }
-                        WriteOutcome::NoChannel => {}
-                    }
-                }
-            }
-            DataChannelMsg::ReactionBroadcast { .. } => {
                 tracing::debug!(
                     client = sender_client,
                     participant = %label,
-                    channel_kind = ?kind,
-                    "inbound reaction broadcast from a client ignored (the SFU is the only broadcaster)"
+                    domain,
+                    "canvas resync request, sending board snapshot"
                 );
+                self.wb_send_snapshot(room, label);
             }
-            DataChannelMsg::ResyncRequest => {
+            CanvasMsg::BoardControl { action } => {
+                if !self.wb_allow_rel(label, now, sender_client) {
+                    return;
+                }
+                self.wb_handle_board_control(sender_client, label, room, actor_id, action);
+            }
+            CanvasMsg::ObjectCommit {
+                scope,
+                local_seq,
+                data: object,
+            } => {
+                if !self.wb_allow_rel(label, now, sender_client) {
+                    return;
+                }
+                let outcome = {
+                    let board = self.boards.entry(room.to_string()).or_default();
+                    board.commit(actor_id, scope, local_seq, object.clone())
+                };
+                match outcome {
+                    Ok((z_order, revision)) => {
+                        self.wb_commits += 1;
+                        let bytes = encode_object_commit_broadcast(
+                            scope, actor_id, local_seq, z_order, revision, &object,
+                        );
+                        self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                    }
+                    Err(r) => self.wb_note_reject(r, sender_client, label, room, "object_commit"),
+                }
+            }
+            CanvasMsg::ObjectErase {
+                scope,
+                target_author,
+                target_seq,
+            } => {
+                if !self.wb_allow_rel(label, now, sender_client) {
+                    return;
+                }
+                let outcome = {
+                    let board = self.boards.entry(room.to_string()).or_default();
+                    board.erase(
+                        actor_id,
+                        scope,
+                        ObjectId {
+                            author: target_author,
+                            local_seq: target_seq,
+                        },
+                    )
+                };
+                match outcome {
+                    Ok(revision) => {
+                        self.wb_erases += 1;
+                        let bytes = encode_object_erase_broadcast(
+                            scope,
+                            target_author,
+                            target_seq,
+                            revision,
+                        );
+                        self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                    }
+                    Err(r) => self.wb_note_reject(r, sender_client, label, room, "object_erase"),
+                }
+            }
+            CanvasMsg::BoardClear { scope, clear_mode } => {
+                if !self.wb_allow_rel(label, now, sender_client) {
+                    return;
+                }
+                let outcome = {
+                    let board = self.boards.entry(room.to_string()).or_default();
+                    board.clear(actor_id, scope, clear_mode)
+                };
+                match outcome {
+                    Ok((revision, removed)) if removed > 0 => {
+                        self.wb_erases += removed as u64;
+                        let bytes =
+                            encode_board_clear_broadcast(scope, clear_mode, actor_id, revision);
+                        self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                    }
+                    Ok(_) => {
+                        tracing::debug!(
+                            client = sender_client,
+                            participant = %label,
+                            "whiteboard clear removed nothing, no broadcast"
+                        );
+                    }
+                    Err(r) => self.wb_note_reject(r, sender_client, label, room, "board_clear"),
+                }
+            }
+            CanvasMsg::LaserBroadcast { .. }
+            | CanvasMsg::StrokeDeltaBroadcast { .. }
+            | CanvasMsg::BoardStateBroadcast { .. }
+            | CanvasMsg::ObjectCommitBroadcast { .. }
+            | CanvasMsg::ObjectEraseBroadcast { .. }
+            | CanvasMsg::BoardClearBroadcast { .. }
+            | CanvasMsg::BoardSnapshotChunk { .. } => {
+                self.wb_rejected_spoof += 1;
                 tracing::debug!(
                     client = sender_client,
                     participant = %label,
                     channel_kind = ?kind,
-                    "datachannel resync request (stub: no resync state to send yet)"
+                    "inbound canvas broadcast from a client ignored (the SFU is the only broadcaster)"
                 );
             }
         }
     }
 
+    /// Apply one `BoardControl` action to the room board and fan the new
+    /// state out when it changed. Permission and range rules live in the
+    /// whiteboard state; the stage arbiter's screen check is resolved
+    /// here because only the SFU knows the authorized set.
+    fn wb_handle_board_control(
+        &mut self,
+        sender_client: u64,
+        label: &str,
+        room: &str,
+        actor_id: u64,
+        action: BoardAction,
+    ) {
+        let screen_active = self.wb_room_screen_active(room);
+        let outcome = {
+            let board = self.boards.entry(room.to_string()).or_default();
+            match action {
+                BoardAction::Open => board.apply_open(actor_id, screen_active),
+                BoardAction::Close => board.apply_close(actor_id),
+                BoardAction::AddPage => board.apply_add_page(actor_id),
+                BoardAction::SelectPage { page } => board.apply_select_page(actor_id, page),
+                BoardAction::SetAllowParticipantsDraw { allow } => {
+                    board.apply_set_allow(actor_id, allow)
+                }
+            }
+        };
+        match outcome {
+            Ok(WbOutcome::Changed(_)) => {
+                if let Some(board) = self.boards.get(room) {
+                    let bytes = board.encode_state_broadcast();
+                    self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                }
+            }
+            Ok(WbOutcome::NoOp) => {
+                tracing::debug!(
+                    client = sender_client,
+                    participant = %label,
+                    "whiteboard control no-op"
+                );
+            }
+            Err(r) => self.wb_note_reject(r, sender_client, label, room, "board_control"),
+        }
+    }
+
+    /// Whether any publisher seated in `room` is currently screen
+    /// authorized. The brief phrases the arbiter over the whole
+    /// `screen_allowed` set; scoping it to the room's seats keeps one
+    /// room's screen share from closing another room's board, and is the
+    /// same answer wherever a room has exactly the one stage it arbitrates.
+    fn wb_room_screen_active(&self, room: &str) -> bool {
+        self.clients
+            .iter()
+            .any(|c| c.room == room && self.screen_allowed.contains(&c.label))
+    }
+
+    fn wb_allow_rt(&mut self, label: &str, now: Instant, client: u64) -> bool {
+        let allowed = self
+            .wb_limiters
+            .entry(label.to_string())
+            .or_default()
+            .allow_rt(now);
+        if !allowed {
+            self.wb_rt_dropped_ratelimit += 1;
+            tracing::debug!(
+                client = client,
+                participant = %label,
+                "whiteboard realtime rate limited, dropping"
+            );
+        }
+        allowed
+    }
+
+    fn wb_allow_rel(&mut self, label: &str, now: Instant, client: u64) -> bool {
+        let allowed = self
+            .wb_limiters
+            .entry(label.to_string())
+            .or_default()
+            .allow_rel(now);
+        if !allowed {
+            self.wb_rel_dropped_ratelimit += 1;
+            tracing::debug!(
+                client = client,
+                participant = %label,
+                "whiteboard reliable rate limited, dropping"
+            );
+        }
+        allowed
+    }
+
+    /// Charge one refused whiteboard op to its counter and DEBUG-log it.
+    /// A refusal never disconnects the peer (Turn-2 brief s4).
+    fn wb_note_reject(&mut self, reject: WbReject, client: u64, label: &str, room: &str, op: &str) {
+        match reject {
+            WbReject::PermissionDenied => self.wb_rejected_permission += 1,
+            WbReject::ScreenActive => self.wb_rejected_stage += 1,
+            WbReject::PageFull => self.wb_rejected_cap += 1,
+            WbReject::PageLimit
+            | WbReject::BadPage
+            | WbReject::DuplicateObject
+            | WbReject::ObjectNotFound
+            | WbReject::ScreenScope => self.wb_rejected_invalid += 1,
+        }
+        tracing::debug!(
+            client = client,
+            participant = %label,
+            room = %room,
+            op = %op,
+            reject = ?reject,
+            "whiteboard op rejected"
+        );
+    }
+
+    /// Fan one encoded canvas payload out to every distinct participant
+    /// label in `room` (the sender included) via its first publisher leg
+    /// with `kind` open -- the same targeting the reaction fan-out uses,
+    /// generalized over the channel kind so realtime whiteboard traffic
+    /// rides `or-rt` and sticky traffic rides `or-rel`.
+    fn wb_fanout(&mut self, room: &str, kind: DataChannelKind, bytes: &[u8]) {
+        let mut labels: Vec<String> = Vec::new();
+        for c in &self.clients {
+            if c.room == room && !labels.contains(&c.label) {
+                labels.push(c.label.clone());
+            }
+        }
+        let mut plan: Vec<usize> = Vec::new();
+        for target in &labels {
+            let legs = self
+                .clients
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| &c.label == target)
+                .map(|(i, c)| (i, c.role, c.channels.get(kind).is_some()));
+            if let Some(idx) = pub_leg(legs) {
+                plan.push(idx);
+            }
+        }
+        for idx in plan {
+            let _ = self.wb_write_one(idx, kind, bytes);
+        }
+    }
+
+    /// One backpressure-guarded write of a whiteboard payload, with the
+    /// reliable tier's `needs_resync` bookkeeping (cleared on a successful
+    /// reliable write, raised -- with one transition warning -- on a
+    /// reliable backpressure drop). Returns whether the payload was queued.
+    fn wb_write_one(&mut self, idx: usize, kind: DataChannelKind, bytes: &[u8]) -> bool {
+        match try_write_channel(&mut self.clients[idx], kind, bytes) {
+            WriteOutcome::Written => {
+                let target = &mut self.clients[idx];
+                if kind == DataChannelKind::Reliable && target.needs_resync {
+                    target.needs_resync = false;
+                }
+                target.dirty = true;
+                true
+            }
+            WriteOutcome::DroppedBackpressure => {
+                self.note_dc_backpressure(kind);
+                let target = &mut self.clients[idx];
+                if kind == DataChannelKind::Reliable {
+                    let was_resyncing = target.needs_resync;
+                    target.needs_resync = true;
+                    if !was_resyncing {
+                        tracing::warn!(
+                            client = target.id,
+                            participant = %target.label,
+                            channel_kind = ?kind,
+                            high_water = sfu_high_water(kind),
+                            "datachannel backpressure: dropping payload, marking needs_resync"
+                        );
+                    }
+                }
+                false
+            }
+            WriteOutcome::NoChannel => false,
+        }
+    }
+
+    /// Send `label` the room board snapshot: the standalone
+    /// `BoardStateBroadcast`, then the framed stream (state broadcast
+    /// first, then every committed object in page-major z-order) in
+    /// `BoardSnapshotChunk`s. No-ops when the room has no board content
+    /// (closed with no objects, or never opened). An over-cap stream
+    /// sends the state broadcast only plus a WARN -- see
+    /// `WhiteboardRoomState::build_snapshot_stream` for the all-or-nothing
+    /// rule.
+    fn wb_send_snapshot(&mut self, room: &str, label: &str) {
+        let (state_bytes, stream, revision) = {
+            let Some(board) = self.boards.get(room) else {
+                return;
+            };
+            if !board.has_snapshot_content() {
+                return;
+            }
+            (
+                board.encode_state_broadcast(),
+                board.build_snapshot_stream(),
+                board.revision,
+            )
+        };
+        let legs = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.label == label)
+            .map(|(i, c)| (i, c.role, c.channels.rel.is_some()));
+        let Some(idx) = pub_leg(legs) else {
+            return;
+        };
+        if !self.wb_write_one(idx, DataChannelKind::Reliable, &state_bytes) {
+            return;
+        }
+        self.wb_snapshots_sent += 1;
+        let stream = match stream {
+            Ok(s) => s,
+            Err(needed) => {
+                tracing::warn!(
+                    room = %room,
+                    participant = %label,
+                    needed_bytes = needed,
+                    "whiteboard snapshot exceeds the chunk cap, sending state broadcast only"
+                );
+                return;
+            }
+        };
+        self.wb_snapshot_next = self.wb_snapshot_next.wrapping_add(1);
+        if self.wb_snapshot_next == 0 {
+            self.wb_snapshot_next = 1;
+        }
+        let snapshot_id = self.wb_snapshot_next;
+        // The stream holds at least the framed state broadcast, and
+        // build_snapshot_stream refused anything past 64 chunks, so the
+        // quotient fits its u16 field by construction.
+        let total_chunks = stream.len().div_ceil(MAX_SNAPSHOT_CHUNK_BYTES) as u16;
+        for (chunk_idx, chunk) in stream.chunks(MAX_SNAPSHOT_CHUNK_BYTES).enumerate() {
+            let bytes =
+                encode_snapshot_chunk(snapshot_id, revision, chunk_idx as u16, total_chunks, chunk);
+            if !self.wb_write_one(idx, DataChannelKind::Reliable, &bytes) {
+                break;
+            }
+        }
+    }
     /// Charge one dropped data-channel payload to the total and to the tier
     /// counter of the kind it was headed for.
     fn note_dc_backpressure(&mut self, kind: DataChannelKind) {
@@ -3137,9 +3704,29 @@ impl Sfu {
         // cannot grow by one entry per departed label forever. (`drop_label`
         // only disconnects; this reap — reached on the next poll after the
         // teardown — is the removal.)
+        let mut ownerless_rooms: Vec<String> = Vec::new();
         for label in dead_labels {
             if !self.clients.iter().any(|c| c.label == label) {
                 self.reaction_limiters.remove(&label);
+                self.wb_limiters.remove(&label);
+                // A board whose owner just left becomes ownerless below,
+                // so it is not trapped behind a departed participant.
+                let gone = sender_id_for_participant(&label);
+                for (room, board) in &self.boards {
+                    if board.owner_id == gone && !ownerless_rooms.contains(room) {
+                        ownerless_rooms.push(room.clone());
+                    }
+                }
+            }
+        }
+        for room in ownerless_rooms {
+            let cleared = match self.boards.get_mut(&room) {
+                Some(board) => board.on_owner_gone(),
+                None => false,
+            };
+            if cleared && let Some(board) = self.boards.get(&room) {
+                let bytes = board.encode_state_broadcast();
+                self.wb_fanout(&room, DataChannelKind::Reliable, &bytes);
             }
         }
         self.dirty_map = true;
@@ -3182,6 +3769,16 @@ impl Sfu {
             dc_rt_dropped_backpressure: self.dc_rt_dropped_backpressure,
             dc_rel_dropped_backpressure: self.dc_rel_dropped_backpressure,
             dc_files_dropped_backpressure: self.dc_files_dropped_backpressure,
+            wb_commits: self.wb_commits,
+            wb_erases: self.wb_erases,
+            wb_snapshots_sent: self.wb_snapshots_sent,
+            wb_rt_dropped_ratelimit: self.wb_rt_dropped_ratelimit,
+            wb_rel_dropped_ratelimit: self.wb_rel_dropped_ratelimit,
+            wb_rejected_permission: self.wb_rejected_permission,
+            wb_rejected_spoof: self.wb_rejected_spoof,
+            wb_rejected_cap: self.wb_rejected_cap,
+            wb_rejected_stage: self.wb_rejected_stage,
+            wb_rejected_invalid: self.wb_rejected_invalid,
             budget_kbps: self.cfg.budget_bps / 1000,
             screen_kbps: self.cfg.screen_bps / 1000,
             loop_iters: self.loop_iters,

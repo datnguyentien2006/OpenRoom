@@ -35,7 +35,10 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use openroom_proto::datachannel::{DataChannelKind, DataChannelMsg, ReactionKind, decode};
+use openroom_proto::canvas::CanvasMsg;
+use openroom_proto::datachannel::{
+    DataChannelKind, DataChannelMsg, DecodeError, ReactionKind, decode,
+};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, Reliability};
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid};
@@ -101,7 +104,7 @@ pub(crate) fn channel_config(kind: DataChannelKind) -> ChannelConfig {
 /// [`crate::publish::Sender::take_channel_events`]. The subscriber offers no
 /// data channels at all (see the module docs), so the publisher is the only
 /// session that produces them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChannelEvent {
     /// A channel opened (locally created before the offer, or remote-created
     /// under a known label): writes may now be attempted on it.
@@ -115,13 +118,30 @@ pub enum ChannelEvent {
         kind: ReactionKind,
         seq: u32,
     },
+    /// A canvas (whiteboard) message arrived: a decoded
+    /// [`openroom_proto::canvas::CanvasMsg`] from either the realtime or the
+    /// reliable channel, channel-checked by the canvas decoder. Carries a
+    /// heap payload for stroke/text/snapshot messages, which is why this
+    /// enum no longer derives `Copy`.
+    Canvas(CanvasMsg),
 }
 
 /// Validate and translate one inbound payload: the size cap for its kind is
-/// checked *before* the proto decode (an oversize payload is dropped
-/// undecoded), and a valid non-broadcast message (a reaction send arriving
-/// here, a resync request) is dropped — Turn 2 hooks own those. None is
+/// checked *before* either proto decode (an oversize payload is dropped
+/// undecoded), and a valid non-broadcast datachannel message (a reaction
+/// send arriving here, the two-byte resync request) is dropped. None is
 /// every drop; there is no error to report for a peer's malformed bytes.
+///
+/// Dispatch order (publisher only — the subscriber offers no channels):
+/// `datachannel::decode` first, and only on
+/// [`DecodeError::UnknownOpcode`] is the payload handed to
+/// `canvas::decode(kind, payload)` and forwarded as
+/// [`ChannelEvent::Canvas`]. The one shared opcode `0x01` is the exception
+/// the canvas module documents: its three-byte canvas form is refused by
+/// the datachannel decoder as a length error, not an unknown opcode, so
+/// that exact shape (opcode `0x01`, three bytes) also falls through to the
+/// canvas decoder. Every other datachannel refusal stays a drop, and a
+/// canvas refusal (wrong channel included) is a drop too.
 pub(crate) fn channel_event_for(kind: DataChannelKind, payload: &[u8]) -> Option<ChannelEvent> {
     if payload.len() > kind.max_inbound_payload() {
         return None;
@@ -137,8 +157,24 @@ pub(crate) fn channel_event_for(kind: DataChannelKind, payload: &[u8]) -> Option
             seq,
         }),
         Ok(_) => None,
+        Err(DecodeError::UnknownOpcode(_)) => canvas_event_for(kind, payload),
+        Err(DecodeError::BadLength { .. })
+            if payload.get(1) == Some(&openroom_proto::canvas::OP_RESYNC_REQUEST)
+                && payload.len() == 3 =>
+        {
+            canvas_event_for(kind, payload)
+        }
         Err(_) => None,
     }
+}
+
+/// The canvas half of [`channel_event_for`]'s dispatch: decode on `kind`
+/// (the canvas decoder itself checks the opcode's channel pairing) and
+/// wrap a hit as [`ChannelEvent::Canvas`]; any refusal is a drop.
+fn canvas_event_for(kind: DataChannelKind, payload: &[u8]) -> Option<ChannelEvent> {
+    openroom_proto::canvas::decode(kind, payload)
+        .ok()
+        .map(ChannelEvent::Canvas)
 }
 
 /// How often one track may ask for a keyframe because of loss. The SFU throttles
@@ -1019,6 +1055,66 @@ mod tests {
         assert_eq!(
             channel_event_for(DataChannelKind::Realtime, &oversize),
             None
+        );
+    }
+
+    #[test]
+    fn canvas_payloads_decode_through_the_unknown_opcode_fallthrough() {
+        use openroom_proto::canvas::{
+            CanvasMsg, CanvasObjectData, CanvasScope, StrokeStyle, encode_laser_broadcast,
+            encode_object_commit_broadcast, encode_resync_request,
+        };
+        // A realtime canvas verb: the datachannel decoder refuses its opcode
+        // as unknown, and the canvas decoder (channel-checked) takes it.
+        let laser = encode_laser_broadcast(CanvasScope::Whiteboard { page: 0 }, 42, 9, 100, 200);
+        assert_eq!(
+            channel_event_for(DataChannelKind::Realtime, &laser),
+            Some(ChannelEvent::Canvas(CanvasMsg::LaserBroadcast {
+                scope: CanvasScope::Whiteboard { page: 0 },
+                sender_id: 42,
+                seq: 9,
+                x: 100,
+                y: 200,
+            }))
+        );
+        // The same bytes on the reliable channel are a canvas wrong-channel
+        // refusal, hence a drop — never a misrouted event.
+        assert_eq!(channel_event_for(DataChannelKind::Reliable, &laser), None);
+        // A reliable canvas broadcast round-trips whole, payload included.
+        let data = CanvasObjectData::Arrow {
+            style: StrokeStyle {
+                color_rgba: 0x1122_3344,
+                width_bp: 100,
+            },
+            start: openroom_proto::canvas::NormPoint { x: 1, y: 2 },
+            end: openroom_proto::canvas::NormPoint { x: 3, y: 4 },
+        };
+        let commit = encode_object_commit_broadcast(
+            CanvasScope::Whiteboard { page: 1 },
+            77,
+            5,
+            12,
+            34,
+            &data,
+        );
+        assert_eq!(
+            channel_event_for(DataChannelKind::Reliable, &commit),
+            Some(ChannelEvent::Canvas(CanvasMsg::ObjectCommitBroadcast {
+                scope: CanvasScope::Whiteboard { page: 1 },
+                author: 77,
+                local_seq: 5,
+                z_order: 12,
+                revision: 34,
+                data: data.clone(),
+            }))
+        );
+        // The shared opcode's three-byte canvas form also falls through (the
+        // datachannel decoder refuses it on length, not on opcode) and is
+        // distinct from the two-byte datachannel resync it drops above.
+        let resync = encode_resync_request(1);
+        assert_eq!(
+            channel_event_for(DataChannelKind::Reliable, &resync),
+            Some(ChannelEvent::Canvas(CanvasMsg::ResyncRequest { domain: 1 }))
         );
     }
 

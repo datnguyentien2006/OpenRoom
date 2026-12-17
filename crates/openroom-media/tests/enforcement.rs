@@ -14,6 +14,11 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use openroom_media::{Config, MediaHandle, Role, VideoKind};
+use openroom_proto::canvas::{
+    BoardAction, CanvasMsg, CanvasObjectData, CanvasScope, ClearMode, NormPoint, StrokeStyle,
+    ToolKind, encode_board_clear, encode_board_control, encode_laser_move, encode_object_commit,
+    encode_object_commit_broadcast, encode_object_erase, encode_resync_request,
+};
 use openroom_proto::datachannel::{
     DataChannelKind, DataChannelMsg, ReactionKind, encode_reaction_send, sender_id_for_participant,
 };
@@ -2387,5 +2392,718 @@ async fn fifty_peer_reaction_storm_rate_limited_over_pub_only() {
     assert!(
         after > before,
         "the refilled token was not admitted: peer0 received no new broadcast ({before} -> {after})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Whiteboard (canvas) tests: sticky room state at the SFU, driven over the
+// same real loopback peers as the reaction tests above.
+// ---------------------------------------------------------------------------
+
+fn wb_scope(page: u8) -> CanvasScope {
+    CanvasScope::Whiteboard { page }
+}
+
+fn wb_style(width_bp: u16) -> StrokeStyle {
+    StrokeStyle {
+        color_rgba: 0x1122_3344,
+        width_bp,
+    }
+}
+
+fn wb_rect(min_x: u16) -> CanvasObjectData {
+    CanvasObjectData::Rect {
+        style: wb_style(100),
+        min: NormPoint { x: min_x, y: 20 },
+        max: NormPoint {
+            x: min_x + 10,
+            y: 40,
+        },
+    }
+}
+
+fn wb_pen() -> CanvasObjectData {
+    CanvasObjectData::Freehand {
+        tool: ToolKind::Pen,
+        style: wb_style(200),
+        points: vec![
+            NormPoint { x: 1, y: 2 },
+            NormPoint { x: 300, y: 400 },
+            NormPoint { x: 65535, y: 0 },
+        ],
+    }
+}
+
+fn wb_text() -> CanvasObjectData {
+    CanvasObjectData::Text {
+        color_rgba: 0xaabb_ccdd,
+        font_size_bp: 120,
+        pos: NormPoint { x: 42, y: 43 },
+        text: String::from("hello board"),
+    }
+}
+
+/// Every canvas message this peer received on `label`, decoded. Payloads
+/// that are not canvas (reactions) simply do not decode here.
+fn canvas_msgs(peer: &Peer, label: &str) -> Vec<CanvasMsg> {
+    let kind = if label == "or-rt" {
+        DataChannelKind::Realtime
+    } else {
+        DataChannelKind::Reliable
+    };
+    peer.received_dcs
+        .iter()
+        .filter(|(l, _)| l == label)
+        .filter_map(|(_, data)| openroom_proto::canvas::decode(kind, data).ok())
+        .collect()
+}
+
+fn canvas_state_msgs(peer: &Peer) -> Vec<CanvasMsg> {
+    canvas_msgs(peer, "or-rel")
+        .into_iter()
+        .filter(|m| matches!(m, CanvasMsg::BoardStateBroadcast { .. }))
+        .collect()
+}
+
+fn count_state(peer: &Peer, want_open: bool) -> usize {
+    canvas_state_msgs(peer)
+        .iter()
+        .filter(|m| matches!(m, CanvasMsg::BoardStateBroadcast { open, .. } if *open == want_open))
+        .count()
+}
+
+fn count_commits(peer: &Peer) -> usize {
+    canvas_msgs(peer, "or-rel")
+        .iter()
+        .filter(|m| matches!(m, CanvasMsg::ObjectCommitBroadcast { .. }))
+        .count()
+}
+
+/// Pump every peer until `pred` holds or the deadline passes. Returns
+/// whether it held (the caller's assert names the expectation).
+fn pump_until(peers: &mut [Peer], timeout: Duration, pred: impl Fn(&[Peer]) -> bool) -> bool {
+    let until = Instant::now() + timeout;
+    loop {
+        if pred(peers) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Pump every peer until the SFU stats satisfy `pred` (stats lag the
+/// media thread's 500 ms snapshot cadence, so poll rather than assume).
+fn pump_until_stats(
+    peers: &mut [Peer],
+    handle: &MediaHandle,
+    timeout: Duration,
+    pred: impl Fn(&openroom_media::Stats) -> bool,
+) -> bool {
+    let until = Instant::now() + timeout;
+    loop {
+        if pred(&handle.stats()) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Reassemble a peer's snapshot chunks (ordered by chunk index) and parse
+/// the u16 length-prefixed frames. `None` until a complete set arrived.
+fn snapshot_frames(peer: &Peer) -> Option<Vec<CanvasMsg>> {
+    let mut chunks: Vec<(u16, u16, Vec<u8>)> = canvas_msgs(peer, "or-rel")
+        .iter()
+        .filter_map(|m| match m {
+            CanvasMsg::BoardSnapshotChunk {
+                chunk_idx,
+                total_chunks,
+                payload,
+                ..
+            } => Some((*chunk_idx, *total_chunks, payload.clone())),
+            _ => None,
+        })
+        .collect();
+    if chunks.is_empty() {
+        return None;
+    }
+    chunks.sort_by_key(|c| c.0);
+    let total = usize::from(chunks[0].1);
+    if chunks.len() < total {
+        return None;
+    }
+    for (want, (idx, _, _)) in chunks.iter().enumerate().take(total) {
+        if usize::from(*idx) != want {
+            return None;
+        }
+    }
+    let stream: Vec<u8> = chunks.iter().flat_map(|c| c.2.iter().copied()).collect();
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos < stream.len() {
+        if pos + 2 > stream.len() {
+            return None;
+        }
+        let len = usize::from(u16::from_le_bytes([stream[pos], stream[pos + 1]]));
+        pos += 2;
+        if pos + len > stream.len() {
+            return None;
+        }
+        frames.push(
+            openroom_proto::canvas::decode(DataChannelKind::Reliable, &stream[pos..pos + len])
+                .ok()?,
+        );
+        pos += len;
+    }
+    Some(frames)
+}
+
+/// Multi-peer sync plus late joiner: A opens the board, adds a page and
+/// draws Pen+Rect+Text on page 0 and a Pen on page 1 (B follows live);
+/// C joins afterwards and must reconstruct the exact board from the
+/// SFU's snapshot (standalone state broadcast + framed chunks).
+#[tokio::test(flavor = "multi_thread")]
+async fn whiteboard_sync_and_late_joiner_snapshot() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "wb-sync-room";
+    let both = [DataChannelKind::Realtime, DataChannelKind::Reliable];
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "wa", ROOM, &both).await,
+        connect_dc_retrying(&handle, "wb", ROOM, &both).await,
+    ];
+    wait_dc_open(&mut peers, &["or-rt", "or-rel"], Duration::from_secs(20));
+    let a_id = sender_id_for_participant("wa");
+
+    assert!(
+        peers[0].send_dc("or-rel", &encode_board_control(BoardAction::Open)),
+        "A could not send BoardControl Open"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            canvas_state_msgs(&ps[1]).iter().any(|m| {
+                matches!(
+                    m,
+                    CanvasMsg::BoardStateBroadcast { open: true, owner_id, .. } if *owner_id == a_id
+                )
+            })
+        }),
+        "B never saw the board open under A: {:?}",
+        peers[1].received_dcs
+    );
+
+    assert!(
+        peers[0].send_dc("or-rel", &encode_board_control(BoardAction::AddPage)),
+        "A could not send AddPage"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            canvas_state_msgs(&ps[1])
+                .iter()
+                .any(|m| matches!(m, CanvasMsg::BoardStateBroadcast { page_count: 2, .. }))
+        }),
+        "B never saw page_count=2"
+    );
+
+    let objects: [(CanvasObjectData, u32, u8); 4] = [
+        (wb_pen(), 1, 0),
+        (wb_rect(10), 2, 0),
+        (wb_text(), 3, 0),
+        (wb_pen(), 4, 1),
+    ];
+    for (i, (data, seq, page)) in objects.iter().enumerate() {
+        assert!(
+            peers[0].send_dc("or-rel", &encode_object_commit(wb_scope(*page), *seq, data)),
+            "A could not commit object {i}"
+        );
+        let want = i + 1;
+        assert!(
+            pump_until(&mut peers, Duration::from_secs(10), |ps| {
+                count_commits(&ps[1]) >= want
+            }),
+            "B did not receive live commit {i} (have {})",
+            count_commits(&peers[1])
+        );
+        if i == 2 {
+            // Move to page 1 before the last commit lands there.
+            assert!(
+                peers[0].send_dc(
+                    "or-rel",
+                    &encode_board_control(BoardAction::SelectPage { page: 1 })
+                ),
+                "A could not SelectPage 1"
+            );
+            assert!(
+                pump_until(&mut peers, Duration::from_secs(10), |ps| {
+                    canvas_state_msgs(&ps[1])
+                        .iter()
+                        .any(|m| matches!(m, CanvasMsg::BoardStateBroadcast { active_page: 1, .. }))
+                }),
+                "B never saw active_page=1"
+            );
+        }
+    }
+    let live = canvas_msgs(&peers[1], "or-rel");
+    for (data, seq, _page) in &objects {
+        assert!(
+            live.iter().any(|m| matches!(
+                m,
+                CanvasMsg::ObjectCommitBroadcast { author, local_seq, data: d, .. }
+                    if *author == a_id && local_seq == seq && d == data
+            )),
+            "B's live stream missed A's object seq {seq}: {live:?}"
+        );
+    }
+
+    // Late joiner: connects after the board exists, gets state + snapshot.
+    let mut late = vec![connect_dc_retrying(&handle, "wc", ROOM, &both).await];
+    wait_dc_open(&mut late, &["or-rt", "or-rel"], Duration::from_secs(20));
+    // Pump all three until the snapshot reassembles.
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until && snapshot_frames(&late[0]).is_none() {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        let _ = late[0].pump();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let frames = snapshot_frames(&late[0]).expect("late joiner never got a complete snapshot");
+    assert_eq!(
+        frames[0],
+        CanvasMsg::BoardStateBroadcast {
+            open: true,
+            active_page: 1,
+            page_count: 2,
+            owner_id: a_id,
+            allow_participants_draw: true,
+            revision: match frames.last() {
+                Some(CanvasMsg::ObjectCommitBroadcast { revision, .. }) => *revision,
+                other => panic!("snapshot ends with {other:?}"),
+            },
+        }
+    );
+    assert_eq!(
+        frames.len(),
+        1 + objects.len(),
+        "snapshot frames: {frames:?}"
+    );
+    for (frame, (data, seq, page)) in frames[1..].iter().zip(objects.iter()) {
+        match frame {
+            CanvasMsg::ObjectCommitBroadcast {
+                scope,
+                author,
+                local_seq,
+                data: d,
+                ..
+            } => {
+                assert_eq!(*scope, wb_scope(*page));
+                assert_eq!(*author, a_id);
+                assert_eq!(local_seq, seq);
+                assert_eq!(d, data);
+            }
+            other => panic!("snapshot frame is not a commit broadcast: {other:?}"),
+        }
+    }
+    assert!(
+        canvas_state_msgs(&late[0])
+            .iter()
+            .any(|m| matches!(m, CanvasMsg::BoardStateBroadcast { open: true, .. })),
+        "late joiner missed the standalone state broadcast: {:?}",
+        late[0].received_dcs
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.wb_snapshots_sent >= 1 && s.wb_commits >= 4
+        }),
+        "stats never counted the snapshot/commits: wb_snapshots_sent={} wb_commits={}",
+        handle.stats().wb_snapshots_sent,
+        handle.stats().wb_commits
+    );
+    assert!(peers.iter().all(|p| p.connected) && late[0].connected);
+}
+
+/// Permission plus anti-spoofing: with drawing disabled by the owner,
+/// B's commit/erase/clear are refused (counted, no broadcast, no
+/// disconnect) while the owner's succeed; a client-forged commit
+/// *broadcast* is dropped as a spoof; and once drawing is re-enabled
+/// B's commits broadcast under B's SFU-stamped id, never A's.
+#[tokio::test(flavor = "multi_thread")]
+async fn whiteboard_permission_and_anti_spoofing() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "wb-perm-room";
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "pa", ROOM, &[DataChannelKind::Reliable]).await,
+        connect_dc_retrying(&handle, "pb", ROOM, &[DataChannelKind::Reliable]).await,
+    ];
+    wait_dc_open(&mut peers, &["or-rel"], Duration::from_secs(20));
+    let a_id = sender_id_for_participant("pa");
+    let b_id = sender_id_for_participant("pb");
+
+    assert!(peers[0].send_dc("or-rel", &encode_board_control(BoardAction::Open)));
+    assert!(pump_until(&mut peers, Duration::from_secs(10), |ps| {
+        count_state(&ps[1], true) >= 1
+    }));
+    // A draws one object while drawing is still allowed for everyone.
+    assert!(peers[0].send_dc(
+        "or-rel",
+        &encode_object_commit(wb_scope(0), 1, &wb_rect(10))
+    ));
+    assert!(pump_until(&mut peers, Duration::from_secs(10), |ps| {
+        count_commits(&ps[1]) >= 1
+    }));
+    // Owner disables participant drawing.
+    assert!(peers[0].send_dc(
+        "or-rel",
+        &encode_board_control(BoardAction::SetAllowParticipantsDraw { allow: false })
+    ));
+    assert!(pump_until(&mut peers, Duration::from_secs(10), |ps| {
+        canvas_state_msgs(&ps[1]).iter().any(|m| {
+            matches!(
+                m,
+                CanvasMsg::BoardStateBroadcast {
+                    allow_participants_draw: false,
+                    ..
+                }
+            )
+        })
+    }));
+
+    let commits_b = count_commits(&peers[1]);
+    // B's commit, erase and clear-page are all refused now.
+    assert!(peers[1].send_dc(
+        "or-rel",
+        &encode_object_commit(wb_scope(0), 10, &wb_rect(20))
+    ));
+    assert!(peers[1].send_dc("or-rel", &encode_object_erase(wb_scope(0), a_id, 1)));
+    assert!(peers[1].send_dc(
+        "or-rel",
+        &encode_board_clear(wb_scope(0), ClearMode::ClearPage)
+    ));
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    assert_eq!(
+        count_commits(&peers[1]),
+        commits_b,
+        "a refused commit still broadcast: {:?}",
+        peers[1].received_dcs
+    );
+    assert!(
+        canvas_msgs(&peers[1], "or-rel").iter().all(|m| !matches!(
+            m,
+            CanvasMsg::ObjectEraseBroadcast { .. } | CanvasMsg::BoardClearBroadcast { .. }
+        )),
+        "a refused erase/clear still broadcast"
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.wb_rejected_permission >= 3
+        }),
+        "permission refusals not counted: wb_rejected_permission={}",
+        handle.stats().wb_rejected_permission
+    );
+
+    // The owner's own commit still lands, stamped with the owner's id.
+    assert!(peers[0].send_dc(
+        "or-rel",
+        &encode_object_commit(wb_scope(0), 2, &wb_rect(30))
+    ));
+    assert!(pump_until(&mut peers, Duration::from_secs(10), |ps| {
+        canvas_msgs(&ps[1], "or-rel").iter().any(|m| {
+            matches!(
+                m,
+                CanvasMsg::ObjectCommitBroadcast { author, local_seq: 2, .. } if *author == a_id
+            )
+        })
+    }));
+
+    // Anti-spoofing: B forges a commit *broadcast* naming A. Dropped.
+    assert!(peers[1].send_dc(
+        "or-rel",
+        &encode_object_commit_broadcast(wb_scope(0), a_id, 777, 999, 999, &wb_rect(40))
+    ));
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    for p in &peers {
+        assert!(
+            canvas_msgs(p, "or-rel")
+                .iter()
+                .all(|m| !matches!(m, CanvasMsg::ObjectCommitBroadcast { local_seq: 777, .. })),
+            "forged broadcast relayed to {}",
+            p.label
+        );
+    }
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.wb_rejected_spoof >= 1
+        }),
+        "spoofed broadcast not counted: wb_rejected_spoof={}",
+        handle.stats().wb_rejected_spoof
+    );
+
+    // Owner re-enables drawing; B's next commit broadcasts as B.
+    assert!(peers[0].send_dc(
+        "or-rel",
+        &encode_board_control(BoardAction::SetAllowParticipantsDraw { allow: true })
+    ));
+    assert!(pump_until(&mut peers, Duration::from_secs(10), |ps| {
+        canvas_state_msgs(&ps[1]).iter().any(|m| {
+            matches!(
+                m,
+                CanvasMsg::BoardStateBroadcast {
+                    allow_participants_draw: true,
+                    ..
+                }
+            )
+        })
+    }));
+    assert!(peers[1].send_dc("or-rel", &encode_object_commit(wb_scope(0), 11, &wb_text())));
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            canvas_msgs(&ps[0], "or-rel").iter().any(|m| matches!(
+                m,
+                CanvasMsg::ObjectCommitBroadcast { author, local_seq: 11, .. } if *author == b_id
+            ))
+        }),
+        "B's re-enabled commit never broadcast as B: {:?}",
+        peers[0].received_dcs
+    );
+    assert!(
+        peers.iter().all(|p| p.connected),
+        "a refusal took a session down"
+    );
+}
+
+/// Stage arbiter: authorizing a screen while the board is open closes
+/// the board (broadcast, pages preserved); opening the board while the
+/// screen is authorized is refused; releasing the screen lets the board
+/// reopen with its objects intact (proved by a resync snapshot).
+#[tokio::test(flavor = "multi_thread")]
+async fn whiteboard_stage_arbiter_screen_closes_board() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "wb-stage-room";
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "sa", ROOM, &[DataChannelKind::Reliable]).await,
+        connect_dc_retrying(&handle, "sb", ROOM, &[DataChannelKind::Reliable]).await,
+    ];
+    wait_dc_open(&mut peers, &["or-rel"], Duration::from_secs(20));
+    let a_id = sender_id_for_participant("sa");
+
+    assert!(peers[0].send_dc("or-rel", &encode_board_control(BoardAction::Open)));
+    assert!(pump_until(&mut peers, Duration::from_secs(10), |ps| {
+        count_state(&ps[1], true) >= 1
+    }));
+    assert!(peers[0].send_dc(
+        "or-rel",
+        &encode_object_commit(wb_scope(0), 1, &wb_rect(10))
+    ));
+    assert!(pump_until(&mut peers, Duration::from_secs(10), |ps| {
+        count_commits(&ps[1]) >= 1
+    }));
+
+    // Authorize the screen: the board must close for the whole room.
+    handle.set_screen_sharing("sa", true);
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            count_state(&ps[1], false) >= 1
+        }),
+        "screen authorization did not close the board: {:?}",
+        peers[1].received_dcs
+    );
+
+    // Opening over the authorized screen is refused (counted, silent).
+    let opens = count_state(&peers[1], true);
+    assert!(peers[0].send_dc("or-rel", &encode_board_control(BoardAction::Open)));
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    assert_eq!(
+        count_state(&peers[1], true),
+        opens,
+        "board reopened over an authorized screen"
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.wb_rejected_stage >= 1
+        }),
+        "stage refusal not counted: wb_rejected_stage={}",
+        handle.stats().wb_rejected_stage
+    );
+
+    // Release the screen; the board reopens.
+    handle.set_screen_sharing("sa", false);
+    assert!(peers[0].send_dc("or-rel", &encode_board_control(BoardAction::Open)));
+    assert!(pump_until(&mut peers, Duration::from_secs(10), |ps| {
+        count_state(&ps[1], true) > opens
+    }));
+
+    // Pages survived the arbiter close: B's resync snapshot has the object.
+    assert!(peers[1].send_dc("or-rel", &encode_resync_request(1)));
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && snapshot_frames(&peers[1]).is_none() {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let frames = snapshot_frames(&peers[1]).expect("resync snapshot never arrived");
+    assert!(
+        frames.iter().any(|m| matches!(
+            m,
+            CanvasMsg::ObjectCommitBroadcast { author, local_seq: 1, .. } if *author == a_id
+        )),
+        "pre-screen object lost across the arbiter close: {frames:?}"
+    );
+    assert!(peers.iter().all(|p| p.connected));
+}
+
+/// Twelve-peer whiteboard storm (12, not 50: fifty sequential str0m
+/// connects plus this storm would blow the suite's bounded-runtime
+/// budget on a loaded host; the 50-peer shape is already covered for
+/// reactions in `fifty_peer_reaction_storm_rate_limited_over_pub_only`,
+/// and twelve senders are enough to prove both limiters bind).
+/// Every peer fires LaserMove + ObjectCommit rounds as fast as the
+/// harness pumps: the realtime (60/s burst 15) and reliable (20/s
+/// burst 10) limiters must drop the excess (counted), accepted traffic
+/// stays far under the sent total, nothing disconnects, and the SFU
+/// fans out healthy traffic afterwards. The 2000-object page cap
+/// itself is a state-level bound unit-tested in the whiteboard module
+/// (360 storm commits cannot reach it); here the cap's invariant is
+/// that accepted commits never exceed what was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn whiteboard_twelve_peer_storm_rate_limited() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "wb-storm-room";
+    const PEERS: usize = 12;
+    const ROUNDS: u16 = 40;
+
+    let mut peers: Vec<Peer> = Vec::with_capacity(PEERS);
+    for i in 0..PEERS {
+        peers.push(
+            connect_dc_retrying(
+                &handle,
+                &format!("ws{i}"),
+                ROOM,
+                &[DataChannelKind::Realtime, DataChannelKind::Reliable],
+            )
+            .await,
+        );
+    }
+    wait_dc_open(&mut peers, &["or-rt", "or-rel"], Duration::from_secs(20));
+
+    // Peer 0 owns the board so drawing is allowed for the whole room.
+    assert!(peers[0].send_dc("or-rel", &encode_board_control(BoardAction::Open)));
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(900));
+
+    // Write every round into every peer's SCTP queue first, then pump:
+    // the sends then reach the SFU inside a few sweep stamps, so the
+    // bursts (15 realtime / 10 reliable) bind before refill can -- the
+    // same physics fifty_peer_reaction_storm relies on. Pumping between
+    // rounds would spread arrivals over refill time and admit all.
+    for (i, p) in peers.iter_mut().enumerate() {
+        for round in 0..ROUNDS {
+            let laser = encode_laser_move(
+                wb_scope(0),
+                round.wrapping_mul(1000).wrapping_add(i as u16),
+                4242,
+            );
+            assert!(
+                p.send_dc("or-rt", &laser),
+                "storm peer {} could not write laser round {round}",
+                p.label
+            );
+            let commit = encode_object_commit(wb_scope(0), u32::from(round), &wb_rect(10));
+            assert!(
+                p.send_dc("or-rel", &commit),
+                "storm peer {} could not write commit round {round}",
+                p.label
+            );
+        }
+    }
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(2500));
+
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(6), |s| {
+            s.wb_rt_dropped_ratelimit > 0 && s.wb_rel_dropped_ratelimit > 0
+        }),
+        "storm was not rate limited on both tiers: rt={} rel={}",
+        handle.stats().wb_rt_dropped_ratelimit,
+        handle.stats().wb_rel_dropped_ratelimit
+    );
+    let stats = handle.stats();
+
+    let lasers_at_0 = canvas_msgs(&peers[0], "or-rt")
+        .iter()
+        .filter(|m| matches!(m, CanvasMsg::LaserBroadcast { .. }))
+        .count() as u64;
+    let sent_each = PEERS as u64 * u64::from(ROUNDS);
+    assert!(
+        lasers_at_0 > 0 && lasers_at_0 < sent_each,
+        "laser fan-out to peer0 was {lasers_at_0}, sent {sent_each} (unlimited would deliver all)"
+    );
+    let commits_at_0 = count_commits(&peers[0]) as u64;
+    assert!(
+        commits_at_0 > 0 && commits_at_0 < sent_each,
+        "commit fan-out to peer0 was {commits_at_0}, sent {sent_each}"
+    );
+    assert!(
+        stats.wb_commits > 0 && stats.wb_commits <= sent_each,
+        "accepted commits {} outside (0, {sent_each}]",
+        stats.wb_commits
+    );
+    assert_eq!(
+        handle.stats().publishers,
+        PEERS,
+        "the storm reaped a publisher session"
+    );
+
+    // Still healthy afterwards: a fresh laser and commit from peer 3
+    // (burst refilled over the drain) reach peer 0, stamped as peer 3.
+    let p3_id = sender_id_for_participant("ws3");
+    assert!(peers[3].send_dc("or-rt", &encode_laser_move(wb_scope(0), 54321, 12345)));
+    assert!(peers[3].send_dc(
+        "or-rel",
+        &encode_object_commit(wb_scope(0), 9999, &wb_rect(50))
+    ));
+    // Pump every leg until peer0 sees both post-storm messages.
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut saw_laser = false;
+    let mut saw_commit = false;
+    while Instant::now() < until && !(saw_laser && saw_commit) {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        saw_laser = canvas_msgs(&peers[0], "or-rt").iter().any(|m| {
+            matches!(m, CanvasMsg::LaserBroadcast { x: 54321, sender_id, .. } if *sender_id == p3_id)
+        });
+        saw_commit = canvas_msgs(&peers[0], "or-rel").iter().any(|m| {
+            matches!(m, CanvasMsg::ObjectCommitBroadcast { author, local_seq: 9999, .. } if *author == p3_id)
+        });
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(saw_laser, "peer0 never saw the post-storm laser from peer3");
+    assert!(
+        saw_commit,
+        "peer0 never saw the post-storm commit from peer3"
+    );
+    assert!(
+        peers.iter().all(|p| p.connected),
+        "the storm took a session down"
     );
 }

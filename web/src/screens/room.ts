@@ -15,6 +15,7 @@ import { showView } from "../nav";
 import { clearCredential, credentialFor, getMe } from "../session";
 import { setSharePolicy, startShare, stopShare } from "../api";
 import * as media from "../media";
+import * as wbcodec from "../whiteboard";
 import * as signal from "../signal";
 import { addTile, attachRemoteAudio, clearRemoteTiles, setTileFlags, setTileLabel } from "../components/tile";
 import { clearBanner, setBanner } from "../components/banner";
@@ -110,6 +111,7 @@ export function initRoom(): void {
   byId("b-chat").addEventListener("click", () => toggleChat());
   byId("b-hand").addEventListener("click", () => toggleHand());
   byId("b-reaction").addEventListener("click", () => toggleReactionPicker());
+  initWhiteboard();
   // Esc closes the pill first, like every other overlay in the room; dialogs
   // keep their own native Esc handling.
   document.addEventListener("keydown", (event) => {
@@ -155,7 +157,10 @@ export function initRoom(): void {
   byId("b-fullscreen").addEventListener("click", () => void toggleScreenFullscreen());
   document.addEventListener("fullscreenchange", () => paintStageTools());
 
-  media.setMediaEvents({
+  const wbMediaEvents: media.MediaEvents & {
+    onCanvas: (label: string, data: ArrayBuffer) => void;
+    onCanvasMessage: (label: string, data: ArrayBuffer) => void;
+  } = {
     onLocal: () => undefined,
     onRemoteVideo: (trackId, stream, index, kind) => {
       // The SFU's screen shape is a Camera+Screen pair for *every* wanted
@@ -199,7 +204,14 @@ export function initRoom(): void {
     onAudioBlocked: (error) => setError("room-error", t("room.playbackBlocked", { error })),
     onScreenEnded: () => void endLocalShare(true),
     onReaction: (event) => onReaction(event),
-  });
+    // Whiteboard (Wave4-T2): validated canvas payloads off the data channels.
+    // media.ts dispatches these beside onReaction; both spellings are offered
+    // so the room lands whichever name the media layer settled on, and the
+    // cast keeps the reaction contract above byte-identical.
+    onCanvas: (label: string, data: ArrayBuffer) => onCanvasMessage(label, data),
+    onCanvasMessage: (label: string, data: ArrayBuffer) => onCanvasMessage(label, data),
+  };
+  media.setMediaEvents(wbMediaEvents);
 
   // Dynamic control labels follow the language.
   document.addEventListener("or:lang", () => {
@@ -214,6 +226,7 @@ export function initRoom(): void {
     renderChatBadge();
     renderChat();
     renderSharePanel();
+    paintWbChrome();
   });
   paintMicCam();
   paintShareControls();
@@ -270,6 +283,7 @@ export async function enterRoom(id: string): Promise<void> {
   removeTarget = null;
   closeReactionPicker();
   clearReactionSurfaces();
+  resetWhiteboard();
   byId("tiles").replaceChildren();
   byId("stage-empty").hidden = true;
   byId("stage-head").hidden = true;
@@ -1570,7 +1584,6 @@ function buildMoreMenu(): void {
   // overflow lists only tools this build does not implement.
   const shells: Array<{ key: string; icon: IconName }> = [
     { key: "room.polls", icon: "poll" },
-    { key: "room.whiteboard", icon: "whiteboard" },
     { key: "room.hostTools", icon: "shield" },
     { key: "room.dialpad", icon: "dialpad" },
   ];
@@ -1620,6 +1633,7 @@ function leaveRoom(notice?: string): void {
   removeTarget = null;
   closeReactionPicker();
   clearReactionSurfaces();
+  resetWhiteboard();
   // No chat, no unread, no raised hand, no speaking. The speaking poll is
   // stopped inside `media.teardown()` above, with the rest of the capture.
   chatLines = [];
@@ -1651,3 +1665,1336 @@ function leaveRoom(notice?: string): void {
   setError("welcome-error", notice ?? null);
 }
 
+/* -- whiteboard (Wave 4) ----------------------------------------------------- */
+
+/**
+ * The board the room draws on: a 16:9 sheet per page (up to 10), committed
+ * objects keyed by (author, localSeq), live remote strokes, fading lasers,
+ * and per-author undo/redo. Wire truth comes only from broadcasts
+ * (BoardStateBroadcast / ObjectCommitBroadcast / ...); local commits are
+ * shown optimistically and reconciled by key when the broadcast lands.
+ *
+ * Transport note: the bytes ride the publisher data channels through
+ * media.ts. The room reaches that layer through a feature-detected adapter
+ * (`sendCanvas`/`sendCanvasMessage`, beside the `onCanvas` media event
+ * registered in initRoom): these are the names the reactions pattern uses
+ * (`sendReaction`/`onReaction`), and the adapter degrades to dropping the
+ * send rather than throwing when a channel is closed or too far behind.
+ */
+type WbToolName = "pen" | "highlighter" | "arrow" | "rect" | "text" | "laser" | "eraser";
+
+const WB_TOOL_NAMES: readonly WbToolName[] = ["pen", "highlighter", "arrow", "rect", "text", "laser", "eraser"];
+/** The eight palette colours as packed 0xRRGGBBAA (the swatches in index.html). */
+const WB_COLORS: readonly number[] = [
+  0x111827ff, 0xdc2626ff, 0xea580cff, 0xd97706ff, 0x16a34aff, 0x2563ebff, 0x7c3aedff, 0xdb2777ff,
+];
+const WB_COLOR_KEYS: readonly string[] = [
+  "wb.colorBlack",
+  "wb.colorRed",
+  "wb.colorOrange",
+  "wb.colorAmber",
+  "wb.colorGreen",
+  "wb.colorBlue",
+  "wb.colorViolet",
+  "wb.colorPink",
+];
+/** Send cadence for stroke deltas and laser moves: 50 Hz. */
+const WB_SEND_INTERVAL_MS = 20;
+/** The eraser disc radius, in normalised (sheet-height) units. */
+const WB_ERASER_RADIUS = 0.03;
+
+interface WbBoardState {
+  open: boolean;
+  activePage: number;
+  pageCount: number;
+  ownerId: bigint;
+  allow: boolean;
+  revision: bigint;
+}
+
+type WbHistory =
+  | { kind: "commit"; obj: wbcodec.CommittedObject }
+  | { kind: "erase"; obj: wbcodec.CommittedObject }
+  | { kind: "clearMine"; page: number; objs: wbcodec.CommittedObject[] };
+
+type WbDrag =
+  | {
+      mode: "freehand";
+      seq: number;
+      tool: wbcodec.FreehandTool;
+      style: wbcodec.StrokeStyle;
+      page: number;
+      points: wbcodec.NormPoint[];
+      pending: wbcodec.NormPoint[];
+      isStartPending: boolean;
+      lastFlush: number;
+    }
+  | { mode: "shape"; shape: "arrow" | "rect"; page: number; start: wbcodec.NormPoint; end: wbcodec.NormPoint };
+
+interface WbLiveStroke {
+  author: bigint;
+  localSeq: number;
+  tool: wbcodec.FreehandTool;
+  style: wbcodec.StrokeStyle;
+  page: number;
+  points: wbcodec.NormPoint[];
+}
+
+interface WbLaserTrail {
+  sender: bigint;
+  page: number;
+  points: Array<{ x: number; y: number; at: number }>;
+  lastAt: number;
+}
+
+interface WbSnapshotAssembly {
+  total: number;
+  parts: Map<number, Uint8Array>;
+}
+
+let wbBoard: WbBoardState = { open: false, activePage: 0, pageCount: 1, ownerId: 0n, allow: true, revision: 0n };
+let wbPanelOpen = false;
+// The open/resync handshake can be clicked before the data channels finish
+// opening; without a retry that first click is dropped with no trace. Bounded:
+// 40 tries at 250 ms.
+let wbWireRetry: number | null = null;
+let wbWireAttempts = 0;
+let wbObjects = new Map<string, wbcodec.CommittedObject>();
+let wbLiveStrokes = new Map<string, WbLiveStroke>();
+let wbLasers = new Map<string, WbLaserTrail>();
+let wbSnapshots = new Map<number, WbSnapshotAssembly>();
+let wbMySeq = 0;
+let wbLocalZ = 0n;
+let wbTool: WbToolName = "pen";
+let wbColorIdx = 0;
+let wbWidthBp = 130;
+let wbUndoStack: WbHistory[] = [];
+let wbRedoStack: WbHistory[] = [];
+let wbDrag: WbDrag | null = null;
+let wbErasing = false;
+let wbTextAt: wbcodec.NormPoint | null = null;
+let wbTextCancel = false;
+let wbAnimId: number | null = null;
+let wbRect: wbcodec.ContentRect = { x: 0, y: 0, w: 0, h: 0 };
+let wbCssW = 0;
+let wbCssH = 0;
+let wbWarnedSend = false;
+
+function wbAuthorOf(participantId: string): bigint {
+  return fnv1a64(participantId);
+}
+
+/** This seat's wire author id (the FNV-1a-64 the reactions broadcast carries). */
+function wbMe(): bigint {
+  return wbAuthorOf(getMe()?.participant_id ?? "");
+}
+
+function wbIsOwner(): boolean {
+  return wbBoard.ownerId !== 0n && wbBoard.ownerId === wbMe();
+}
+
+function wbIsHost(): boolean {
+  const me = roster.find((p) => p.participant_id === getMe()?.participant_id);
+  return me?.role === "host" || me?.role === "cohost";
+}
+
+/** Who may draw: participants when the board allows it, else owner/host only. */
+function wbCanDraw(): boolean {
+  return wbBoard.allow || wbIsOwner() || wbIsHost();
+}
+
+function wbWarnOnce(what: string): void {
+  if (wbWarnedSend) return;
+  wbWarnedSend = true;
+  console.warn(`whiteboard: ${what}`);
+}
+
+type WbMediaAdapter = {
+  sendCanvas?: (label: wbcodec.CanvasChannel, bytes: Uint8Array) => boolean;
+  sendCanvasMessage?: (label: wbcodec.CanvasChannel, bytes: Uint8Array) => boolean;
+};
+
+/** Encode and write one canvas message on its channel. False when dropped. */
+function wbSend(label: wbcodec.CanvasChannel, msg: wbcodec.CanvasMsg): boolean {
+  let bytes: Uint8Array;
+  try {
+    bytes = wbcodec.encodeCanvasMessage(msg);
+  } catch (error) {
+    wbWarnOnce(`not encoding ${msg.type}: ${(error as Error).message}`);
+    return false;
+  }
+  const adapter = media as unknown as WbMediaAdapter;
+  const send = adapter.sendCanvas ?? adapter.sendCanvasMessage;
+  if (!send) {
+    wbWarnOnce("no canvas transport on media.ts (sendCanvas unavailable); sends dropped");
+    return false;
+  }
+  try {
+    return send(label, bytes);
+  } catch {
+    return false;
+  }
+}
+
+function wbSendControl(action: wbcodec.BoardAction): boolean {
+  return wbSend("or-rel", { type: "boardControl", action });
+}
+
+/** Open (when closed) and resync: the late-joiner's snapshot request. */
+function wbOpenWire(): void {
+  const openSent = wbBoard.open || wbSendControl({ kind: "open" });
+  const syncSent = wbSend("or-rel", { type: "resyncRequest", domain: wbcodec.RESYNC_DOMAIN_WHITEBOARD });
+  if ((!openSent || !syncSent) && wbPanelOpen && wbWireAttempts < 40 && wbWireRetry === null) {
+    wbWireAttempts += 1;
+    wbWireRetry = window.setTimeout(() => {
+      wbWireRetry = null;
+      if (wbPanelOpen && !wbBoard.open) wbOpenWire();
+    }, 250);
+  }
+}
+
+/** Stop the open/resync retry once the server's state arrives (or changed). */
+function settleWbWire(): void {
+  wbWireAttempts = 0;
+  if (wbWireRetry !== null) {
+    window.clearTimeout(wbWireRetry);
+    wbWireRetry = null;
+  }
+}
+
+function initWhiteboard(): void {
+  byId("b-whiteboard").addEventListener("click", () => {
+    if (wbPanelOpen) closeWhiteboardPanel(true);
+    else openWhiteboardPanel();
+  });
+  byId("wb-close").addEventListener("click", () => closeWhiteboardPanel(true));
+  byId("wb-undo").addEventListener("click", () => wbUndo());
+  byId("wb-redo").addEventListener("click", () => wbRedo());
+  byId("wb-clear-mine").addEventListener("click", () => wbClearMine());
+  byId("wb-clear-page").addEventListener("click", () => wbClearPage());
+  byId("wb-export").addEventListener("click", () => void wbDownloadPng());
+  byId("wb-allow").addEventListener("click", () => wbSendControl({ kind: "setAllowParticipantsDraw", allow: !wbBoard.allow }));
+  byId("wb-add-page").addEventListener("click", () => wbAddPage());
+  byId("wb-page-prev").addEventListener("click", () => wbSelectPage(wbBoard.activePage - 1));
+  byId("wb-page-next").addEventListener("click", () => wbSelectPage(wbBoard.activePage + 1));
+
+  // Tool / colour / width choices ride the buttons themselves.
+  byId("wb-panel").addEventListener("click", (event) => {
+    const el = (event.target as HTMLElement).closest<HTMLElement>("[data-wb-tool],[data-wb-color],[data-wb-width]");
+    if (!el) return;
+    if (el.dataset.wbTool) {
+      whiteboardSetTool(el.dataset.wbTool);
+    } else if (el.dataset.wbColor !== undefined) {
+      const idx = Number(el.dataset.wbColor);
+      if (Number.isInteger(idx) && idx >= 0 && idx < WB_COLORS.length) {
+        wbColorIdx = idx;
+        paintWbChrome();
+      }
+    } else if (el.dataset.wbWidth) {
+      const width = Number(el.dataset.wbWidth);
+      if (width >= wbcodec.MIN_STYLE_WIDTH_BP && width <= wbcodec.MAX_STYLE_WIDTH_BP) {
+        wbWidthBp = width;
+        paintWbChrome();
+      }
+    }
+  });
+
+  const canvas = byId<HTMLCanvasElement>("wb-canvas");
+  canvas.addEventListener("pointerdown", onWbPointerDown);
+  canvas.addEventListener("pointermove", onWbPointerMove);
+  canvas.addEventListener("pointerup", onWbPointerUp);
+  canvas.addEventListener("pointercancel", onWbPointerUp);
+
+  const textInput = byId<HTMLInputElement>("wb-text-input");
+  textInput.addEventListener("keydown", (event) => {
+    event.stopPropagation();
+    if (event.key === "Enter") closeWbTextEditor(true);
+    else if (event.key === "Escape") {
+      wbTextCancel = true;
+      closeWbTextEditor(false);
+    }
+  });
+  textInput.addEventListener("blur", () => {
+    if (!wbTextCancel) closeWbTextEditor(true);
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (!wbPanelOpen) return;
+    const target = event.target as HTMLElement | null;
+    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable) return;
+    if (!(event.ctrlKey || event.metaKey)) return;
+    const key = event.key.toLowerCase();
+    if (key === "z" && event.shiftKey) {
+      event.preventDefault();
+      wbRedo();
+    } else if (key === "z") {
+      event.preventDefault();
+      wbUndo();
+    } else if (key === "y") {
+      event.preventDefault();
+      wbRedo();
+    }
+  });
+
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => sizeWbCanvas()).observe(byId("wb-canvas-wrap"));
+  }
+  window.addEventListener("resize", () => sizeWbCanvas());
+  paintWbChrome();
+}
+
+/** Forget the board: room entered or left, no object carries over. */
+function resetWhiteboard(): void {
+  wbBoard = { open: false, activePage: 0, pageCount: 1, ownerId: 0n, allow: true, revision: 0n };
+  wbPanelOpen = false;
+  wbObjects = new Map();
+  wbLiveStrokes = new Map();
+  wbLasers = new Map();
+  wbSnapshots = new Map();
+  wbMySeq = 0;
+  wbLocalZ = 0n;
+  wbTool = "pen";
+  wbColorIdx = 0;
+  wbWidthBp = 130;
+  wbUndoStack = [];
+  wbRedoStack = [];
+  wbDrag = null;
+  wbErasing = false;
+  wbTextAt = null;
+  wbTextCancel = false;
+  if (wbAnimId !== null) {
+    cancelAnimationFrame(wbAnimId);
+    wbAnimId = null;
+  }
+  const input = document.getElementById("wb-text-input") as HTMLInputElement | null;
+  if (input) input.hidden = true;
+  paintWbPanel();
+  paintWbChrome();
+}
+
+function openWhiteboardPanel(): void {
+  wbPanelOpen = true;
+  paintWbPanel();
+  wbOpenWire();
+  sizeWbCanvas();
+  renderWb();
+}
+
+/** Close the panel; `sendClose` also tells the room (BoardControl close). */
+function closeWhiteboardPanel(sendClose: boolean): void {
+  wbPanelOpen = false;
+  cancelWbTextEditor();
+  wbDrag = null;
+  wbErasing = false;
+  if (sendClose) wbSendControl({ kind: "close" });
+  paintWbPanel();
+}
+
+function paintWbPanel(): void {
+  const panel = document.getElementById("wb-panel");
+  if (panel) panel.hidden = !wbPanelOpen;
+  document.querySelector(".stage")?.classList.toggle("wb-open", wbPanelOpen);
+  byId("b-whiteboard").setAttribute("aria-pressed", String(wbPanelOpen));
+}
+
+/** Repaint every whiteboard control that carries state (also on language change). */
+function paintWbChrome(): void {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>("[data-wb-tool]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.wbTool === wbTool));
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>("[data-wb-color]")) {
+    const idx = Number(btn.dataset.wbColor);
+    btn.setAttribute("aria-pressed", String(idx === wbColorIdx));
+    const key = WB_COLOR_KEYS[idx];
+    if (key) {
+      btn.setAttribute("aria-label", t(key));
+      btn.title = t(key);
+    }
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>("[data-wb-width]")) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.wbWidth) === wbWidthBp));
+  }
+  setText("wb-page-label", t("wb.page", { a: wbBoard.activePage + 1, b: wbBoard.pageCount }));
+  byId<HTMLButtonElement>("wb-page-prev").disabled = wbBoard.activePage <= 0;
+  byId<HTMLButtonElement>("wb-page-next").disabled = wbBoard.activePage >= wbBoard.pageCount - 1;
+  byId<HTMLButtonElement>("wb-add-page").disabled = wbBoard.pageCount >= wbcodec.MAX_WHITEBOARD_PAGES;
+  const allow = byId<HTMLButtonElement>("wb-allow");
+  allow.hidden = !(wbIsOwner() || wbIsHost());
+  allow.setAttribute("aria-pressed", String(wbBoard.allow));
+  byId<HTMLButtonElement>("wb-undo").disabled = wbUndoStack.length === 0;
+  byId<HTMLButtonElement>("wb-redo").disabled = wbRedoStack.length === 0;
+  byId<HTMLButtonElement>("wb-clear-page").disabled = !wbCanDraw();
+}
+
+/* -- inbound ------------------------------------------------------------------ */
+
+/** One validated canvas payload off a data channel. Malformed bytes never arrive. */
+function onCanvasMessage(label: string, data: ArrayBuffer | Uint8Array): void {
+  if (label !== "or-rt" && label !== "or-rel") return;
+  const decoded = wbcodec.decodeCanvasMessage(label, data);
+  if (!decoded.ok) return;
+  applyWbMsg(decoded.msg);
+}
+
+function applyWbMsg(msg: wbcodec.CanvasMsg): void {
+  switch (msg.type) {
+    case "laserBroadcast": {
+      const page = wbcodec.scopePage(msg.scope);
+      if (page === null) return;
+      const at = performance.now();
+      const key = msg.senderId.toString();
+      let trail = wbLasers.get(key);
+      if (!trail) {
+        trail = { sender: msg.senderId, page, points: [], lastAt: at };
+        wbLasers.set(key, trail);
+      }
+      trail.page = page;
+      trail.lastAt = at;
+      trail.points.push({ x: msg.x, y: msg.y, at });
+      if (trail.points.length > wbcodec.LASER_TRAIL_POINTS) {
+        trail.points.splice(0, trail.points.length - wbcodec.LASER_TRAIL_POINTS);
+      }
+      ensureWbAnim();
+      return;
+    }
+    case "strokeDeltaBroadcast": {
+      const page = wbcodec.scopePage(msg.scope);
+      if (page === null) return;
+      const key = wbcodec.objectKey(msg.author, msg.localSeq);
+      let live = wbLiveStrokes.get(key);
+      if (msg.isStart || !live) {
+        live = {
+          author: msg.author,
+          localSeq: msg.localSeq,
+          tool: msg.tool,
+          style: msg.style,
+          page,
+          points: [],
+        };
+        wbLiveStrokes.set(key, live);
+      }
+      live.points.push(...msg.points);
+      ensureWbAnim();
+      renderWb();
+      return;
+    }
+    case "boardStateBroadcast": {
+      settleWbWire();
+      wbBoard = {
+        open: msg.open,
+        activePage: msg.activePage,
+        pageCount: msg.pageCount,
+        ownerId: msg.ownerId,
+        allow: msg.allowParticipantsDraw,
+        revision: msg.revision,
+      };
+      if (!msg.open) wbPanelOpen = false;
+      paintWbPanel();
+      paintWbChrome();
+      renderWb();
+      return;
+    }
+    case "objectCommitBroadcast": {
+      const page = wbcodec.scopePage(msg.scope);
+      if (page === null) return;
+      const obj: wbcodec.CommittedObject = {
+        author: msg.author,
+        localSeq: msg.localSeq,
+        zOrder: msg.zOrder,
+        page,
+        data: msg.data,
+      };
+      wbObjects.set(wbcodec.objectKey(obj.author, obj.localSeq), obj);
+      wbLiveStrokes.delete(wbcodec.objectKey(obj.author, obj.localSeq));
+      if (msg.zOrder > wbLocalZ) wbLocalZ = msg.zOrder;
+      renderWb();
+      return;
+    }
+    case "objectEraseBroadcast": {
+      wbObjects.delete(wbcodec.objectKey(msg.targetAuthor, msg.targetSeq));
+      wbLiveStrokes.delete(wbcodec.objectKey(msg.targetAuthor, msg.targetSeq));
+      renderWb();
+      return;
+    }
+    case "boardClearBroadcast": {
+      const page = wbcodec.scopePage(msg.scope);
+      if (page === null) return;
+      for (const [key, obj] of wbObjects) {
+        if (obj.page !== page) continue;
+        if (msg.clearMode === wbcodec.CLEAR_PAGE || obj.author === msg.actorId) wbObjects.delete(key);
+      }
+      renderWb();
+      return;
+    }
+    case "boardSnapshotChunk": {
+      applyWbSnapshotChunk(msg);
+      return;
+    }
+    default:
+      // Client-to-SFU forms (laserMove, strokeDelta, objectCommit, ...) and
+      // requests are never room truth inbound: the broadcast is.
+      return;
+  }
+}
+
+function applyWbSnapshotChunk(msg: Extract<wbcodec.CanvasMsg, { type: "boardSnapshotChunk" }>): void {
+  let assembly = wbSnapshots.get(msg.snapshotId);
+  if (!assembly || assembly.total !== msg.totalChunks) {
+    assembly = { total: msg.totalChunks, parts: new Map() };
+    wbSnapshots.set(msg.snapshotId, assembly);
+  }
+  assembly.parts.set(msg.chunkIdx, msg.payload);
+  if (assembly.parts.size < assembly.total) return;
+  wbSnapshots.delete(msg.snapshotId);
+  const ordered: Uint8Array[] = [];
+  let totalLen = 0;
+  for (let i = 0; i < assembly.total; i++) {
+    const part = assembly.parts.get(i);
+    if (!part) return;
+    ordered.push(part);
+    totalLen += part.length;
+  }
+  const joined = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const part of ordered) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  // The payload stream opens with BoardStateBroadcast, then one
+  // ObjectCommitBroadcast per object; apply each through the live path.
+  for (const inner of wbcodec.parseSnapshotPayload(joined)) applyWbMsg(inner);
+}
+
+/* -- rendering ------------------------------------------------------------------ */
+
+function wbActiveObjects(): wbcodec.CommittedObject[] {
+  return [...wbObjects.values()]
+    .filter((obj) => obj.page === wbBoard.activePage)
+    .sort((a, b) => (a.zOrder < b.zOrder ? -1 : a.zOrder > b.zOrder ? 1 : 0));
+}
+
+function wbAuthorName(author: bigint): string {
+  for (const person of roster) {
+    if (wbAuthorOf(person.participant_id) === author) return person.name || person.participant_id;
+  }
+  return `#${author.toString(16).slice(-6)}`;
+}
+
+function wbPxWidth(style: wbcodec.StrokeStyle, rect: wbcodec.ContentRect): number {
+  return Math.max(1, (style.widthBp / 10000) * Math.max(rect.w, rect.h));
+}
+
+function wbScreen(rect: wbcodec.ContentRect, p: wbcodec.NormPoint): { x: number; y: number } {
+  return wbcodec.normToScreen(rect, p);
+}
+
+function drawWbFreehand(
+  ctx: CanvasRenderingContext2D,
+  rect: wbcodec.ContentRect,
+  tool: wbcodec.FreehandTool,
+  style: wbcodec.StrokeStyle,
+  points: readonly wbcodec.NormPoint[],
+): void {
+  if (points.length === 0) return;
+  ctx.save();
+  ctx.strokeStyle = wbcodec.rgbaCss(style.colorRgba);
+  ctx.fillStyle = wbcodec.rgbaCss(style.colorRgba);
+  ctx.lineWidth = wbPxWidth(style, rect);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  if (tool === wbcodec.TOOL.highlighter) ctx.globalAlpha = 0.45;
+  const first = wbScreen(rect, points[0] as wbcodec.NormPoint);
+  if (points.length === 1) {
+    ctx.beginPath();
+    ctx.arc(first.x, first.y, Math.max(1, ctx.lineWidth / 2), 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.beginPath();
+    ctx.moveTo(first.x, first.y);
+    for (let i = 1; i < points.length; i++) {
+      const p = wbScreen(rect, points[i] as wbcodec.NormPoint);
+      ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawWbObject(ctx: CanvasRenderingContext2D, rect: wbcodec.ContentRect, data: wbcodec.CanvasObjectData): void {
+  switch (data.kind) {
+    case "freehand":
+      drawWbFreehand(ctx, rect, data.tool, data.style, data.points);
+      return;
+    case "arrow": {
+      const a = wbScreen(rect, data.start);
+      const b = wbScreen(rect, data.end);
+      ctx.save();
+      ctx.strokeStyle = wbcodec.rgbaCss(data.style.colorRgba);
+      ctx.lineWidth = wbPxWidth(data.style, rect);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      const angle = Math.atan2(b.y - a.y, b.x - a.x);
+      const head = Math.max(12, ctx.lineWidth * 3.5);
+      ctx.moveTo(b.x, b.y);
+      ctx.lineTo(b.x - head * Math.cos(angle - Math.PI / 6), b.y - head * Math.sin(angle - Math.PI / 6));
+      ctx.moveTo(b.x, b.y);
+      ctx.lineTo(b.x - head * Math.cos(angle + Math.PI / 6), b.y - head * Math.sin(angle + Math.PI / 6));
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+    case "rect": {
+      const min = wbScreen(rect, data.min);
+      const max = wbScreen(rect, data.max);
+      ctx.save();
+      ctx.strokeStyle = wbcodec.rgbaCss(data.style.colorRgba);
+      ctx.lineWidth = wbPxWidth(data.style, rect);
+      ctx.strokeRect(min.x, min.y, max.x - min.x, max.y - min.y);
+      ctx.restore();
+      return;
+    }
+    case "text": {
+      const at = wbScreen(rect, data.pos);
+      const fontPx = Math.max(8, (data.fontSizeBp / 10000) * Math.max(rect.w, rect.h));
+      ctx.save();
+      ctx.fillStyle = wbcodec.rgbaCss(data.colorRgba);
+      ctx.font = `${fontPx}px sans-serif`;
+      ctx.textBaseline = "alphabetic";
+      const lines = data.text.split("\n");
+      lines.forEach((line, i) => {
+        ctx.fillText(line, at.x, at.y + i * fontPx * 1.15);
+      });
+      ctx.restore();
+      return;
+    }
+  }
+}
+
+/** Draw the active page into `ctx` (caller sets the transform). */
+function drawWbBoard(
+  ctx: CanvasRenderingContext2D,
+  cssW: number,
+  cssH: number,
+  rect: wbcodec.ContentRect,
+  opts: { live: boolean; lasers: boolean },
+): void {
+  ctx.fillStyle = "#26262b";
+  ctx.fillRect(0, 0, cssW, cssH);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rect.x, rect.y, rect.w, rect.h);
+  ctx.clip();
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+  for (const obj of wbActiveObjects()) drawWbObject(ctx, rect, obj.data);
+  if (opts.live) {
+    // Remote in-flight strokes, each tagged with its author's name at the
+    // first point so a live stroke is attributable while it is drawn.
+    for (const live of wbLiveStrokes.values()) {
+      if (live.page !== wbBoard.activePage || live.points.length === 0) continue;
+      drawWbFreehand(ctx, rect, live.tool, live.style, live.points);
+      const first = wbScreen(rect, live.points[0] as wbcodec.NormPoint);
+      ctx.save();
+      ctx.font = "600 12px sans-serif";
+      ctx.fillStyle = "rgba(17,24,39,0.85)";
+      ctx.fillText(wbAuthorName(live.author), first.x + 8, first.y - 8);
+      ctx.restore();
+    }
+    if (wbDrag?.mode === "freehand") {
+      drawWbFreehand(ctx, rect, wbDrag.tool, wbDrag.style, wbDrag.points);
+    } else if (wbDrag?.mode === "shape") {
+      if (wbDrag.shape === "arrow") {
+        drawWbObject(ctx, rect, {
+          kind: "arrow",
+          style: wbCurrentStyle(),
+          start: wbDrag.start,
+          end: wbDrag.end,
+        });
+      } else {
+        drawWbObject(ctx, rect, {
+          kind: "rect",
+          style: wbCurrentStyle(),
+          min: { x: Math.min(wbDrag.start.x, wbDrag.end.x), y: Math.min(wbDrag.start.y, wbDrag.end.y) },
+          max: { x: Math.max(wbDrag.start.x, wbDrag.end.x), y: Math.max(wbDrag.start.y, wbDrag.end.y) },
+        });
+      }
+    }
+  }
+  if (opts.lasers) drawWbLasers(ctx, rect);
+  ctx.restore();
+  ctx.save();
+  ctx.strokeStyle = "#d4d4d8";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1);
+  ctx.restore();
+}
+
+function pruneWbLasers(now: number): void {
+  for (const [key, trail] of wbLasers) {
+    if (now - trail.lastAt > wbcodec.LASER_FADE_MS) wbLasers.delete(key);
+  }
+}
+
+function drawWbLasers(ctx: CanvasRenderingContext2D, rect: wbcodec.ContentRect): void {
+  const now = performance.now();
+  pruneWbLasers(now);
+  for (const trail of wbLasers.values()) {
+    if (trail.page !== wbBoard.activePage || trail.points.length === 0) continue;
+    const alpha = Math.max(0, 1 - (now - trail.lastAt) / wbcodec.LASER_FADE_MS);
+    if (alpha <= 0) continue;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = "#e11d48";
+    ctx.fillStyle = "#e11d48";
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    trail.points.forEach((pt, i) => {
+      const sx = rect.x + (pt.x / 65535) * rect.w;
+      const sy = rect.y + (pt.y / 65535) * rect.h;
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+    ctx.stroke();
+    const head = trail.points[trail.points.length - 1] as { x: number; y: number };
+    ctx.beginPath();
+    ctx.arc(rect.x + (head.x / 65535) * rect.w, rect.y + (head.y / 65535) * rect.h, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function sizeWbCanvas(): void {
+  const wrap = document.getElementById("wb-canvas-wrap");
+  const canvas = document.getElementById("wb-canvas") as HTMLCanvasElement | null;
+  if (!wrap || !canvas) return;
+  const cw = wrap.clientWidth;
+  const ch = wrap.clientHeight;
+  if (!cw || !ch) return;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(cw * dpr);
+  canvas.height = Math.round(ch * dpr);
+  wbCssW = cw;
+  wbCssH = ch;
+  wbRect = wbcodec.fitContain(cw, ch);
+  renderWb();
+}
+
+function renderWb(): void {
+  const canvas = document.getElementById("wb-canvas") as HTMLCanvasElement | null;
+  if (!canvas || canvas.width === 0 || wbCssW === 0) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const dpr = window.devicePixelRatio || 1;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawWbBoard(ctx, wbCssW, wbCssH, wbRect, { live: true, lasers: true });
+}
+
+function wbNeedsAnim(now: number): boolean {
+  for (const trail of wbLasers.values()) {
+    if (trail.page === wbBoard.activePage && now - trail.lastAt <= wbcodec.LASER_FADE_MS) return true;
+  }
+  for (const live of wbLiveStrokes.values()) {
+    if (live.page === wbBoard.activePage) return true;
+  }
+  return wbDrag !== null;
+}
+
+/** The idle loop is off: rAF runs only while lasers/live strokes/drags exist. */
+function ensureWbAnim(): void {
+  if (wbAnimId !== null) return;
+  wbAnimId = requestAnimationFrame(() => {
+    wbAnimId = null;
+    pruneWbLasers(performance.now());
+    renderWb();
+    if (wbNeedsAnim(performance.now())) ensureWbAnim();
+  });
+}
+
+/* -- local drawing -------------------------------------------------------------- */
+
+function wbCurrentStyle(): wbcodec.StrokeStyle {
+  return { colorRgba: WB_COLORS[wbColorIdx] as number, widthBp: wbWidthBp };
+}
+
+function wbCurrentFreehandStyle(tool: wbcodec.FreehandTool): wbcodec.StrokeStyle {
+  const base = wbCurrentStyle();
+  if (tool === wbcodec.TOOL.highlighter) {
+    return { colorRgba: base.colorRgba, widthBp: Math.min(wbcodec.MAX_STYLE_WIDTH_BP, base.widthBp * 2) };
+  }
+  return base;
+}
+
+/** Send one committed object and show it at once; the broadcast reconciles z. */
+function wbCommitObject(data: wbcodec.CanvasObjectData, seq: number, page: number, recordUndo: boolean): void {
+  const obj: wbcodec.CommittedObject = {
+    author: wbMe(),
+    localSeq: seq,
+    zOrder: (wbLocalZ += 1n),
+    page,
+    data,
+  };
+  wbSend("or-rel", { type: "objectCommit", scope: wbcodec.pageScope(page), localSeq: seq, data });
+  wbObjects.set(wbcodec.objectKey(obj.author, obj.localSeq), obj);
+  if (recordUndo) {
+    wbUndoStack.push({ kind: "commit", obj });
+    wbRedoStack = [];
+  }
+  paintWbChrome();
+  renderWb();
+}
+
+function wbFlushDelta(drag: Extract<WbDrag, { mode: "freehand" }>): void {
+  while (drag.pending.length > 0) {
+    const chunk = drag.pending.splice(0, wbcodec.MAX_DELTA_POINTS);
+    wbSend("or-rt", {
+      type: "strokeDelta",
+      scope: wbcodec.pageScope(drag.page),
+      localSeq: drag.seq,
+      tool: drag.tool,
+      style: drag.style,
+      isStart: drag.isStartPending,
+      points: chunk,
+    });
+    drag.isStartPending = false;
+  }
+  drag.lastFlush = performance.now();
+}
+
+function wbFinishFreehand(drag: Extract<WbDrag, { mode: "freehand" }>): void {
+  wbFlushDelta(drag);
+  const simplified = wbcodec.simplifyCommit(drag.points);
+  if (simplified.length === 0) return;
+  wbCommitObject(
+    { kind: "freehand", tool: drag.tool, style: drag.style, points: simplified },
+    drag.seq,
+    drag.page,
+    true,
+  );
+}
+
+function wbEraseAt(p: wbcodec.NormPoint): void {
+  if (!wbCanDraw()) return;
+  const desc = [...wbActiveObjects()].reverse();
+  const hit = wbcodec.hitTestObject(desc, p, WB_ERASER_RADIUS);
+  if (!hit) return;
+  wbSend("or-rel", {
+    type: "objectErase",
+    scope: wbcodec.pageScope(hit.page),
+    targetAuthor: hit.author,
+    targetSeq: hit.localSeq,
+  });
+  wbObjects.delete(wbcodec.objectKey(hit.author, hit.localSeq));
+  if (hit.author === wbMe()) {
+    wbUndoStack.push({ kind: "erase", obj: hit });
+    wbRedoStack = [];
+    paintWbChrome();
+  }
+  renderWb();
+}
+
+function wbPointerNorm(event: PointerEvent): wbcodec.NormPoint | null {
+  const canvas = byId<HTMLCanvasElement>("wb-canvas");
+  const box = canvas.getBoundingClientRect();
+  return wbcodec.screenToNorm(wbRect, event.clientX - box.left, event.clientY - box.top);
+}
+
+function wbSendLaser(page: number, x: number, y: number): void {
+  wbSend("or-rt", { type: "laserMove", scope: wbcodec.pageScope(page), x, y });
+  const at = performance.now();
+  const key = wbMe().toString();
+  let trail = wbLasers.get(key);
+  if (!trail) {
+    trail = { sender: wbMe(), page, points: [], lastAt: at };
+    wbLasers.set(key, trail);
+  }
+  trail.page = page;
+  trail.lastAt = at;
+  trail.points.push({ x, y, at });
+  if (trail.points.length > wbcodec.LASER_TRAIL_POINTS) {
+    trail.points.splice(0, trail.points.length - wbcodec.LASER_TRAIL_POINTS);
+  }
+  ensureWbAnim();
+}
+
+function onWbPointerDown(event: PointerEvent): void {
+  try {
+    byId<HTMLCanvasElement>("wb-canvas").setPointerCapture(event.pointerId);
+  } catch {
+    /* capture is a nicety; the drag still tracks moves over the canvas */
+  }
+  if (wbTool === "laser") {
+    const p = wbPointerNorm(event);
+    if (p) wbSendLaser(wbBoard.activePage, p.x, p.y);
+    return;
+  }
+  if (!wbCanDraw()) {
+    flashMessage(t("wb.drawDenied"), "warn");
+    return;
+  }
+  const p = wbPointerNorm(event);
+  if (!p) return;
+  if (wbTool === "text") {
+    openWbTextEditor(p);
+    return;
+  }
+  if (wbTool === "eraser") {
+    wbErasing = true;
+    wbEraseAt(p);
+    return;
+  }
+  if (wbTool === "pen" || wbTool === "highlighter") {
+    const seq = ++wbMySeq;
+    const tool: wbcodec.FreehandTool = wbTool === "pen" ? wbcodec.TOOL.pen : wbcodec.TOOL.highlighter;
+    wbDrag = {
+      mode: "freehand",
+      seq,
+      tool,
+      style: wbCurrentFreehandStyle(tool),
+      page: wbBoard.activePage,
+      points: [p],
+      pending: [p],
+      isStartPending: true,
+      lastFlush: 0,
+    };
+    wbFlushDelta(wbDrag);
+    ensureWbAnim();
+    renderWb();
+    return;
+  }
+  // arrow | rect
+  wbDrag = { mode: "shape", shape: wbTool, page: wbBoard.activePage, start: p, end: p };
+  ensureWbAnim();
+  renderWb();
+}
+
+function onWbPointerMove(event: PointerEvent): void {
+  if (wbTool === "laser" && !wbDrag) {
+    const p = wbPointerNorm(event);
+    if (p) wbSendLaser(wbBoard.activePage, p.x, p.y);
+    return;
+  }
+  const p = wbPointerNorm(event);
+  if (!p) return;
+  if (wbErasing && wbTool === "eraser") {
+    wbEraseAt(p);
+    return;
+  }
+  if (!wbDrag) return;
+  if (wbDrag.mode === "freehand") {
+    const last = wbDrag.points[wbDrag.points.length - 1] as wbcodec.NormPoint;
+    if (!wbcodec.sampleKept(last, p)) return;
+    wbDrag.points.push(p);
+    wbDrag.pending.push(p);
+    if (performance.now() - wbDrag.lastFlush >= WB_SEND_INTERVAL_MS) wbFlushDelta(wbDrag);
+    renderWb();
+    return;
+  }
+  wbDrag.end = p;
+  renderWb();
+}
+
+function onWbPointerUp(): void {
+  wbErasing = false;
+  if (!wbDrag) return;
+  const drag = wbDrag;
+  wbDrag = null;
+  if (drag.mode === "freehand") {
+    wbFinishFreehand(drag);
+    return;
+  }
+  if (drag.start.x === drag.end.x && drag.start.y === drag.end.y) return;
+  const style = wbCurrentStyle();
+  const seq = ++wbMySeq;
+  if (drag.shape === "arrow") {
+    wbCommitObject({ kind: "arrow", style, start: drag.start, end: drag.end }, seq, drag.page, true);
+  } else {
+    wbCommitObject(
+      {
+        kind: "rect",
+        style,
+        min: { x: Math.min(drag.start.x, drag.end.x), y: Math.min(drag.start.y, drag.end.y) },
+        max: { x: Math.max(drag.start.x, drag.end.x), y: Math.max(drag.start.y, drag.end.y) },
+      },
+      seq,
+      drag.page,
+      true,
+    );
+  }
+}
+
+/* -- text tool ------------------------------------------------------------------- */
+
+/** Strip anything the wire refuses (controls other than newline), then cap bytes. */
+function wbSanitizeText(raw: string): string {
+  let out = "";
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0) as number;
+    const control = cp < 0x20 || (cp >= 0x7f && cp <= 0x9f);
+    if (!control) out += ch;
+  }
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(out);
+  while (bytes.length > wbcodec.MAX_TEXT_BYTES) {
+    out = out.slice(0, -1);
+    bytes = encoder.encode(out);
+  }
+  return out;
+}
+
+function openWbTextEditor(p: wbcodec.NormPoint): void {
+  wbTextAt = p;
+  wbTextCancel = false;
+  const input = byId<HTMLInputElement>("wb-text-input");
+  const wrap = byId("wb-canvas-wrap");
+  const f = wbcodec.normFloat(p);
+  const left = wbRect.x + f.x * wbRect.w;
+  const top = wbRect.y + f.y * wbRect.h;
+  input.style.left = `${Math.max(0, Math.min(left, Math.max(0, wrap.clientWidth - 252)))}px`;
+  input.style.top = `${Math.max(0, Math.min(top, Math.max(0, wrap.clientHeight - 44)))}px`;
+  input.value = "";
+  input.hidden = false;
+  input.focus();
+}
+
+function cancelWbTextEditor(): void {
+  wbTextCancel = true;
+  closeWbTextEditor(false);
+}
+
+function closeWbTextEditor(commit: boolean): void {
+  const at = wbTextAt;
+  if (!at) return;
+  const input = byId<HTMLInputElement>("wb-text-input");
+  const value = input.value;
+  input.hidden = true;
+  input.value = "";
+  wbTextAt = null;
+  if (!commit) return;
+  const text = wbSanitizeText(value);
+  if (text.trim().length === 0) return;
+  const seq = ++wbMySeq;
+  wbCommitObject(
+    {
+      kind: "text",
+      colorRgba: WB_COLORS[wbColorIdx] as number,
+      fontSizeBp: 200,
+      pos: at,
+      text,
+    },
+    seq,
+    wbBoard.activePage,
+    true,
+  );
+}
+
+/* -- undo / redo / clear / pages --------------------------------------------------- */
+
+/** Re-send one of my objects under its original sequence (undo of an erase). */
+function wbRecommit(obj: wbcodec.CommittedObject): void {
+  const restored: wbcodec.CommittedObject = { ...obj, zOrder: (wbLocalZ += 1n) };
+  wbSend("or-rel", {
+    type: "objectCommit",
+    scope: wbcodec.pageScope(obj.page),
+    localSeq: obj.localSeq,
+    data: obj.data,
+  });
+  wbObjects.set(wbcodec.objectKey(obj.author, obj.localSeq), restored);
+}
+
+/** Erase one of my objects by identity (the inverse of a commit). */
+function wbEraseObject(obj: wbcodec.CommittedObject): void {
+  wbSend("or-rel", {
+    type: "objectErase",
+    scope: wbcodec.pageScope(obj.page),
+    targetAuthor: obj.author,
+    targetSeq: obj.localSeq,
+  });
+  wbObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
+}
+
+function wbUndo(): void {
+  const entry = wbUndoStack.pop();
+  if (!entry) return;
+  if (entry.kind === "commit") wbEraseObject(entry.obj);
+  else if (entry.kind === "erase") wbRecommit(entry.obj);
+  else {
+    for (const obj of entry.objs) wbRecommit(obj);
+  }
+  wbRedoStack.push(entry);
+  paintWbChrome();
+  renderWb();
+}
+
+function wbRedo(): void {
+  const entry = wbRedoStack.pop();
+  if (!entry) return;
+  if (entry.kind === "commit") wbRecommit(entry.obj);
+  else if (entry.kind === "erase") wbEraseObject(entry.obj);
+  else {
+    for (const obj of entry.objs) wbEraseObject(obj);
+  }
+  wbUndoStack.push(entry);
+  paintWbChrome();
+  renderWb();
+}
+
+function wbClearMine(): void {
+  const page = wbBoard.activePage;
+  const mine = [...wbObjects.values()].filter((obj) => obj.page === page && obj.author === wbMe());
+  wbSend("or-rel", { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_MINE });
+  for (const obj of mine) wbObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
+  if (mine.length > 0) {
+    wbUndoStack.push({ kind: "clearMine", page, objs: mine });
+    wbRedoStack = [];
+  }
+  paintWbChrome();
+  renderWb();
+}
+
+function wbClearPage(): void {
+  if (!wbCanDraw()) {
+    flashMessage(t("wb.drawDenied"), "warn");
+    return;
+  }
+  const page = wbBoard.activePage;
+  wbSend("or-rel", { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_PAGE });
+  for (const [key, obj] of wbObjects) {
+    if (obj.page === page) wbObjects.delete(key);
+  }
+  // No undo entry: clearing a page removes other authors' objects, and undo
+  // is per-author own-objects only - there is nothing of mine to restore
+  // under their identities.
+  wbRedoStack = [];
+  paintWbChrome();
+  renderWb();
+}
+
+function wbAddPage(): void {
+  if (wbBoard.pageCount >= wbcodec.MAX_WHITEBOARD_PAGES) return;
+  wbSendControl({ kind: "addPage" });
+}
+
+function wbSelectPage(page: number): void {
+  if (page < 0 || page >= wbBoard.pageCount || page >= wbcodec.MAX_WHITEBOARD_PAGES) return;
+  if (page === wbBoard.activePage) return;
+  wbSendControl({ kind: "selectPage", page });
+}
+
+/* -- export ------------------------------------------------------------------------- */
+
+/** Render the active page alone (no lasers, no live strokes) at 1920x1080. */
+function wbExportCanvas(): HTMLCanvasElement | null {
+  const off = document.createElement("canvas");
+  off.width = 1920;
+  off.height = 1080;
+  const ctx = off.getContext("2d");
+  if (!ctx) return null;
+  drawWbBoard(ctx, 1920, 1080, { x: 0, y: 0, w: 1920, h: 1080 }, { live: false, lasers: false });
+  return off;
+}
+
+async function wbDownloadPng(): Promise<void> {
+  const off = wbExportCanvas();
+  if (!off) return;
+  const blob = await new Promise<Blob | null>((resolve) => off.toBlob(resolve, "image/png"));
+  if (!blob) return;
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `whiteboard-page-${wbBoard.activePage + 1}.png`;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** The export canvas as PNG bytes, base64 plus its length (the E2E proof). */
+async function wbExportPngBytes(): Promise<{ length: number; base64: string }> {
+  const off = wbExportCanvas();
+  if (!off) return { length: 0, base64: "" };
+  const blob = await new Promise<Blob | null>((resolve) => off.toBlob(resolve, "image/png"));
+  if (!blob) return { length: 0, base64: "" };
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  const base64 = btoa(binary);
+  return { length: base64.length, base64 };
+}
+
+/* -- hook surface (window.__or.wb, via hook.ts) -------------------------------------- */
+
+export interface WbStateView {
+  open: boolean;
+  activePage: number;
+  pageCount: number;
+  allowDraw: boolean;
+  owner: string;
+}
+
+export interface WbObjectView {
+  author: string;
+  localSeq: number;
+  z: string;
+  page: number;
+  kind: string;
+}
+
+export const getWhiteboardState = (): WbStateView => ({
+  open: wbBoard.open,
+  activePage: wbBoard.activePage,
+  pageCount: wbBoard.pageCount,
+  allowDraw: wbBoard.allow,
+  owner: wbBoard.ownerId.toString(),
+});
+
+/** Committed objects on the active page, in z order, with durable ids. */
+export const whiteboardObjects = (): WbObjectView[] =>
+  wbActiveObjects().map((obj) => ({
+    author: obj.author.toString(),
+    localSeq: obj.localSeq,
+    z: obj.zOrder.toString(),
+    page: obj.page,
+    kind: obj.data.kind,
+  }));
+
+/** Lasers (trails) alive on the active page: expired trails are pruned first. */
+export const whiteboardLaserCount = (): number => {
+  pruneWbLasers(performance.now());
+  let count = 0;
+  for (const trail of wbLasers.values()) {
+    if (trail.page === wbBoard.activePage) count += 1;
+  }
+  return count;
+};
+
+/** In-flight strokes on the active page: remote live strokes plus my drag. */
+export const whiteboardLiveStrokeCount = (): number => {
+  let count = wbDrag?.mode === "freehand" ? 1 : 0;
+  for (const live of wbLiveStrokes.values()) {
+    if (live.page === wbBoard.activePage) count += 1;
+  }
+  return count;
+};
+
+export const whiteboardPages = (): { activePage: number; pageCount: number; pages: number[] } => ({
+  activePage: wbBoard.activePage,
+  pageCount: wbBoard.pageCount,
+  pages: Array.from({ length: wbBoard.pageCount }, (_, i) => i),
+});
+
+export const whiteboardOpen = (): void => openWhiteboardPanel();
+export const whiteboardClose = (): void => closeWhiteboardPanel(true);
+
+export const whiteboardSetTool = (name: string): void => {
+  const tool = WB_TOOL_NAMES.find((candidate) => candidate === name);
+  if (!tool) return;
+  wbTool = tool;
+  paintWbChrome();
+};
+
+export const whiteboardSetAllowDraw = (allow: boolean): void => {
+  wbSendControl({ kind: "setAllowParticipantsDraw", allow });
+};
+
+export const whiteboardExportPng = (): Promise<{ length: number; base64: string }> => wbExportPngBytes();
+export const whiteboardUndo = (): void => wbUndo();
+export const whiteboardRedo = (): void => wbRedo();
+export const whiteboardClearMine = (): void => wbClearMine();
+export const whiteboardClearPage = (): void => wbClearPage();
+export const whiteboardAddPage = (): void => wbAddPage();
+export const whiteboardSelectPage = (page: number): void => wbSelectPage(page);
+
+/** Feed normalised samples through the live filter + delta path, then commit. */
+export const whiteboardDrawStroke = (points: ReadonlyArray<{ x: number; y: number }>): void => {
+  if (!wbCanDraw()) return;
+  const kept: wbcodec.NormPoint[] = [];
+  for (const raw of points) {
+    const p = wbcodec.quantizePoint(raw.x, raw.y);
+    const last = kept[kept.length - 1] as wbcodec.NormPoint | undefined;
+    if (last !== undefined && !wbcodec.sampleKept(last, p)) continue;
+    kept.push(p);
+  }
+  if (kept.length === 0) return;
+  const seq = ++wbMySeq;
+  const page = wbBoard.activePage;
+  const tool: wbcodec.FreehandTool = wbTool === "highlighter" ? wbcodec.TOOL.highlighter : wbcodec.TOOL.pen;
+  const style = wbCurrentFreehandStyle(tool);
+  for (let i = 0; i < kept.length; i += wbcodec.MAX_DELTA_POINTS) {
+    wbSend("or-rt", {
+      type: "strokeDelta",
+      scope: wbcodec.pageScope(page),
+      localSeq: seq,
+      tool,
+      style,
+      isStart: i === 0,
+      points: kept.slice(i, i + wbcodec.MAX_DELTA_POINTS),
+    });
+  }
+  wbCommitObject({ kind: "freehand", tool, style, points: wbcodec.simplifyCommit(kept) }, seq, page, true);
+};
+
+export const whiteboardDrawRect = (a: { x: number; y: number }, b: { x: number; y: number }): void => {
+  if (!wbCanDraw()) return;
+  const pa = wbcodec.quantizePoint(a.x, a.y);
+  const pb = wbcodec.quantizePoint(b.x, b.y);
+  const seq = ++wbMySeq;
+  wbCommitObject(
+    {
+      kind: "rect",
+      style: wbCurrentStyle(),
+      min: { x: Math.min(pa.x, pb.x), y: Math.min(pa.y, pb.y) },
+      max: { x: Math.max(pa.x, pb.x), y: Math.max(pa.y, pb.y) },
+    },
+    seq,
+    wbBoard.activePage,
+    true,
+  );
+};
+
+export const whiteboardDrawArrow = (a: { x: number; y: number }, b: { x: number; y: number }): void => {
+  if (!wbCanDraw()) return;
+  const seq = ++wbMySeq;
+  wbCommitObject(
+    { kind: "arrow", style: wbCurrentStyle(), start: wbcodec.quantizePoint(a.x, a.y), end: wbcodec.quantizePoint(b.x, b.y) },
+    seq,
+    wbBoard.activePage,
+    true,
+  );
+};
+
+export const whiteboardAddText = (text: string, at: { x: number; y: number }): void => {
+  if (!wbCanDraw()) return;
+  const clean = wbSanitizeText(text);
+  if (clean.trim().length === 0) return;
+  const seq = ++wbMySeq;
+  wbCommitObject(
+    {
+      kind: "text",
+      colorRgba: WB_COLORS[wbColorIdx] as number,
+      fontSizeBp: 200,
+      pos: wbcodec.quantizePoint(at.x, at.y),
+      text: clean,
+    },
+    seq,
+    wbBoard.activePage,
+    true,
+  );
+};
+
+/** Move this seat's laser to a normalised point (sends LaserMove, draws locally). */
+export const whiteboardMoveLaser = (at: { x: number; y: number }): void => {
+  const p = wbcodec.quantizePoint(at.x, at.y);
+  wbSendLaser(wbBoard.activePage, p.x, p.y);
+  renderWb();
+};
+
+/** Erase the topmost object under a normalised point (the eraser, synthetically). */
+export const whiteboardEraseAt = (at: { x: number; y: number }): void => {
+  wbEraseAt(wbcodec.quantizePoint(at.x, at.y));
+};

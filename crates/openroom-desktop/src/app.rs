@@ -52,7 +52,9 @@ use crate::screens::{
 use crate::settings::{HwEncodeChoice, UserSettings};
 use crate::theme;
 use crate::timer::Delay;
+use crate::whiteboard::{WbMsg, WbState, WbTextEdit, WbTool};
 use crate::{link, theme::Tokens};
+use openroom_proto::canvas::{BoardAction, CanvasMsg, CanvasScope, ClearMode, NormPoint, ObjectId};
 
 /// Where the client is pointed when nothing says otherwise. A dev deployment is
 /// `openroomd` on the loopback interface; `OPENROOM_SERVER` overrides it.
@@ -412,6 +414,10 @@ pub struct App {
     /// thread reports, kept for the dock's care and tests. The write path
     /// in the media thread is authoritative; this is its mirror.
     pub data_channels_ready: (bool, bool, bool),
+    /// The whiteboard mirror: board state, the core scene, toolbar
+    /// selection and pointer state (see `crate::whiteboard`). Reset with
+    /// the presence on every teardown.
+    pub wb: WbState,
 }
 
 impl App {
@@ -533,6 +539,7 @@ impl App {
             reactions_picker_open: false,
             reaction_ticker: None,
             data_channels_ready: (false, false, false),
+            wb: WbState::default(),
         };
 
         // The persisted settings seed the device picks the lobby and the
@@ -1247,6 +1254,12 @@ pub enum Message {
     /// One reaction-clock tick: prune expired badges and drop the ticker
     /// when the overlay empties.
     ReactionTick,
+    /// A whiteboard interaction from the sheet/tablet: a canvas pointer
+    /// event, a toolbar or filmstrip press, or the inline text field.
+    Whiteboard(WbMsg),
+    /// One whiteboard-clock tick: prune expired live strokes/lasers and
+    /// drop the whiteboard ticker when the overlay empties.
+    WhiteboardTick,
     /// The chat composer's text changed.
     ChatInput(String),
     /// Send the composer's text to the room, trimming first; empty is ignored.
@@ -1489,6 +1502,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleReactions => toggle_reactions(app),
         Message::SendReaction(kind) => send_reaction(app, kind),
         Message::ReactionTick => prune_reactions(app),
+        Message::Whiteboard(msg) => return on_whiteboard_msg(app, msg),
+        Message::WhiteboardTick => whiteboard_tick(app),
         Message::ChatInput(value) => app.chat_input = value,
         Message::ChatSubmit => submit_chat(app),
         Message::ToggleShare => return toggle_share(app),
@@ -1791,6 +1806,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if let Some(ticker) = &app.reaction_ticker {
         subs.push(ticker.subscription().map(|_| Message::ReactionTick));
     }
+    if let Some(ticker) = &app.wb.wb_ticker {
+        subs.push(ticker.subscription().map(|_| Message::WhiteboardTick));
+    }
     if wants_frame_events(app) {
         subs.push(iced::window::frames().map(Message::Presented));
     }
@@ -2034,6 +2052,590 @@ fn send_reaction(app: &mut App, kind: ReactionKind) {
     live.handle.send(media::Command::SendReaction(kind));
 }
 
+/// Encode and dispatch one canvas message through the media thread: the
+/// whiteboard encoder picks the channel (realtime for laser/stroke
+/// deltas, reliable for the rest) and the publisher's write path applies
+/// its backpressure. No live meeting, no send — the board simply does not
+/// exist without one.
+fn send_canvas_msg(app: &App, msg: &CanvasMsg) {
+    let (kind, bytes) = crate::whiteboard::encode_outgoing(msg);
+    if let Some(live) = app
+        .meeting
+        .as_ref()
+        .and_then(|meeting| meeting.live.as_ref())
+    {
+        live.handle.send(media::Command::SendCanvas { kind, bytes });
+    }
+}
+
+fn send_canvas_msgs(app: &App, msgs: &[CanvasMsg]) {
+    for msg in msgs {
+        send_canvas_msg(app, msg);
+    }
+}
+
+/// Record this participant's FNV sender id as the whiteboard's local
+/// author, from the seat. Called on demand (every canvas entry point), so
+/// a reseat or a first broadcast before any toggle still attributes local
+/// commits and undo correctly.
+fn ensure_wb_author(app: &mut App) {
+    if let Some(me) = app.me() {
+        app.wb.set_local_author(sender_id_for_participant(me));
+    }
+}
+
+/// Whether this participant may draw right now (board open, and privileged
+/// or participant drawing allowed), refreshing the local author first.
+fn wb_can_draw(app: &mut App) -> bool {
+    ensure_wb_author(app);
+    app.wb.can_draw(crate::whiteboard::is_privileged(app))
+}
+
+/// Start the whiteboard ticker when the scene has a live streak to animate
+/// (the reaction ticker's gating: started on first activity, dropped at
+/// zero, so an idle board costs no tick at all).
+fn start_wb_ticker(app: &mut App) {
+    if app.wb.wb_ticker.is_none() && crate::whiteboard::wb_ticker_needed(&app.wb, reaction_now_ms())
+    {
+        tracing::debug!("whiteboard ticker started");
+        app.wb.wb_ticker = Some(crate::grid::Ticker::start(LIVE_FPS));
+    }
+}
+
+/// One whiteboard-clock tick: prune expired live strokes/lasers, refresh
+/// the live geometry, and drop the ticker once nothing is active.
+fn whiteboard_tick(app: &mut App) {
+    let now = reaction_now_ms();
+    let pruned = app.wb.scene.prune_ephemeral(now);
+    if pruned {
+        app.wb.invalidate_live();
+    }
+    if !crate::whiteboard::wb_ticker_needed(&app.wb, now) && app.wb.wb_ticker.take().is_some() {
+        tracing::debug!("whiteboard ticker stopped");
+    }
+}
+
+/// Undo on the active page (see `crate::whiteboard::undo`). A no-op while
+/// the board is closed or the text field owns the keyboard.
+fn whiteboard_undo(app: &mut App) {
+    if !app.wb.open {
+        return;
+    }
+    if let Some(msg) = crate::whiteboard::undo(&mut app.wb) {
+        send_canvas_msg(app, &msg);
+    }
+}
+
+/// Redo on the active page (see `crate::whiteboard::redo`).
+fn whiteboard_redo(app: &mut App) {
+    if !app.wb.open {
+        return;
+    }
+    if let Some(msg) = crate::whiteboard::redo(&mut app.wb) {
+        send_canvas_msg(app, &msg);
+    }
+}
+
+/// Stop this client's own screen share at once — the toggle-share live
+/// branch's own sequence — so the whiteboard can take the stage. The
+/// server closing the board on a share start is the mirror rule owned by
+/// `start_share`.
+fn stop_own_share_for_whiteboard(app: &mut App) {
+    let Some(meeting) = &app.meeting else {
+        return;
+    };
+    let Some(live) = &meeting.live else {
+        return;
+    };
+    live.handle.send(media::Command::SetScreen {
+        on: false,
+        target: app.share_target.clone(),
+    });
+    app.share_capture_intent = false;
+    app.pending_capture_target = None;
+    invalidate_share_start(app);
+}
+
+/// The dock/toolbar whiteboard toggle — the stage arbiter on this side:
+///
+/// - closing sends `BoardControl::Close` and clears local drawing state;
+/// - opening while this client presents stops this client's share first;
+/// - opening while another peer presents is refused for a non-host (the
+///   dock draws the control disabled on the same predicate, and the server
+///   refuses `Open` while a screen is authorized);
+/// - a host/co-host opening over a peer's share still sends `Open`, but the
+///   local mirror waits for the server's board-state broadcast rather than
+///   claiming a board the server may refuse.
+///
+/// Board state from the server is authoritative over the optimistic mirror
+/// in every case (see `handle_canvas_msg`).
+fn toggle_whiteboard(app: &mut App) -> Task<Message> {
+    ensure_wb_author(app);
+    if app.wb.open {
+        send_canvas_msg(
+            app,
+            &CanvasMsg::BoardControl {
+                action: BoardAction::Close,
+            },
+        );
+        app.wb.open = false;
+        app.wb.text_edit = None;
+        crate::whiteboard::cancel_drawing(&mut app.wb);
+        tracing::debug!("whiteboard closed");
+        return Task::none();
+    }
+    if app
+        .meeting
+        .as_ref()
+        .and_then(|meeting| meeting.live.as_ref())
+        .is_none()
+    {
+        return Task::none();
+    }
+    if crate::whiteboard::open_blocked(app) {
+        tracing::debug!("whiteboard open refused while another participant presents");
+        return Task::none();
+    }
+    if app
+        .screen_share
+        .as_ref()
+        .is_some_and(|screen| screen.sharing)
+    {
+        stop_own_share_for_whiteboard(app);
+    }
+    send_canvas_msg(
+        app,
+        &CanvasMsg::BoardControl {
+            action: BoardAction::Open,
+        },
+    );
+    let presenting = app
+        .meeting
+        .as_ref()
+        .is_some_and(|meeting| meeting.is_presenting());
+    if !presenting {
+        app.wb.open = true;
+    }
+    // One overlay at a time, like every other picker here.
+    app.reactions_picker_open = false;
+    app.devices_open = false;
+    app.settings_open = false;
+    close_share_picker(app);
+    tracing::debug!(presenting, "whiteboard open requested");
+    Task::none()
+}
+
+/// Export the active page as a PNG under `%USERPROFILE%/Downloads/OpenRoom/`
+/// through the core's atomic writer, and toast the full path. Synchronous
+/// on purpose: the raster is bounded (one page, software), and the toast
+/// must name the file that was actually written.
+fn export_whiteboard_png(app: &mut App) -> Task<Message> {
+    ensure_wb_author(app);
+    let page = app.wb.active_page;
+    let path = crate::whiteboard::export_path_for(
+        &crate::whiteboard::user_profile_dir(),
+        page,
+        crate::whiteboard::unix_ms_now(),
+    );
+    let result = match app.wb.scene.page(page) {
+        Some(page_obj) => {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            openroom_client_core::canvas::write_page_png_atomic(
+                &path,
+                page_obj,
+                openroom_client_core::canvas::EXPORT_WIDTH,
+                openroom_client_core::canvas::EXPORT_HEIGHT,
+            )
+        }
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no such whiteboard page",
+        )),
+    };
+    match result {
+        Ok(()) => {
+            let shown = path.display().to_string();
+            tracing::debug!(path = %shown, "whiteboard PNG export");
+            app.wb.export_toast = Some(shown);
+        }
+        Err(error) => {
+            tracing::debug!(error = %error, "whiteboard PNG export failed");
+            app.wb.export_toast = Some(format!("Export failed: {error}"));
+        }
+    }
+    Task::none()
+}
+
+/// Every whiteboard interaction: pointer translation lives in
+/// `crate::whiteboard` (the functions return the messages to send); this
+/// owns the media dispatch, the cache/ticker bookkeeping, and the Text
+/// tool's editor open/focus.
+fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
+    match msg {
+        WbMsg::Toggle => return toggle_whiteboard(app),
+        WbMsg::Tool(tool) => {
+            app.wb.tool = tool;
+            if tool != WbTool::Text {
+                app.wb.text_edit = None;
+            }
+            crate::whiteboard::cancel_drawing(&mut app.wb);
+        }
+        WbMsg::Color(rgba) => app.wb.color_rgba = rgba,
+        WbMsg::Width(bp) => app.wb.width_bp = bp.clamp(15, 400),
+        WbMsg::PointerPressed(p) => {
+            if !wb_can_draw(app) {
+                return Task::none();
+            }
+            if app.wb.tool == WbTool::Text {
+                // The inline editor opens at the click and takes focus at
+                // once: a native TextInput, so IME/Unikey composition works
+                // and Enter submits through its on_submit.
+                app.wb.text_edit = Some(WbTextEdit {
+                    pos: p,
+                    value: String::new(),
+                });
+                return operation::focus(meeting::wb_text_input_id());
+            }
+            if app.wb.text_edit.is_some() {
+                return Task::none();
+            }
+            let now = reaction_now_ms();
+            let out = crate::whiteboard::pointer_pressed(&mut app.wb, p, now);
+            send_canvas_msgs(app, &out);
+            start_wb_ticker(app);
+        }
+        WbMsg::PointerMoved(p, down) => {
+            if app.wb.text_edit.is_some() || !wb_can_draw(app) {
+                return Task::none();
+            }
+            let now = reaction_now_ms();
+            let out = crate::whiteboard::pointer_moved(&mut app.wb, p, down, now);
+            send_canvas_msgs(app, &out);
+            start_wb_ticker(app);
+        }
+        WbMsg::PointerReleased(p) => {
+            if app.wb.text_edit.is_some() || !wb_can_draw(app) {
+                return Task::none();
+            }
+            let now = reaction_now_ms();
+            let out = crate::whiteboard::pointer_released(&mut app.wb, p, now);
+            send_canvas_msgs(app, &out);
+            start_wb_ticker(app);
+        }
+        WbMsg::TextInput(value) => {
+            if let Some(edit) = &mut app.wb.text_edit {
+                edit.value = value;
+            }
+        }
+        WbMsg::TextSubmit => {
+            if wb_can_draw(app) {
+                if let Some(msg) = crate::whiteboard::commit_text_edit(&mut app.wb) {
+                    send_canvas_msg(app, &msg);
+                }
+            } else {
+                app.wb.text_edit = None;
+            }
+        }
+        WbMsg::TextCancel => app.wb.text_edit = None,
+        WbMsg::Undo => {
+            if !crate::whiteboard::shortcuts_suppressed(app.wb.text_edit.is_some()) {
+                whiteboard_undo(app);
+            }
+        }
+        WbMsg::Redo => {
+            if !crate::whiteboard::shortcuts_suppressed(app.wb.text_edit.is_some()) {
+                whiteboard_redo(app);
+            }
+        }
+        WbMsg::ClearMine => {
+            if app.wb.open {
+                let msg = crate::whiteboard::clear(&mut app.wb, ClearMode::ClearMine);
+                send_canvas_msg(app, &msg);
+            }
+        }
+        WbMsg::ClearPage => {
+            if app.wb.open {
+                let msg = crate::whiteboard::clear(&mut app.wb, ClearMode::ClearPage);
+                send_canvas_msg(app, &msg);
+            }
+        }
+        WbMsg::PrevPage => {
+            let page = app.wb.active_page;
+            if page > 0
+                && let Some(msg) = crate::whiteboard::select_page(&mut app.wb, page - 1)
+            {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        WbMsg::NextPage => {
+            let next = app.wb.active_page.saturating_add(1);
+            if next < app.wb.page_count
+                && let Some(msg) = crate::whiteboard::select_page(&mut app.wb, next)
+            {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        WbMsg::SelectPage(page) => {
+            if let Some(msg) = crate::whiteboard::select_page(&mut app.wb, page) {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        WbMsg::AddPage => {
+            if app.wb.open
+                && let Some(msg) = crate::whiteboard::add_page(&mut app.wb)
+            {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        WbMsg::SetAllowDraw(allow) => {
+            ensure_wb_author(app);
+            if crate::whiteboard::is_privileged(app) {
+                app.wb.allow_draw = allow;
+                send_canvas_msg(
+                    app,
+                    &CanvasMsg::BoardControl {
+                        action: BoardAction::SetAllowParticipantsDraw { allow },
+                    },
+                );
+            }
+        }
+        WbMsg::ExportPng => return export_whiteboard_png(app),
+        WbMsg::DismissToast => app.wb.export_toast = None,
+    }
+    Task::none()
+}
+
+/// Fold one decoded canvas broadcast into the whiteboard mirror. Server
+/// state is authoritative: board-state and snapshot application set the
+/// mirror's metadata outright, commits/erases/clears go through the core
+/// scene's apply APIs, live strokes/lasers feed the ephemeral overlay,
+/// and snapshot chunks reassemble through the core assembler. A commit
+/// whose revision jumps past the last seen one requests a (rate-limited)
+/// resync before the gap is folded in.
+fn handle_canvas_msg(app: &mut App, msg: CanvasMsg) {
+    ensure_wb_author(app);
+    let now = reaction_now_ms();
+    match msg {
+        CanvasMsg::BoardStateBroadcast {
+            open,
+            active_page,
+            page_count,
+            owner_id,
+            allow_participants_draw,
+            revision,
+        } => {
+            app.wb.scene.apply_board_state(
+                open,
+                active_page,
+                page_count,
+                owner_id,
+                allow_participants_draw,
+                revision,
+            );
+            let was_open = app.wb.open;
+            app.wb.open = open;
+            app.wb.allow_draw = allow_participants_draw;
+            app.wb.owner_id = owner_id;
+            app.wb.sync_from_scene();
+            if !open {
+                app.wb.text_edit = None;
+                crate::whiteboard::cancel_drawing(&mut app.wb);
+            }
+            app.wb.invalidate_committed();
+            if open != was_open {
+                tracing::debug!(open, "whiteboard open/close broadcast");
+            } else {
+                tracing::debug!(revision, "whiteboard state broadcast");
+            }
+        }
+        CanvasMsg::ObjectCommitBroadcast {
+            scope,
+            author,
+            local_seq,
+            z_order,
+            revision,
+            data,
+        } => {
+            let page = match scope {
+                CanvasScope::Whiteboard { page } => page,
+                CanvasScope::ScreenAnnotation { .. } => {
+                    tracing::debug!("screen-annotation commit ignored by the whiteboard");
+                    return;
+                }
+            };
+            if crate::whiteboard::revision_gap(app.wb.last_seen_revision, revision)
+                && crate::whiteboard::resync_allowed(app.wb.last_resync_ms, now)
+            {
+                app.wb.last_resync_ms = Some(now);
+                send_canvas_msg(
+                    app,
+                    &CanvasMsg::ResyncRequest {
+                        domain: crate::whiteboard::RESYNC_DOMAIN_WHITEBOARD,
+                    },
+                );
+                tracing::debug!(
+                    revision,
+                    last_seen = app.wb.last_seen_revision,
+                    "whiteboard revision gap; resync requested"
+                );
+            }
+            let id = ObjectId { author, local_seq };
+            app.wb
+                .scene
+                .apply_commit_broadcast_on_page(page, id, z_order, revision, data.clone());
+            if author == app.wb.local_author() {
+                app.wb
+                    .scene
+                    .note_local_commit_on_page(page, id, data.clone());
+            }
+            if revision > app.wb.last_seen_revision {
+                app.wb.last_seen_revision = revision;
+            }
+            app.wb.sync_from_scene();
+            app.wb.invalidate_committed();
+            tracing::debug!(
+                author,
+                seq = local_seq,
+                page,
+                revision,
+                "whiteboard object commit received"
+            );
+        }
+        CanvasMsg::ObjectEraseBroadcast {
+            target_author,
+            target_seq,
+            revision,
+            ..
+        } => {
+            app.wb.scene.apply_erase_broadcast_with_revision(
+                ObjectId {
+                    author: target_author,
+                    local_seq: target_seq,
+                },
+                revision,
+            );
+            if revision > app.wb.last_seen_revision {
+                app.wb.last_seen_revision = revision;
+            }
+            app.wb.sync_from_scene();
+            app.wb.invalidate_committed();
+            tracing::debug!(
+                author = target_author,
+                seq = target_seq,
+                revision,
+                "whiteboard object erase received"
+            );
+        }
+        CanvasMsg::BoardClearBroadcast {
+            scope,
+            clear_mode,
+            actor_id,
+            revision,
+        } => {
+            let page = match scope {
+                CanvasScope::Whiteboard { page } => page,
+                CanvasScope::ScreenAnnotation { .. } => return,
+            };
+            if page == app.wb.scene.active_page() {
+                app.wb
+                    .scene
+                    .apply_clear_with_revision(clear_mode, actor_id, revision);
+            } else {
+                app.wb.scene.apply_clear_on_page(page, clear_mode, actor_id);
+            }
+            if revision > app.wb.last_seen_revision {
+                app.wb.last_seen_revision = revision;
+            }
+            app.wb.sync_from_scene();
+            app.wb.invalidate_committed();
+            tracing::debug!(mode = ?clear_mode, actor_id, revision, "whiteboard clear received");
+        }
+        CanvasMsg::StrokeDeltaBroadcast {
+            scope,
+            author,
+            local_seq,
+            tool,
+            style,
+            is_start,
+            points,
+        } => {
+            // Live strokes have no page in the core overlay, so a delta for
+            // another page is not previewed here; its commit still lands on
+            // that page and shows on selection.
+            if scope != app.wb.scope() {
+                return;
+            }
+            app.wb
+                .scene
+                .feed_live_stroke(author, local_seq, tool, style, &points, is_start, now);
+            app.wb.invalidate_live();
+            start_wb_ticker(app);
+        }
+        CanvasMsg::LaserBroadcast {
+            scope,
+            sender_id,
+            seq,
+            x,
+            y,
+        } => {
+            if scope != app.wb.scope() {
+                return;
+            }
+            app.wb
+                .scene
+                .feed_laser(sender_id, seq, NormPoint { x, y }, now);
+            app.wb.invalidate_live();
+            start_wb_ticker(app);
+        }
+        CanvasMsg::BoardSnapshotChunk {
+            snapshot_id,
+            revision,
+            chunk_idx,
+            total_chunks,
+            payload,
+        } => {
+            if let Err(error) = app.wb.snapshot.begin(snapshot_id, revision, total_chunks) {
+                tracing::debug!(?error, "whiteboard snapshot begin refused");
+                return;
+            }
+            if let Err(error) = app.wb.snapshot.chunk(chunk_idx, &payload) {
+                tracing::debug!(?error, "whiteboard snapshot chunk refused");
+                return;
+            }
+            if app.wb.snapshot.is_complete()
+                && let Some(bytes) = app.wb.snapshot.assemble()
+            {
+                match crate::whiteboard::apply_snapshot_payload(&mut app.wb, &bytes) {
+                    Ok(true) => {
+                        app.wb.invalidate_committed();
+                        app.wb.invalidate_live();
+                    }
+                    Ok(false) => {
+                        tracing::debug!("whiteboard snapshot stale; not applied");
+                    }
+                    Err(error) => {
+                        tracing::debug!(error = %error, "whiteboard snapshot parse failed");
+                    }
+                }
+            }
+        }
+        // The client-to-SFU verbs (and a stray resync request): this client
+        // only ever receives their broadcast forms, so anything else is not
+        // state to fold in.
+        CanvasMsg::LaserMove { .. }
+        | CanvasMsg::StrokeDelta { .. }
+        | CanvasMsg::BoardControl { .. }
+        | CanvasMsg::ObjectCommit { .. }
+        | CanvasMsg::ObjectErase { .. }
+        | CanvasMsg::BoardClear { .. }
+        | CanvasMsg::ResyncRequest { .. } => {
+            tracing::debug!("whiteboard client verb received; ignored");
+        }
+    }
+}
+
 /// The participant whose reaction a broadcast names: the roster entry whose
 /// proto sender id matches (this client's own roster row included), or
 /// `None` when the id names nobody here — an unknown sender cannot anchor
@@ -2081,6 +2683,7 @@ fn clear_presence(app: &mut App) {
     app.reaction_ticker = None;
     app.reactions_picker_open = false;
     app.data_channels_ready = (false, false, false);
+    app.wb = WbState::default();
 }
 
 /// Close the share picker and forget any tab scan still in flight for it:
@@ -2545,6 +3148,22 @@ fn share_audio_command(app: &App) -> Option<media::Command> {
 /// raise the shared window (and, for a tab share, activate its tab in it)
 /// and hand over to begin_capture.
 fn start_share(app: &mut App) -> Task<Message> {
+    // Stage arbiter: a share and the whiteboard never hold the stage at
+    // once, so starting a share closes the board first (the SFU also closes
+    // it server-side on a share start; this keeps the local mirror honest
+    // in the same beat).
+    if app.wb.open {
+        send_canvas_msg(
+            app,
+            &CanvasMsg::BoardControl {
+                action: BoardAction::Close,
+            },
+        );
+        app.wb.open = false;
+        app.wb.text_edit = None;
+        crate::whiteboard::cancel_drawing(&mut app.wb);
+        tracing::debug!("whiteboard closed for share start");
+    }
     let target = app.share_target.clone();
     match target {
         CaptureTarget::Window { .. } | CaptureTarget::BrowserTab { .. } => {
@@ -2876,6 +3495,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 | media::Event::ReconnectFailed { .. }
                 | media::Event::DeviceNotice { .. }
                 | media::Event::ReactionReceived { .. }
+                | media::Event::Canvas(_)
                 | media::Event::DataChannelsReady { .. }
                 | media::Event::Failed(_)
         )
@@ -2949,8 +3569,10 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             if let Some(meeting) = &mut app.meeting
                 && let Some(live) = &mut meeting.live
             {
-                live.me = participant_id;
+                live.me = participant_id.clone();
             }
+            app.wb
+                .set_local_author(sender_id_for_participant(&participant_id));
         }
         media::Event::ReactionReceived {
             sender_id,
@@ -2992,8 +3614,21 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             }
         }
         media::Event::DataChannelsReady { rt, rel, files } => {
+            // The reliable channel becoming ready is the whiteboard's cue to
+            // resync: ask the SFU for the board state (and a snapshot when
+            // one is open) before trusting the local mirror.
+            let rel_became_ready = rel && !app.data_channels_ready.1;
             app.data_channels_ready = (rt, rel, files);
+            if rel_became_ready {
+                send_canvas_msg(
+                    app,
+                    &CanvasMsg::ResyncRequest {
+                        domain: crate::whiteboard::RESYNC_DOMAIN_WHITEBOARD,
+                    },
+                );
+            }
         }
+        media::Event::Canvas(msg) => handle_canvas_msg(app, msg),
         media::Event::Mic(mic) => {
             if let Some(meeting) = &mut app.meeting {
                 meeting.mic = Some(mic);
@@ -3308,8 +3943,45 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
             operation::focus_next()
         };
     }
+    // While the whiteboard's inline text field is up it owns the keyboard:
+    // Esc cancels the edit and every other key is text (IME included),
+    // never a canvas/reaction shortcut — undo, redo, digits, F and Space
+    // all stand down until the field submits or cancels. (A focused field
+    // also consumes most keys before this subscription sees them; the
+    // guard states the intent regardless of the route.)
+    if crate::whiteboard::shortcuts_suppressed(app.wb.text_edit.is_some()) {
+        if key == Key::Named(Named::Escape) {
+            app.wb.text_edit = None;
+        }
+        return Task::none();
+    }
     if key == Key::Named(Named::Escape) {
         return on_escape(app);
+    }
+    // Whiteboard undo/redo: Ctrl+Z undoes, Ctrl+Shift+Z and Ctrl+Y redo,
+    // on the active page only while the board is open. Plain unmodified
+    // z/y are ordinary keys and never reach here.
+    if modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && app.wb.open
+        && let Some(ch) = key_character(&key)
+    {
+        match ch {
+            "z" => {
+                whiteboard_undo(app);
+                return Task::none();
+            }
+            "Z" => {
+                whiteboard_redo(app);
+                return Task::none();
+            }
+            "y" | "Y" => {
+                whiteboard_redo(app);
+                return Task::none();
+            }
+            _ => {}
+        }
     }
     // The gallery pager, before Space: in the grid these keys turn the page
     // of cameras. Guarded to the plain gallery (see on_gallery_page_key); a
@@ -3379,6 +4051,16 @@ fn on_gallery_page_key(app: &mut App, delta: i32) -> Task<Message> {
         return Task::none();
     }
     meeting::on_gallery_page(app, delta)
+}
+
+/// The character a key press carries, on the platforms that report one:
+/// undo/redo read `z`/`Z`/`y`/`Y` off it (Shift alone decides Z's case,
+/// which is the shift that turns Ctrl+Z into Ctrl+Shift+Z).
+fn key_character(key: &Key) -> Option<&str> {
+    match key {
+        Key::Character(text) => Some(text.as_str()),
+        _ => None,
+    }
 }
 
 /// The reaction a digit key names: 1 thumbs-up, 2 clap, 3 heart, 4 laugh —
@@ -3970,6 +4652,7 @@ fn invitation_arg() -> Option<(String, String)> {
 #[cfg(test)]
 pub(crate) fn test_model(screen: Screen) -> App {
     App {
+        wb: crate::whiteboard::WbState::default(),
         lang: Lang::Vi,
         dark: false,
         server: DEFAULT_SERVER.to_string(),
@@ -4133,6 +4816,7 @@ mod tests {
             reactions_picker_open: false,
             reaction_ticker: None,
             data_channels_ready: (false, false, false),
+            wb: WbState::default(),
         }
     }
 
@@ -6261,6 +6945,42 @@ mod tests {
         assert!(reaction_digit_action(false, true, false, false, true));
         assert!(!reaction_digit_action(false, true, true, false, true));
         assert!(!reaction_digit_action(true, false, false, true, true));
+    }
+
+    #[test]
+    fn whiteboard_text_edit_suppresses_shortcuts_and_esc_cancels() {
+        // While the inline text field is up it owns the keyboard: Ctrl+Z is
+        // suppressed whole (no undo fires under typing, the edit stands),
+        // and Esc cancels the edit — after which shortcuts work again.
+        let mut app = app_for_tests();
+        app.wb.open = true;
+        app.wb.text_edit = Some(WbTextEdit {
+            pos: NormPoint { x: 1, y: 2 },
+            value: "hi".into(),
+        });
+        assert!(crate::whiteboard::shortcuts_suppressed(
+            app.wb.text_edit.is_some()
+        ));
+        let seq_before = app.wb.next_local_seq;
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Character("z".into()),
+            keyboard::Modifiers::CTRL,
+        );
+        assert_eq!(app.wb.next_local_seq, seq_before, "no undo fired");
+        assert!(
+            app.wb.text_edit.is_some(),
+            "Ctrl+Z neither committed nor cancelled the edit"
+        );
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Named(Named::Escape),
+            keyboard::Modifiers::default(),
+        );
+        assert!(app.wb.text_edit.is_none(), "Esc cancelled the edit");
+        assert!(!crate::whiteboard::shortcuts_suppressed(
+            app.wb.text_edit.is_some()
+        ));
     }
 
     #[test]
