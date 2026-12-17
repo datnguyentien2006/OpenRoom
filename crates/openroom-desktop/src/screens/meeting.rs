@@ -44,6 +44,7 @@ use crate::screens::presenter_label;
 use crate::style;
 use crate::theme::{Tokens, color, size};
 use crate::tile::{self, Fit, GalleryTile, Tile};
+use crate::whiteboard::{WbMsg, WbTool};
 
 /// Columns in the grid. 25 tiles is 5×5, so the shape is square and every tile
 /// is the same size — a ragged last row would make one tile's cost different
@@ -426,6 +427,286 @@ fn net_is_weak(app: &App) -> bool {
         )
 }
 
+/// The one top-most overlay layer, composed after the stage (and after
+/// the whiteboard sheet when it is up) in *both* the fullscreen-presenting
+/// and the windowed layouts, so no overlay — reaction picker, device or
+/// share picker, settings — can ever sit under the Stage. One overlay at a
+/// time, in the standing precedence: settings, devices, reactions, share.
+/// The whiteboard's own toolbar/text field ride inside the sheet itself,
+/// below this layer, so a picker opening over the board still wins.
+fn overlay_layer<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    app: &'a App,
+    audio_available: bool,
+) -> Option<Element<'a, Message>> {
+    if app.settings_open {
+        return Some(crate::screens::settings::view(app, tokens));
+    }
+    if app.devices_open {
+        return Some(device_picker(tokens, lang, app));
+    }
+    if app.reactions_picker_open {
+        return Some(reaction_picker_overlay(tokens, lang));
+    }
+    match app.screen_share.as_ref() {
+        Some(screen)
+            if app.share_picker_open && screen.control && !screen.sharing && !screen.claiming =>
+        {
+            Some(share_picker(
+                tokens,
+                lang,
+                app.share_audio_enabled,
+                audio_available,
+                &app.share_targets,
+                &app.share_tabs,
+                app.share_tabs_loading,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The whiteboard sheet, centred in the main stage over whatever is behind
+/// it (camera grid, or a peer's Stage a host opened the board over): the
+/// 16:9 canvas with its floating toolbar and inline text field, the compact
+/// page filmstrip under it, and the export toast when one is showing.
+fn whiteboard_sheet<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let wb = &app.wb;
+    let canvas_widget = canvas::Canvas::new(crate::whiteboard::WhiteboardProgram::from_state(wb))
+        .width(Length::Fill)
+        .height(Length::Fill);
+    let mut stack = Stack::new()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .push(canvas_widget);
+    // The inline text field, offset to the click that opened it: this layer
+    // measures the sheet (Responsive), fits the same 16:9 ContentRect the
+    // canvas maps through, and pads the field to the normalised point. A
+    // native TextInput, so IME/Unikey composition works; Enter submits
+    // (on_submit), Esc cancels in the app's key guard, and the Cancel
+    // button here is the same cancel for a pointer-only user.
+    if let Some(edit) = &wb.text_edit {
+        let input_layer: Element<'a, Message> = iced::widget::Responsive::new(move |avail| {
+            let rect =
+                openroom_client_core::canvas::ContentRect::whiteboard(avail.width, avail.height);
+            let (sx, sy) = rect.norm_to_screen(edit.pos);
+            let left = sx.min((avail.width - 270.0).max(0.0));
+            let top = sy.min((avail.height - 44.0).max(0.0));
+            let field = text_input(i18n::t(lang, K::WbTextPlaceholder), &edit.value)
+                .id(wb_text_input_id())
+                .width(Length::Fixed(230.0))
+                .padding([size::S1, size::S2])
+                .on_input(|value| Message::Whiteboard(WbMsg::TextInput(value)))
+                .on_submit(Message::Whiteboard(WbMsg::TextSubmit));
+            let cancel = button(text(i18n::t(lang, K::RoomRemoveCancel)).size(11))
+                .padding([size::S1, size::S2])
+                .on_press(Message::Whiteboard(WbMsg::TextCancel))
+                .style(move |_, status| style::outlined(tokens, status));
+            container(
+                row![field, cancel]
+                    .spacing(size::S1)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                left,
+                top,
+                right: size::S1,
+                bottom: size::S1,
+            })
+            .into()
+        })
+        .into();
+        stack = stack.push(input_layer);
+    }
+    // The floating toolbar: tools, colours, thicknesses and board actions,
+    // centred over the top of the sheet.
+    stack = stack.push(
+        container(whiteboard_toolbar(tokens, lang, app))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(size::S2)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Top),
+    );
+    // The export toast, centred over the bottom: the full PNG path on
+    // success, the failure sentence otherwise.
+    if let Some(toast) = &wb.export_toast {
+        let line = container(
+            row![
+                text(toast.clone()).size(11),
+                button(text(i18n::t(lang, K::CommonDismiss)).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::Whiteboard(WbMsg::DismissToast))
+                    .style(move |_, status| style::outlined(tokens, status)),
+            ]
+            .spacing(size::S2)
+            .align_y(Alignment::Center),
+        )
+        .padding(size::S2)
+        .style(move |_| style::card(tokens));
+        stack = stack.push(
+            container(line)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(size::S3)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Bottom),
+        );
+    }
+    let sheet = column![stack, whiteboard_filmstrip(tokens, lang, app)]
+        .spacing(size::S2)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    container(container(sheet).id(whiteboard_sheet_id()))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(size::S3)
+        .style(move |_| style::card(tokens))
+        .into()
+}
+
+/// The whiteboard's floating toolbar: the seven tools, seven colour
+/// swatches, S/M/L thickness presets, undo/redo, clear mine/page, the page
+/// counter with its prev/next steppers, the owner/host allow-draw toggle,
+/// PNG export, and the way back to the meeting (the dock is not drawn in
+/// the fullscreen layout, so the sheet carries its own close).
+fn whiteboard_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let wb = &app.wb;
+    let mut bar = row![].spacing(size::S1).align_y(Alignment::Center);
+    for tool in WbTool::ALL {
+        let pressed = wb.tool == tool;
+        bar = bar.push(
+            container(
+                button(text(i18n::t(lang, tool.label_key())).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::Whiteboard(WbMsg::Tool(tool)))
+                    .style(move |_, status| style::segment(tokens, status, pressed)),
+            )
+            .id(whiteboard_tool_id(tool)),
+        );
+    }
+    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+    for (index, rgba) in crate::whiteboard::WB_COLORS.iter().enumerate() {
+        let selected = wb.color_rgba == *rgba;
+        bar = bar.push(
+            container(
+                button(
+                    text("\u{25CF}")
+                        .size(16)
+                        .color(crate::whiteboard::color_from_rgba(*rgba)),
+                )
+                .padding([0, size::S1 as u16])
+                .on_press(Message::Whiteboard(WbMsg::Color(*rgba)))
+                .style(move |_, status| style::segment(tokens, status, selected)),
+            )
+            .id(whiteboard_color_id(index)),
+        );
+    }
+    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+    for (index, bp) in crate::whiteboard::WIDTH_PRESETS_BP.iter().enumerate() {
+        let key = [K::WbThin, K::WbMedium, K::WbThick][index];
+        let pressed = wb.width_bp == *bp;
+        bar = bar.push(
+            button(text(i18n::t(lang, key)).size(11))
+                .padding([size::S1, size::S2])
+                .on_press(Message::Whiteboard(WbMsg::Width(*bp)))
+                .style(move |_, status| style::segment(tokens, status, pressed)),
+        );
+    }
+    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+    for (label_key, msg, name) in [
+        (K::WbUndo, WbMsg::Undo, "undo"),
+        (K::WbRedo, WbMsg::Redo, "redo"),
+        (K::WbClearMine, WbMsg::ClearMine, "clear-mine"),
+        (K::WbClearPage, WbMsg::ClearPage, "clear-page"),
+        (K::WbExportPng, WbMsg::ExportPng, "export"),
+    ] {
+        bar = bar.push(
+            container(
+                button(text(i18n::t(lang, label_key)).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::Whiteboard(msg))
+                    .style(move |_, status| style::outlined(tokens, status)),
+            )
+            .id(whiteboard_id(name)),
+        );
+    }
+    bar = bar.push(
+        button(text(i18n::t(lang, K::GalleryPrev)).size(11))
+            .padding([size::S1, size::S2])
+            .on_press(Message::Whiteboard(WbMsg::PrevPage))
+            .style(move |_, status| style::outlined(tokens, status)),
+    );
+    bar = bar.push(text(format!("{} / {}", wb.active_page + 1, wb.page_count)).size(11));
+    bar = bar.push(
+        button(text(i18n::t(lang, K::GalleryNext)).size(11))
+            .padding([size::S1, size::S2])
+            .on_press(Message::Whiteboard(WbMsg::NextPage))
+            .style(move |_, status| style::outlined(tokens, status)),
+    );
+    if crate::whiteboard::is_privileged(app) {
+        bar = bar.push(
+            container(
+                checkbox(wb.allow_draw)
+                    .label(i18n::t(lang, K::WbAllowDraw))
+                    .style(move |_, status| style::toggle(tokens, status))
+                    .on_toggle(|on| Message::Whiteboard(WbMsg::SetAllowDraw(on))),
+            )
+            .id(whiteboard_id("allow-draw")),
+        );
+    }
+    bar = bar.push(
+        container(
+            button(text(i18n::t(lang, K::CommonClose)).size(11))
+                .padding([size::S1, size::S2])
+                .on_press(Message::Whiteboard(WbMsg::Toggle))
+                .style(move |_, status| style::outlined(tokens, status)),
+        )
+        .id(whiteboard_id("close")),
+    );
+    container(bar)
+        .padding(size::S1)
+        .style(move |_| style::card(tokens))
+        .into()
+}
+
+/// The compact page filmstrip under the sheet: one numbered thumb per page
+/// (the active page pressed), plus Add Page until the wire's ten-page cap.
+fn whiteboard_filmstrip<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let wb = &app.wb;
+    let mut thumbs = row![].spacing(size::S1).align_y(Alignment::Center);
+    for page in 0..wb.page_count {
+        let active = page == wb.active_page;
+        thumbs = thumbs.push(
+            container(
+                button(text((page + 1).to_string()).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::Whiteboard(WbMsg::SelectPage(page)))
+                    .style(move |_, status| style::segment(tokens, status, active)),
+            )
+            .id(whiteboard_page_id(page)),
+        );
+    }
+    if wb.page_count < openroom_proto::canvas::MAX_WHITEBOARD_PAGES {
+        thumbs = thumbs.push(
+            container(
+                button(text(i18n::t(lang, K::WbAddPage)).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::Whiteboard(WbMsg::AddPage))
+                    .style(move |_, status| style::outlined(tokens, status)),
+            )
+            .id(whiteboard_id("add-page")),
+        );
+    }
+    container(thumbs)
+        .width(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .into()
+}
+
 pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     let lang = app.lang;
 
@@ -459,7 +740,19 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         // fullscreen when the share ends (or before the first layout arrives)
         // draws the windowed layout rather than a bare grid with no control on
         // it. `media::Event::Share` restores the mode on the same edge.
-        return crate::screens::page(tokens, stage(tokens, lang, app, meeting, true, local));
+        // The overlay layer is composed *after* the Stage here too, as one
+        // top-most Stack layer over both layouts: returning the Stage alone
+        // is what occluded the reaction picker (and would occlude the
+        // whiteboard and every device/share picker) while presenting.
+        let mut stack = Stack::new().push(stage(tokens, lang, app, meeting, true, local));
+        if app.wb.open {
+            stack = stack.push(whiteboard_sheet(tokens, lang, app));
+        }
+        let audio_available = app.share_audio.as_ref().is_some_and(|r| r.available);
+        if let Some(overlay) = overlay_layer(tokens, lang, app, audio_available) {
+            stack = stack.push(overlay);
+        }
+        return crate::screens::page(tokens, stack);
     }
 
     // One line: what this screen is, and the opt-in for the numbers. The page's
@@ -720,6 +1013,8 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             app.share_audio.as_ref(),
             &app.share_targets,
             &app.share_target,
+            app.wb.open,
+            crate::whiteboard::open_blocked(app),
         ))
         .into();
 
@@ -755,52 +1050,27 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     // thread actually reported and either branch is drivable from a fixture.
     let audio_available = app.share_audio.as_ref().is_some_and(|r| r.available);
 
-    // The always-open picker is an overlay over the meeting while a choice is
-    // pending: Share opened it and no share is live or starting. Over the body,
-    // not instead of it, so the room stays visible behind the panel.
-    let body: Element<'a, Message> = if app.settings_open {
-        // The settings overlay, over the room on the same Stack pattern as
-        // the device modal below it (the two are never up together: opening
-        // either closes the other in the app).
+    // The whiteboard sheet, when open, sits centred over the stage area (the
+    // pickers below still compose over it, so a device/share choice made
+    // from the board is never under the sheet).
+    let body: Element<'a, Message> = if app.wb.open {
         Stack::new()
             .push(body)
-            .push(crate::screens::settings::view(app, tokens))
-            .into()
-    } else if app.devices_open {
-        Stack::new()
-            .push(body)
-            .push(device_picker(tokens, lang, app))
-            .into()
-    } else if app.reactions_picker_open {
-        // The reaction pill, over the room like the share picker: one overlay
-        // at a time, so this branch and the picker's are mutually exclusive.
-        Stack::new()
-            .push(body)
-            .push(reaction_picker_overlay(tokens, lang))
+            .push(whiteboard_sheet(tokens, lang, app))
             .into()
     } else {
-        match app.screen_share.as_ref() {
-            Some(screen)
-                if app.share_picker_open
-                    && screen.control
-                    && !screen.sharing
-                    && !screen.claiming =>
-            {
-                Stack::new()
-                    .push(body)
-                    .push(share_picker(
-                        tokens,
-                        lang,
-                        app.share_audio_enabled,
-                        audio_available,
-                        &app.share_targets,
-                        &app.share_tabs,
-                        app.share_tabs_loading,
-                    ))
-                    .into()
-            }
-            _ => body,
-        }
+        body
+    };
+
+    // The one top-most overlay layer over the body — the same composition
+    // the fullscreen-presenting branch uses over its Stage, so no picker
+    // can be occluded by the layout it sits in. The always-open share
+    // picker is an overlay while a choice is pending: Share opened it and
+    // no share is live or starting. Over the body, not instead of it, so
+    // the room stays visible behind the panel.
+    let body: Element<'a, Message> = match overlay_layer(tokens, lang, app, audio_available) {
+        Some(overlay) => Stack::new().push(body).push(overlay).into(),
+        None => body,
     };
 
     frame(tokens, app, body)
@@ -1928,6 +2198,12 @@ fn dock<'a>(
     share_audio: Option<&'a crate::media::ShareAudioReply>,
     share_targets: &'a [(CaptureTarget, TargetLabel)],
     share_target: &'a CaptureTarget,
+    // Whether the whiteboard sheet is open (`app.wb.open`, so its control
+    // reads pressed) and whether opening it is blocked right now (another
+    // peer presents and this client is not host/owner — see
+    // `crate::whiteboard::open_blocked`).
+    wb_open: bool,
+    wb_blocked: bool,
 ) -> Element<'a, Message> {
     let mic = match meeting.mic {
         Some(mic) => {
@@ -2029,6 +2305,25 @@ fn dock<'a>(
                 .style(move |_, status| style::dock_button(tokens, status, reactions_open)),
         )
         .id(dock_control_id("reactions"))
+    });
+    // The whiteboard control: present once a live room exists, like the hand
+    // and reactions beside it. While another peer is presenting and this
+    // client is not host/owner it is drawn disabled with its cue (the
+    // server refuses Open while a screen is authorized), so a press that
+    // could only be refused is never offered as live.
+    let whiteboard = meeting.live.as_ref().map(|_| {
+        let label = if wb_blocked {
+            K::WbBlocked
+        } else {
+            K::WbWhiteboard
+        };
+        let mut press = button(text(i18n::t(lang, label)).size(14))
+            .padding([size::S2, size::S6])
+            .style(move |_, status| style::dock_button(tokens, status, wb_open));
+        if !wb_blocked {
+            press = press.on_press(Message::Whiteboard(WbMsg::Toggle));
+        }
+        container(press).id(dock_control_id("whiteboard"))
     });
     // The screen-share control, the third of the dock's publisher switches.
     // Present whenever the media thread reports a share state: pressable when a
@@ -2231,7 +2526,7 @@ fn dock<'a>(
         None
     };
 
-    let controls = row![mic, cam, hand, reactions, share, leave]
+    let controls = row![mic, cam, hand, reactions, whiteboard, share, leave]
         .spacing(size::S2)
         .align_y(Alignment::Center);
 
@@ -2960,6 +3255,49 @@ fn picker_pill<'a>(tokens: Tokens, label: String) -> Element<'a, Message> {
 /// The `widget::Id` of the dock bar. A test measures the whole control strip so
 /// a control that overflows the window or the dock fails there rather than by
 /// eye.
+/// The `widget::Id` of the whiteboard sheet, so a UI test can find it.
+pub(crate) fn whiteboard_sheet_id() -> iced::widget::Id {
+    iced::widget::Id::from("whiteboard-sheet")
+}
+
+/// The `widget::Id` of the whiteboard's inline text field: the app focuses
+/// it by this id the moment the Text tool opens an edit, so typing (IME
+/// included) goes straight into the field.
+pub(crate) fn wb_text_input_id() -> iced::widget::Id {
+    iced::widget::Id::from("whiteboard-text-input")
+}
+
+/// The `widget::Id` of one whiteboard toolbar control by name (`undo`,
+/// `redo`, `clear-mine`, `clear-page`, `export`, `allow-draw`, `close`,
+/// `add-page`), so a UI test presses it by name rather than by position.
+pub(crate) fn whiteboard_id(name: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("whiteboard-{name}"))
+}
+
+/// The `widget::Id` of one toolbar tool button.
+pub(crate) fn whiteboard_tool_id(tool: WbTool) -> iced::widget::Id {
+    let name = match tool {
+        WbTool::Pen => "pen",
+        WbTool::Highlighter => "highlighter",
+        WbTool::Arrow => "arrow",
+        WbTool::Rect => "rect",
+        WbTool::Text => "text",
+        WbTool::Laser => "laser",
+        WbTool::Eraser => "eraser",
+    };
+    whiteboard_id(&format!("tool-{name}"))
+}
+
+/// The `widget::Id` of one toolbar colour swatch, by palette index.
+pub(crate) fn whiteboard_color_id(index: usize) -> iced::widget::Id {
+    iced::widget::Id::from(format!("whiteboard-color-{index}"))
+}
+
+/// The `widget::Id` of one filmstrip page thumb (0-based page).
+pub(crate) fn whiteboard_page_id(page: u8) -> iced::widget::Id {
+    iced::widget::Id::from(format!("whiteboard-page-{page}"))
+}
+
 pub(crate) fn dock_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-dock")
 }

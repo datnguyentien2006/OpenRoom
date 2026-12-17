@@ -62,7 +62,8 @@ use openroom_client_media::send::{PacketSink, SendPath, VideoPacket};
 use openroom_client_media::session::{ChannelEvent, Signaller, Subscriber, TransportStats};
 use openroom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 use openroom_proto::api::{JoinRoom, VideoKind};
-use openroom_proto::datachannel::ReactionKind;
+use openroom_proto::canvas::CanvasMsg;
+use openroom_proto::datachannel::{DataChannelKind, ReactionKind};
 use openroom_proto::ws::{ChatLine, RosterEntry};
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
@@ -123,6 +124,9 @@ fn forward_channel_events(
                     kind,
                     seq,
                 });
+            }
+            ChannelEvent::Canvas(msg) => {
+                let _ = events.unbounded_send(Event::Canvas(msg));
             }
             ChannelEvent::Open { kind } => {
                 if let Some((rt, rel, files)) = note_channel_ready(ready, kind, true) {
@@ -1374,6 +1378,13 @@ enum SendCmd {
     ShareAudio(bool),
     /// Write one reaction on the publisher's reliable data channel.
     Reaction(ReactionKind),
+    /// Write one encoded canvas (whiteboard) message on the publisher's data
+    /// channel for `kind` (`or-rt` for laser/stroke deltas, `or-rel` for the
+    /// rest; the publisher re-derives the channel from the opcode byte).
+    Canvas {
+        kind: DataChannelKind,
+        bytes: Vec<u8>,
+    },
 }
 
 /// The far-end reference the loop hands the send thread: a block the speaker
@@ -1568,6 +1579,16 @@ impl AudioSend {
         }
     }
 
+    /// Ask the send thread to write one encoded canvas message on its data
+    /// channel. The bytes are the proto canvas encoding; `kind` is the
+    /// channel the caller selected (realtime for laser/stroke deltas,
+    /// reliable for everything else).
+    fn send_canvas(&self, kind: DataChannelKind, bytes: Vec<u8>) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(SendCmd::Canvas { kind, bytes });
+        }
+    }
+
     /// Ask the send thread to reopen the microphone on `sel`. The device is
     /// built on that thread (cpal streams are `!Send`), and the message carries
     /// only the choice, so a device that is slow to open never blocks the loop.
@@ -1702,6 +1723,11 @@ trait SendSession: PacketSink {
     fn send_reaction(&mut self, _kind: ReactionKind) -> bool {
         false
     }
+    /// Write one encoded canvas message on `kind`'s data channel. Test sinks
+    /// have no session and refuse (the default); the publisher writes.
+    fn send_canvas(&mut self, _kind: DataChannelKind, _bytes: &[u8]) -> bool {
+        false
+    }
     /// Data-channel happenings since the last drain. Empty for test sinks.
     fn drain_channel_events(&mut self) -> Vec<ChannelEvent> {
         Vec::new()
@@ -1726,6 +1752,10 @@ impl SendSession for AudioSender {
 
     fn send_reaction(&mut self, kind: ReactionKind) -> bool {
         AudioSender::send_reaction(self, kind)
+    }
+
+    fn send_canvas(&mut self, kind: DataChannelKind, bytes: &[u8]) -> bool {
+        AudioSender::send_canvas(self, kind, bytes)
     }
 
     fn drain_channel_events(&mut self) -> Vec<ChannelEvent> {
@@ -1832,6 +1862,9 @@ where
         Ok(SendCmd::Reaction(kind)) => {
             let _ = session.send_reaction(kind);
         }
+        Ok(SendCmd::Canvas { kind, bytes }) => {
+            let _ = session.send_canvas(kind, &bytes);
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Err(mpsc::RecvTimeoutError::Disconnected) => return SendStep::Closed,
     }
@@ -1857,6 +1890,9 @@ where
             SendCmd::ShareAudio(on) => state.share_audio = on,
             SendCmd::Reaction(kind) => {
                 let _ = session.send_reaction(kind);
+            }
+            SendCmd::Canvas { kind, bytes } => {
+                let _ = session.send_canvas(kind, &bytes);
             }
         }
     }
@@ -2137,8 +2173,14 @@ fn send_worker(
 /// have (mute, microphone switch, screen, share audio), so it is ignored -
 /// the dock offers none of those controls over a publisher with no media.
 fn handle_data_only_command(command: SendCmd, sender: &mut AudioSender) {
-    if let SendCmd::Reaction(kind) = command {
-        let _ = sender.send_reaction(kind);
+    match command {
+        SendCmd::Reaction(kind) => {
+            let _ = sender.send_reaction(kind);
+        }
+        SendCmd::Canvas { kind, bytes } => {
+            let _ = sender.send_canvas(kind, &bytes);
+        }
+        _ => {}
     }
 }
 
@@ -2940,6 +2982,16 @@ pub enum Command {
     /// a channel to reach. The SFU's broadcast is what puts the reaction on
     /// everyone's overlay, sender included; nothing is echoed here.
     SendReaction(ReactionKind),
+    /// Write one encoded canvas (whiteboard) message: `bytes` is the proto
+    /// canvas encoding of the message, `kind` the data channel it belongs on
+    /// (`or-rt` for laser/stroke deltas, `or-rel` for everything else; the
+    /// publisher re-derives the channel from the opcode byte). Boards,
+    /// commits and snapshots ride the publisher leg every meeting opens, so
+    /// a press always has a channel to reach.
+    SendCanvas {
+        kind: DataChannelKind,
+        bytes: Vec<u8>,
+    },
 }
 
 /// The microphone state the UI shows, read from the send path's one policy.
@@ -3090,6 +3142,11 @@ pub enum Event {
     /// files), emitted whenever it reports an open or a close that changes
     /// the snapshot. The subscriber leg has no data channels.
     DataChannelsReady { rt: bool, rel: bool, files: bool },
+    /// A canvas (whiteboard) message arrived on a publisher data channel,
+    /// already decoded and channel-checked by the proto canvas decoder. The
+    /// whiteboard state machine in `crate::whiteboard` owns what each
+    /// variant means; broadcasts are the common case.
+    Canvas(CanvasMsg),
 }
 
 /// A cheap, shareable handle to the media thread, in the shape of
@@ -4401,6 +4458,13 @@ fn run_inner(
                     // to write on. Without one there is nothing to send on:
                     // the subscriber owns no data channels.
                     tracing::debug!(kind = ?kind, "reaction dropped: no publisher");
+                }
+            }
+            Ok(Command::SendCanvas { kind, bytes }) => {
+                if let Some(p) = &publisher {
+                    p.send_canvas(kind, bytes);
+                } else {
+                    tracing::debug!("canvas dropped: no publisher");
                 }
             }
             Ok(Command::SetCamEnabled(on)) => {

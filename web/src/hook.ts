@@ -5,7 +5,33 @@
 // The shape is a contract with web/e2e/helpers.ts and is kept byte-compatible.
 
 import * as media from "./media";
-import { getRoster, getShareState, onLocalSpeaking } from "./screens/room";
+import {
+  getRoster,
+  getShareState,
+  getWhiteboardState,
+  onLocalSpeaking,
+  whiteboardAddPage,
+  whiteboardAddText,
+  whiteboardClearMine,
+  whiteboardClearPage,
+  whiteboardClose,
+  whiteboardDrawArrow,
+  whiteboardDrawRect,
+  whiteboardDrawStroke,
+  whiteboardEraseAt,
+  whiteboardExportPng,
+  whiteboardLaserCount,
+  whiteboardLiveStrokeCount,
+  whiteboardMoveLaser,
+  whiteboardObjects,
+  whiteboardOpen,
+  whiteboardPages,
+  whiteboardRedo,
+  whiteboardSelectPage,
+  whiteboardSetAllowDraw,
+  whiteboardSetTool,
+  whiteboardUndo,
+} from "./screens/room";
 import { addTile, removeTile, setTileFlags, setTileLabel } from "./components/tile";
 
 export type RosterEntryView = {
@@ -60,6 +86,36 @@ declare global {
       screenTierPause: () => void;
       /** Diagnostic: restart the adaptive tier poll for the live share. */
       screenTierResume: () => void;
+      /**
+       * The whiteboard (Wave4-T2): board state, committed objects on the
+       * active page, laser/live-stroke counts, PNG export, page navigation
+       * and synthetic draw helpers that drive the same commit paths as the
+       * pointer. The channels()/subChannelCount() entries above are unchanged.
+       */
+      wb: {
+        open: () => void;
+        close: () => void;
+        state: () => ReturnType<typeof getWhiteboardState>;
+        objects: () => ReturnType<typeof whiteboardObjects>;
+        laserCount: () => number;
+        liveStrokeCount: () => number;
+        exportPng: () => Promise<{ length: number; base64: string }>;
+        pages: () => ReturnType<typeof whiteboardPages>;
+        setTool: (name: string) => void;
+        setAllowDraw: (allow: boolean) => void;
+        drawStroke: (points: Array<{ x: number; y: number }>) => void;
+        drawRect: (a: { x: number; y: number }, b: { x: number; y: number }) => void;
+        drawArrow: (a: { x: number; y: number }, b: { x: number; y: number }) => void;
+        addText: (text: string, at: { x: number; y: number }) => void;
+        moveLaser: (at: { x: number; y: number }) => void;
+        eraseAt: (at: { x: number; y: number }) => void;
+        addPage: () => void;
+        selectPage: (page: number) => void;
+        undo: () => void;
+        redo: () => void;
+        clearMine: () => void;
+        clearPage: () => void;
+      };
       audioStats: () => Promise<{
         outbound: Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>;
         inbound: Array<{
@@ -211,6 +267,31 @@ export function installHook(): void {
     screenTierPause: () => media.pauseScreenTierLoop(),
 
     screenTierResume: () => media.resumeScreenTierLoop(),
+
+    wb: {
+      open: () => whiteboardOpen(),
+      close: () => whiteboardClose(),
+      state: () => getWhiteboardState(),
+      objects: () => whiteboardObjects(),
+      laserCount: () => whiteboardLaserCount(),
+      liveStrokeCount: () => whiteboardLiveStrokeCount(),
+      exportPng: () => whiteboardExportPng(),
+      pages: () => whiteboardPages(),
+      setTool: (name) => whiteboardSetTool(name),
+      setAllowDraw: (allow) => whiteboardSetAllowDraw(allow),
+      drawStroke: (points) => whiteboardDrawStroke(points),
+      drawRect: (a, b) => whiteboardDrawRect(a, b),
+      drawArrow: (a, b) => whiteboardDrawArrow(a, b),
+      addText: (text, at) => whiteboardAddText(text, at),
+      moveLaser: (at) => whiteboardMoveLaser(at),
+      eraseAt: (at) => whiteboardEraseAt(at),
+      addPage: () => whiteboardAddPage(),
+      selectPage: (page) => whiteboardSelectPage(page),
+      undo: () => whiteboardUndo(),
+      redo: () => whiteboardRedo(),
+      clearMine: () => whiteboardClearMine(),
+      clearPage: () => whiteboardClearPage(),
+    },
 
     audioStats: async () => {
       const pub = await media.publisherConnection()?.getStats();

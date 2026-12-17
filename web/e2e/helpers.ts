@@ -84,6 +84,35 @@ export type TierSample = {
 export type ScreenTierName = "1080p30" | "720p30" | "720p15";
 /** The live tier the share holds and whether the adaptive poll is armed. */
 export type TierInfo = { tier: ScreenTierName; scale: number; running: boolean } | null;
+export type WbState = { open: boolean; activePage: number; pageCount: number; allowDraw: boolean; owner: string };
+export type WbObject = { author: string; localSeq: number; z: string; page: number; kind: string };
+export type WbPoint = { x: number; y: number };
+export type WbPages = { activePage: number; pageCount: number; pages: number[] };
+export type Wb = {
+  open: () => void;
+  close: () => void;
+  state: () => WbState;
+  objects: () => WbObject[];
+  laserCount: () => number;
+  liveStrokeCount: () => number;
+  exportPng: () => Promise<{ length: number; base64: string }>;
+  pages: () => WbPages;
+  setTool: (name: string) => void;
+  setAllowDraw: (allow: boolean) => void;
+  drawStroke: (points: WbPoint[]) => void;
+  drawRect: (a: WbPoint, b: WbPoint) => void;
+  drawArrow: (a: WbPoint, b: WbPoint) => void;
+  addText: (text: string, at: WbPoint) => void;
+  moveLaser: (at: WbPoint) => void;
+  eraseAt: (at: WbPoint) => void;
+  addPage: () => void;
+  selectPage: (page: number) => void;
+  undo: () => void;
+  redo: () => void;
+  clearMine: () => void;
+  clearPage: () => void;
+};
+
 export type Zr = {
   tiles: () => Tile[];
   roster: () => RosterEntry[];
@@ -93,6 +122,7 @@ export type Zr = {
   channels: () => { pub: ChanState[]; sub: number };
   subChannelCount: () => number;
   reactions: () => Array<{ kind: number; senderId: string; seq: number; at: number }>;
+  wb: Wb;
   screenSend: () => ScreenSend | null;
   screenTier: () => TierInfo;
   screenTierSample: (sample: TierSample) => ScreenTierName;
@@ -303,6 +333,63 @@ export async function reactions(
 ): Promise<Array<{ kind: number; senderId: string; seq: number; at: number }>> {
   return page.evaluate(() => window.__or.reactions());
 }
+/** One round trip for the whiteboard polls: state, objects, lasers, live strokes, pages. */
+export async function wbSnapshot(page: Page): Promise<{ state: WbState; objects: WbObject[]; lasers: number; live: number; pages: WbPages }> {
+  return page.evaluate(() => ({
+    state: window.__or.wb.state(),
+    objects: window.__or.wb.objects(),
+    lasers: window.__or.wb.laserCount(),
+    live: window.__or.wb.liveStrokeCount(),
+    pages: window.__or.wb.pages(),
+  }));
+}
+
+export async function wbState(page: Page): Promise<WbState> {
+  return page.evaluate(() => window.__or.wb.state());
+}
+
+export async function wbObjects(page: Page): Promise<WbObject[]> {
+  return page.evaluate(() => window.__or.wb.objects());
+}
+
+export const wbObjectId = (o: WbObject): string => o.author + ":" + o.localSeq;
+
+export async function wbOpen(page: Page): Promise<void> {
+  await page.evaluate(() => window.__or.wb.open());
+}
+
+export async function wbSetTool(page: Page, name: string): Promise<void> {
+  await page.evaluate((n) => window.__or.wb.setTool(n), name);
+}
+
+export async function wbDrawStroke(page: Page, points: WbPoint[]): Promise<void> {
+  await page.evaluate((pts) => window.__or.wb.drawStroke(pts), points);
+}
+
+export async function wbDrawRect(page: Page, a: WbPoint, b: WbPoint): Promise<void> {
+  await page.evaluate(({ a, b }) => window.__or.wb.drawRect(a, b), { a, b });
+}
+
+export async function wbDrawArrow(page: Page, a: WbPoint, b: WbPoint): Promise<void> {
+  await page.evaluate(({ a, b }) => window.__or.wb.drawArrow(a, b), { a, b });
+}
+
+export async function wbAddText(page: Page, text: string, at: WbPoint): Promise<void> {
+  await page.evaluate(({ text, at }) => window.__or.wb.addText(text, at), { text, at });
+}
+
+export async function wbMoveLaser(page: Page, at: WbPoint): Promise<void> {
+  await page.evaluate((p) => window.__or.wb.moveLaser(p), at);
+}
+
+export async function wbEraseAt(page: Page, at: WbPoint): Promise<void> {
+  await page.evaluate((p) => window.__or.wb.eraseAt(p), at);
+}
+
+export async function wbExportPng(page: Page): Promise<{ length: number; base64: string }> {
+  return page.evaluate(() => window.__or.wb.exportPng());
+}
+
 
 /**
  * FNV-1a-64 of a participant id, the id a reaction broadcast carries for its

@@ -49,6 +49,13 @@ export type MediaEvents = {
    * by `senderId` and draws it; malformed payloads never reach here.
    */
   onReaction: (event: ReactionEvent) => void;
+  /**
+   * A canvas message arrived on a data channel: raw bytes with the envelope
+   * (version, opcode, channel) still in them. The room hands them to
+   * `web/src/whiteboard.ts`, whose decoder validates before anything is
+   * applied; malformed payloads never reach the scene.
+   */
+  onCanvas?: (label: string, data: ArrayBuffer) => void;
 };
 
 /**
@@ -337,6 +344,12 @@ function onChannelMessage(label: ChannelLabel, data: unknown): void {
   // Transport opcode: legal on every channel, no body. There is no resendable
   // room state on this side yet, so it is only validated.
   if (opcode === 0x01) return;
+  // Canvas messages (0x20..=0x2E) ride both channels; the whiteboard codec
+  // owns their validation, so they are handed on as raw bytes.
+  if (opcode >= 0x20 && opcode <= 0x2e) {
+    events?.onCanvas?.(label, data);
+    return;
+  }
   // Reaction verbs are reliable-channel-only in both directions.
   if (label !== "or-rel") return;
   // A send is client-to-SFU only; a client never surfaces one.
@@ -377,6 +390,18 @@ function writeChannel(label: ChannelLabel, bytes: Uint8Array<ArrayBuffer>): bool
  */
 export function sendReaction(kind: 1 | 2 | 3 | 4): boolean {
   return writeChannel("or-rel", new Uint8Array([1, 0x10, kind]));
+}
+
+/**
+ * Write one encoded canvas message on `label` (`or-rt` for laser/stroke
+ * deltas, `or-rel` for the reliable verbs). The caller owns the bytes
+ * (`web/src/whiteboard.ts` encodes them); false when the channel is not open
+ * or is past its backpressure ceiling.
+ */
+export function sendCanvas(label: "or-rt" | "or-rel", bytes: Uint8Array): boolean {
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return writeChannel(label, copy);
 }
 
 /**
