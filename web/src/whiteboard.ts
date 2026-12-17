@@ -533,7 +533,7 @@ function objectHit(data: CanvasObjectData, p: NormPoint, radius: number): boolea
 export function hitTestObject<T extends { data: CanvasObjectData }>(
   objectsDesc: readonly T[],
   p: NormPoint,
-  radius = 0.03,
+  radius = 0.01,
 ): T | null {
   for (const obj of objectsDesc) {
     if (objectHit(obj.data, p, radius)) return obj;

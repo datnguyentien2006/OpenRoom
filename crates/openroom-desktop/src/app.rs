@@ -2169,6 +2169,9 @@ fn whiteboard_redo(app: &mut App) {
     }
     if let Some(msg) = crate::whiteboard::redo(&mut app.wb) {
         send_canvas_msg(app, &msg);
+        // The re-commit is optimistic: the ticker must run so it can be
+        // rolled back (and resynced) if no echo arrives.
+        start_wb_ticker(app);
     }
 }
 
@@ -2369,6 +2372,9 @@ fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
             if wb_can_draw(app) {
                 if let Some(msg) = crate::whiteboard::commit_text_edit(&mut app.wb) {
                     send_canvas_msg(app, &msg);
+                    // Same as every other optimistic commit: arm the ticker
+                    // that expires it if the SFU never echoes.
+                    start_wb_ticker(app);
                 }
             } else {
                 app.wb.text_edit = None;

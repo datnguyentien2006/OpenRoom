@@ -1701,7 +1701,7 @@ const WB_COLOR_KEYS: readonly string[] = [
 /** Send cadence for stroke deltas and laser moves: 50 Hz. */
 const WB_SEND_INTERVAL_MS = 20;
 /** The eraser disc radius, in normalised (sheet-height) units. */
-const WB_ERASER_RADIUS = 0.03;
+const WB_ERASER_RADIUS = 0.01;
 
 interface WbBoardState {
   open: boolean;
@@ -2602,12 +2602,14 @@ function wbEraseAt(p: wbcodec.NormPoint): void {
   const desc = [...wbActiveObjects()].reverse();
   const hit = wbcodec.hitTestObject(desc, p, WB_ERASER_RADIUS);
   if (!hit) return;
-  wbSend("or-rel", {
+  const sent = wbSend("or-rel", {
     type: "objectErase",
     scope: wbcodec.pageScope(hit.page),
     targetAuthor: hit.author,
     targetSeq: hit.localSeq,
   });
+  // A local erase without a wire erase would diverge until the next snapshot.
+  if (!sent) return;
   wbObjects.delete(wbcodec.objectKey(hit.author, hit.localSeq));
   if (hit.author === wbMe()) {
     wbUndoStack.push({ kind: "erase", obj: hit });
@@ -2902,7 +2904,9 @@ function wbClearMine(): void {
   }
   const page = wbBoard.activePage;
   const mine = [...wbObjects.values()].filter((obj) => obj.page === page && obj.author === wbMe());
-  wbSend("or-rel", { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_MINE });
+  if (!wbSend("or-rel", { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_MINE })) {
+    return;
+  }
   for (const obj of mine) wbObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
   if (mine.length > 0) {
     wbUndoStack.push({ kind: "clearMine", page, objs: mine });
@@ -2918,7 +2922,9 @@ function wbClearPage(): void {
     return;
   }
   const page = wbBoard.activePage;
-  wbSend("or-rel", { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_PAGE });
+  if (!wbSend("or-rel", { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_PAGE })) {
+    return;
+  }
   for (const [key, obj] of wbObjects) {
     if (obj.page === page) wbObjects.delete(key);
   }
