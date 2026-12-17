@@ -25,6 +25,18 @@ use str0m::media::{
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 
+/// One heavy test at a time: every test in this binary drives real UDP
+/// sockets, str0m handshakes and the SFU's single media thread. Run all at
+/// once on a loaded host and the DTLS handshakes starve (the documented
+/// flake: ICE Completed, never connected). Serializing the suite keeps each
+/// handshake's timing deterministic; the runtime stays bounded by the tests
+/// themselves.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
+
 /// A synthetic endpoint: real DTLS/SRTP, synthetic payloads. It does not
 /// decode anything, which is all an SFU needs forwarded.
 struct Peer {
@@ -551,10 +563,37 @@ async fn connect_dc_retrying_role(
     room: &str,
     dc_kinds: &[DataChannelKind],
 ) -> Peer {
-    const ATTEMPTS: usize = 4;
+    connect_dc_retrying_slots(handle, label_base, role, wanted, false, 1, room, dc_kinds).await
+}
+
+/// [`connect_dc_retrying_role`] with an explicit offer shape (simulcast and
+/// slot count): the SFU binds a subscriber's wanted list positionally, so a
+/// subscriber of N publishers must offer N video (and 0 or N audio) m-lines.
+#[allow(clippy::too_many_arguments)]
+async fn connect_dc_retrying_slots(
+    handle: &MediaHandle,
+    label_base: &str,
+    role: Role,
+    wanted: Vec<String>,
+    simulcast: bool,
+    slots: usize,
+    room: &str,
+    dc_kinds: &[DataChannelKind],
+) -> Peer {
+    const ATTEMPTS: usize = 6;
     for attempt in 1..=ATTEMPTS {
         let label = label_base;
-        let mut peer = Peer::connect_dc(handle, label, role, wanted.clone(), room, dc_kinds).await;
+        let mut peer = Peer::connect_inner(
+            handle,
+            label,
+            role,
+            wanted.clone(),
+            simulcast,
+            slots,
+            room,
+            dc_kinds,
+        )
+        .await;
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until && !peer.connected {
             let _ = peer.pump();
@@ -570,6 +609,12 @@ async fn connect_dc_retrying_role(
             "{label_base}: attempt {attempt}/{ATTEMPTS} stalled (ice {:?});              retrying with a fresh session",
             peer.ice_state
         );
+        // A stalled attempt may already be registered with the SFU (ICE
+        // completed, DTLS pending). Drop it before the fresh session so the
+        // server's session counts stay exact (a test asserting them would
+        // otherwise see the abandoned attempt).
+        drop(peer);
+        handle.drop_role(label_base, role);
     }
     panic!("{label_base}: no session connected in {ATTEMPTS} attempts");
 }
@@ -666,13 +711,14 @@ fn pump_camera(peers: &mut [Peer], sender: usize, dur: Duration, started: Instan
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_muted_publisher_audio_is_dropped_at_the_sfu() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let started = Instant::now();
     let (handle, _port) = spawn_sfu();
 
     let mut peers = vec![
-        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+        connect_dc_retrying_role(&handle, "p1", Role::Pub, vec![], "", &[]).await,
+        connect_dc_retrying_role(&handle, "s1", Role::Sub, vec!["p1".into()], "", &[]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -724,6 +770,7 @@ async fn a_host_muted_publisher_audio_is_dropped_at_the_sfu() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn releasing_the_gate_after_a_self_unmute_forwards_audio_again() {
+    let _serial = serial().await;
     // ADR-0018 allow mode, media half: the room accepts the guest's own
     // unmute and the WS layer clears the gate with it. This pins the SFU side
     // — the gate was the only thing stopping the audio, so releasing it
@@ -733,8 +780,8 @@ async fn releasing_the_gate_after_a_self_unmute_forwards_audio_again() {
     let (handle, _port) = spawn_sfu();
 
     let mut peers = vec![
-        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+        connect_dc_retrying_role(&handle, "p1", Role::Pub, vec![], "", &[]).await,
+        connect_dc_retrying_role(&handle, "s1", Role::Sub, vec!["p1".into()], "", &[]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -800,6 +847,7 @@ async fn releasing_the_gate_after_a_self_unmute_forwards_audio_again() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_malformed_video_payload_costs_one_frame_not_the_session() {
+    let _serial = serial().await;
     // S6's soak, in miniature. A publisher wrote an H.264 access unit whose
     // NAL header was a type nothing defines (str0m's depacketizer rejects it),
     // and the SFU treated the resulting error as session-fatal: the publisher
@@ -811,8 +859,8 @@ async fn a_malformed_video_payload_costs_one_frame_not_the_session() {
     let (handle, _port) = spawn_sfu();
 
     let mut peers = vec![
-        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+        connect_dc_retrying_role(&handle, "p1", Role::Pub, vec![], "", &[]).await,
+        connect_dc_retrying_role(&handle, "s1", Role::Sub, vec!["p1".into()], "", &[]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -840,6 +888,18 @@ async fn a_malformed_video_payload_costs_one_frame_not_the_session() {
         started,
     );
 
+    // The stats snapshot refreshes on the media thread's 500 ms cadence, and
+    // a loaded host can stretch the depacketize pass; poll instead of reading
+    // one snapshot.
+    let until = Instant::now() + Duration::from_secs(5);
+    while handle.stats().parse_errors == 0 && Instant::now() < until {
+        pump_for(
+            &mut peers,
+            Instant::now() + Duration::from_millis(100),
+            true,
+            started,
+        );
+    }
     let stats = handle.stats();
     assert_eq!(
         stats.parse_errors, 1,
@@ -870,13 +930,14 @@ async fn a_malformed_video_payload_costs_one_frame_not_the_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removed_publisher_session_is_torn_down_and_forwarding_stops() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let started = Instant::now();
     let (handle, _port) = spawn_sfu();
 
     let mut peers = vec![
-        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+        connect_dc_retrying_role(&handle, "p1", Role::Pub, vec![], "", &[]).await,
+        connect_dc_retrying_role(&handle, "s1", Role::Sub, vec!["p1".into()], "", &[]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -926,6 +987,7 @@ async fn a_removed_publisher_session_is_torn_down_and_forwarding_stops() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_keeps_sending_malformed_frames_is_disconnected() {
+    let _serial = serial().await;
     // S6's follow-up: one bad frame must cost one frame, but a client that
     // never stops sending them must not be able to spend the room's CPU
     // forever. The budget is per session, and three bad access units inside
@@ -939,8 +1001,8 @@ async fn a_session_that_keeps_sending_malformed_frames_is_disconnected() {
     });
 
     let mut peers = vec![
-        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+        connect_dc_retrying_role(&handle, "p1", Role::Pub, vec![], "", &[]).await,
+        connect_dc_retrying_role(&handle, "s1", Role::Sub, vec!["p1".into()], "", &[]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -1009,6 +1071,7 @@ async fn a_session_that_keeps_sending_malformed_frames_is_disconnected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn malformed_payloads_and_packets_cost_at_most_the_frame() {
+    let _serial = serial().await;
     // A small property fuzz over the three inputs a publisher controls:
     // H.264 access units, Opus payloads, and raw datagrams addressed to the
     // SFU's socket. A single bad packet may be dropped or counted, but it must
@@ -1023,8 +1086,8 @@ async fn malformed_payloads_and_packets_cost_at_most_the_frame() {
     });
 
     let mut peers = vec![
-        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+        connect_dc_retrying_role(&handle, "p1", Role::Pub, vec![], "", &[]).await,
+        connect_dc_retrying_role(&handle, "s1", Role::Sub, vec!["p1".into()], "", &[]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
     // Let the media thread publish at least one stats snapshot before the
@@ -1155,6 +1218,7 @@ fn offer_with(video: usize, audio: usize) -> openroom_media::sfu::SdpOffer {
 /// also lives where the routes are built, so no other caller can bypass it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscriber_offer_that_does_not_match_its_wanted_list_is_refused() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
     let two = vec!["p1".to_string(), "p2".to_string()];
@@ -1191,18 +1255,37 @@ async fn a_subscriber_offer_that_does_not_match_its_wanted_list_is_refused() {
 /// audio m-line per participant — the offer one member of a 50-seat room
 /// makes for the other 49.
 fn offer_camera_screen_audio(publishers: usize) -> openroom_media::sfu::SdpOffer {
-    let mut rtc = Rtc::builder().build();
-    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-    rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
-    let mut change = rtc.sdp_api();
-    for _ in 0..publishers {
-        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    // str0m's mid generator only checks the session, not the pending lines of
+    // the same change, so among 147 auto-generated mids a repeat is possible
+    // (and the SFU refuses a repeated mid). Regenerate until the offer is
+    // well formed; each attempt is independent.
+    for attempt in 1..=16 {
+        let mut rtc = Rtc::builder().build();
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
+        let mut change = rtc.sdp_api();
+        for _ in 0..publishers {
+            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        }
+        for _ in 0..publishers {
+            change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        }
+        let offer = change.apply().expect("offer changes").0;
+        let sdp = offer.to_sdp_string();
+        let mut mids: Vec<&str> = sdp
+            .lines()
+            .filter_map(|l| l.strip_prefix("a=mid:"))
+            .collect();
+        let count = mids.len();
+        mids.sort_unstable();
+        mids.dedup();
+        if mids.len() == count {
+            return offer;
+        }
+        eprintln!("offer attempt {attempt}: repeated mid, regenerating");
     }
-    for _ in 0..publishers {
-        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
-    }
-    change.apply().expect("offer changes").0
+    panic!("could not build an offer with unique mids in 16 attempts");
 }
 
 /// The 50-seat room's largest subscriber offer, against the section cap.
@@ -1227,6 +1310,7 @@ fn offer_camera_screen_audio(publishers: usize) -> openroom_media::sfu::SdpOffer
 /// of the same Phase-3 load run.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fifty_seat_subscriber_offer_fits_the_media_section_cap() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
 
@@ -1339,6 +1423,7 @@ fn drive_cadence(
 /// flood's own session must also survive inside its budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_audio_flood_does_not_starve_another_publishers_video() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let started = Instant::now();
     let (handle, port) = spawn_sfu_with(Config {
@@ -1350,15 +1435,17 @@ async fn an_audio_flood_does_not_starve_another_publishers_video() {
     });
 
     let mut peers = vec![
-        Peer::connect_with(&handle, "vid", Role::Pub, vec![], true, 1).await,
-        Peer::connect(&handle, "flood", Role::Pub, vec![]).await,
-        Peer::connect_with(
+        connect_dc_retrying_slots(&handle, "vid", Role::Pub, vec![], true, 1, "", &[]).await,
+        connect_dc_retrying_role(&handle, "flood", Role::Pub, vec![], "", &[]).await,
+        connect_dc_retrying_slots(
             &handle,
             "s1",
             Role::Sub,
             vec!["vid".into(), "flood".into()],
             false,
             2,
+            "",
+            &[],
         )
         .await,
     ];
@@ -1451,6 +1538,7 @@ async fn an_audio_flood_does_not_starve_another_publishers_video() {
 /// a publisher that produces no keyframe to answer with, every 300 ms.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_video_disabled_publisher_is_never_asked_for_a_camera_keyframe() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let started = Instant::now();
     let (handle, _port) = spawn_sfu();
@@ -1460,8 +1548,8 @@ async fn a_video_disabled_publisher_is_never_asked_for_a_camera_keyframe() {
     handle.set_video_disabled("p1", true);
 
     let mut peers = vec![
-        Peer::connect_with(&handle, "p1", Role::Pub, vec![], true, 1).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+        connect_dc_retrying_slots(&handle, "p1", Role::Pub, vec![], true, 1, "", &[]).await,
+        connect_dc_retrying_role(&handle, "s1", Role::Sub, vec!["p1".into()], "", &[]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -1497,14 +1585,15 @@ async fn a_video_disabled_publisher_is_never_asked_for_a_camera_keyframe() {
 /// subscription.
 #[tokio::test(flavor = "multi_thread")]
 async fn releasing_the_video_gate_lets_a_camera_keyframe_request_through() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let started = Instant::now();
     let (handle, _port) = spawn_sfu();
     handle.set_video_disabled("p1", true);
 
     let mut peers = vec![
-        Peer::connect_with(&handle, "p1", Role::Pub, vec![], true, 1).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+        connect_dc_retrying_slots(&handle, "p1", Role::Pub, vec![], true, 1, "", &[]).await,
+        connect_dc_retrying_role(&handle, "s1", Role::Sub, vec!["p1".into()], "", &[]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -1536,22 +1625,23 @@ async fn releasing_the_video_gate_lets_a_camera_keyframe_request_through() {
 /// gate itself rather than the retry guard that suppresses the job earlier.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_camera_pli_is_gated_while_the_room_reports_the_camera_off() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let started = Instant::now();
     let (handle, _port) = spawn_sfu();
 
     let mut peers = vec![
-        Peer::connect_with(&handle, "p1", Role::Pub, vec![], true, 1).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+        connect_dc_retrying_slots(&handle, "p1", Role::Pub, vec![], true, 1, "", &[]).await,
+        connect_dc_retrying_role(&handle, "s1", Role::Sub, vec!["p1".into()], "", &[]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
     // Warm up until a keyframe reaches the subscriber, so the route leaves
     // `waiting_kf` and the 300 ms retry arm goes quiet. From here on a relayed
     // camera PLI can only be the subscriber's own request.
-    let until = Instant::now() + Duration::from_millis(900);
+    let warm_deadline = Instant::now() + Duration::from_secs(6);
     let mut seq = 0u64;
-    while Instant::now() < until {
+    while Instant::now() < warm_deadline && peers[1].video_frames_in == 0 {
         for p in peers.iter_mut() {
             let _ = p.pump();
         }
@@ -1656,6 +1746,7 @@ async fn a_camera_pli_is_gated_while_the_room_reports_the_camera_off() {
 /// assertion here does not depend on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn three_channels_open_and_reaction_broadcasts_to_room_only() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
     let all = [
@@ -1718,6 +1809,7 @@ async fn three_channels_open_and_reaction_broadcasts_to_room_only() {
 /// afterwards: a thirteenth peer joins, sends, and its broadcast lands.
 #[tokio::test(flavor = "multi_thread")]
 async fn reaction_storm_rate_limited() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
     const PEERS: usize = 12;
@@ -1788,15 +1880,7 @@ async fn reaction_storm_rate_limited() {
     // sends one reaction, and both it and peer0 hear it.
     let before = received;
     let mut late = vec![
-        Peer::connect_dc(
-            &handle,
-            "late",
-            Role::Pub,
-            vec![],
-            "storm-room",
-            &[DataChannelKind::Reliable],
-        )
-        .await,
+        connect_dc_retrying(&handle, "late", "storm-room", &[DataChannelKind::Reliable]).await,
     ];
     wait_connected(&mut late, Duration::from_secs(20));
     wait_dc_open(&mut late, &["or-rel"], Duration::from_secs(20));
@@ -1832,6 +1916,7 @@ async fn reaction_storm_rate_limited() {
 /// not a dead path.
 #[tokio::test(flavor = "multi_thread")]
 async fn oversize_and_wrong_channel_rejected() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
     let all = [
@@ -1908,12 +1993,16 @@ async fn oversize_and_wrong_channel_rejected() {
 }
 
 /// Data channels are a publisher-leg facility: two publishers open all
-/// three channels, and a subscriber in the same room opens none. The
-/// subscriber has real media routes, so the reaction fan-out does consider
-/// it - and finds no publisher leg to write to. A reaction from publisher a
-/// still reaches both publisher legs (the sender's own included).
+/// three channels, and a subscriber in the same room is never routed one.
+/// The subscriber here deliberately opens a reliable channel of its own (the
+/// worst case: a legacy or rogue client that does offer one), so the
+/// "subscriber has no channels" claim is about the SFU, not about the offer:
+/// the SFU registers nothing for it, no broadcast reaches it, and its own
+/// send is not fanned out. A reaction from publisher a still reaches both
+/// publisher legs (the sender's own included).
 #[tokio::test(flavor = "multi_thread")]
-async fn pub_only_datachannels_and_sub_has_zero_channels() {
+async fn pub_only_datachannels_and_sub_channels_unrouted() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
     let all = [
@@ -1926,9 +2015,11 @@ async fn pub_only_datachannels_and_sub_has_zero_channels() {
     let mut peers = vec![
         connect_dc_retrying(&handle, "a", ROOM, &all).await,
         connect_dc_retrying(&handle, "b", ROOM, &all).await,
-        // The product's subscriber shape: media m-lines for two publishers,
-        // in the same room, with no data channels of its own.
-        Peer::connect_inner(
+        // The product's subscriber shape, plus a reliable channel it should
+        // never have registered: media m-lines for two publishers, in the
+        // same room. The retrying connector dodges the documented DTLS
+        // handshake flake under parallel test load.
+        connect_dc_retrying_slots(
             &handle,
             "c",
             Role::Sub,
@@ -1936,7 +2027,7 @@ async fn pub_only_datachannels_and_sub_has_zero_channels() {
             false,
             2,
             ROOM,
-            &[],
+            &[DataChannelKind::Reliable],
         )
         .await,
     ];
@@ -1946,6 +2037,9 @@ async fn pub_only_datachannels_and_sub_has_zero_channels() {
         &["or-rt", "or-rel", "or-files"],
         Duration::from_secs(20),
     );
+    // The subscriber's own channel completes DCEP too (the SFU accepts the
+    // SCTP stream but never registers it).
+    wait_dc_open(&mut peers[2..], &["or-rel"], Duration::from_secs(20));
 
     assert_eq!(
         peers[0].channels.len(),
@@ -1959,9 +2053,10 @@ async fn pub_only_datachannels_and_sub_has_zero_channels() {
         "publisher b did not open all three channels: {:?}",
         peers[1].channels
     );
-    assert!(
-        peers[2].channels.is_empty(),
-        "the subscriber peer has data channels it never asked for: {:?}",
+    assert_eq!(
+        peers[2].channels.len(),
+        1,
+        "the subscriber's own channel did not open locally: {:?}",
         peers[2].channels
     );
 
@@ -1986,6 +2081,21 @@ async fn pub_only_datachannels_and_sub_has_zero_channels() {
         "the subscriber received a data-channel broadcast: {:?}",
         peers[2].received_dcs
     );
+
+    // The subscriber's own send is not fanned out either: the SFU never
+    // registered its channel, so the publishers' broadcast counts do not move.
+    assert!(
+        peers[2].send_dc("or-rel", &encode_reaction_send(ReactionKind::Clap)),
+        "c could not write its reaction on or-rel"
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    for (i, name) in [(0usize, "a"), (1usize, "b")] {
+        assert_eq!(
+            peers[i].dc_broadcasts().len(),
+            1,
+            "{name} received a broadcast from the subscriber's ignored channel"
+        );
+    }
 }
 
 /// A roster change rebuilds a subscriber's session (the Sub leg is dropped
@@ -1999,6 +2109,7 @@ async fn pub_only_datachannels_and_sub_has_zero_channels() {
 /// client-visible half of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn roster_change_sub_rebuild_preserves_pub_datachannels() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
     let all = [
@@ -2010,19 +2121,11 @@ async fn roster_change_sub_rebuild_preserves_pub_datachannels() {
 
     let mut peers = vec![
         connect_dc_retrying(&handle, "a", ROOM, &all).await,
-        Peer::connect_inner(
-            &handle,
-            "b",
-            Role::Sub,
-            vec!["a".into()],
-            false,
-            1,
-            ROOM,
-            &[],
-        )
-        .await,
+        // The retrying connector: the plain one hits the documented DTLS
+        // handshake flake under parallel test load (ice Completed, never
+        // connected), which would fail this test for an unrelated reason.
+        connect_dc_retrying_role(&handle, "b", Role::Sub, vec!["a".into()], ROOM, &[]).await,
     ];
-    wait_connected(&mut peers, Duration::from_secs(20));
     wait_dc_open(
         &mut peers[..1],
         &["or-rt", "or-rel", "or-files"],
@@ -2041,26 +2144,8 @@ async fn roster_change_sub_rebuild_preserves_pub_datachannels() {
     handle.drop_role("b", Role::Sub);
     pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(400));
 
-    let mut rebuilt = Peer::connect_inner(
-        &handle,
-        "b",
-        Role::Sub,
-        vec!["a".into()],
-        false,
-        1,
-        ROOM,
-        &[],
-    )
-    .await;
-    let until = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < until && !rebuilt.connected {
-        let _ = rebuilt.pump();
-        for p in peers.iter_mut() {
-            let _ = p.pump();
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(rebuilt.connected, "the rebuilt subscriber never connected");
+    let rebuilt =
+        connect_dc_retrying_role(&handle, "b", Role::Sub, vec!["a".into()], ROOM, &[]).await;
     assert!(
         rebuilt.channels.is_empty(),
         "the rebuilt subscriber has data channels it never asked for"
@@ -2092,6 +2177,7 @@ async fn roster_change_sub_rebuild_preserves_pub_datachannels() {
 /// publisher's own reaction still works afterwards (the positive control).
 #[tokio::test(flavor = "multi_thread")]
 async fn unexpected_sub_channel_is_ignored_safely() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
     const ROOM: &str = "sub-dc-room";
@@ -2168,6 +2254,7 @@ async fn unexpected_sub_channel_is_ignored_safely() {
 /// it is asserted when it is, not assumed.
 #[tokio::test(flavor = "multi_thread")]
 async fn fifty_peer_reaction_storm_rate_limited_over_pub_only() {
+    let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
     const PEERS: usize = 50;
@@ -2194,10 +2281,18 @@ async fn fifty_peer_reaction_storm_rate_limited_over_pub_only() {
             )
             .await;
             let until = Instant::now() + Duration::from_secs(10);
+            // The new handshake is pumped every pass; the seated peers only
+            // every 50 ms. ICE consent runs on the order of seconds, so 50 ms
+            // keep-alive is ample, and pumping 50 sessions every 2 ms would
+            // starve the very handshake it is meant to protect.
+            let mut last_keepalive = Instant::now();
             while Instant::now() < until && !peer.connected {
                 let _ = peer.pump();
-                for seated in peers.iter_mut() {
-                    let _ = seated.pump();
+                if last_keepalive.elapsed() >= Duration::from_millis(50) {
+                    for seated in peers.iter_mut() {
+                        let _ = seated.pump();
+                    }
+                    last_keepalive = Instant::now();
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }

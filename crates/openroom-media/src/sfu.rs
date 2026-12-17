@@ -634,6 +634,11 @@ pub struct Client {
     /// a subscriber's channels, so this bitmask is the log's only memory
     /// and stays bounded (a u8) however often a peer reopens the same label.
     sub_dc_ignored_logged: u8,
+    /// Whether the one allowed line about data arriving on an unregistered
+    /// channel id has been logged for this session. Bounded on purpose: a
+    /// peer can send on ids this SFU never registered without limit, and the
+    /// log must not grow with it.
+    dc_unregistered_data_logged: bool,
 
     // Publisher side.
     pub pub_camera: Option<Mid>,
@@ -1470,6 +1475,7 @@ impl Sfu {
             channels: SfuChannels::default(),
             needs_resync: false,
             sub_dc_ignored_logged: 0,
+            dc_unregistered_data_logged: false,
             pub_camera: None,
             pub_screen: None,
             pub_audio: None,
@@ -2290,12 +2296,20 @@ impl Sfu {
                                 }
                             }
                             Event::ChannelClose(id) => {
-                                c.channels.clear(id);
-                                tracing::debug!(
-                                    client = c.id,
-                                    participant = %c.label,
-                                    "datachannel close"
-                                );
+                                // Only a channel this SFU registered is
+                                // worth a line: an unregistered id (a
+                                // subscriber's ignored channel, or one
+                                // already closed) is forgotten silently, so
+                                // a peer cycling ids cannot grow the log.
+                                if let Some(dc_kind) = c.channels.kind_for(id) {
+                                    c.channels.clear(id);
+                                    tracing::debug!(
+                                        client = c.id,
+                                        participant = %c.label,
+                                        kind = ?dc_kind,
+                                        "datachannel close"
+                                    );
+                                }
                             }
                             Event::ChannelData(cd) => match c.channels.kind_for(cd.id) {
                                 Some(dc_kind) => dc_inbox.push((
@@ -2305,12 +2319,21 @@ impl Sfu {
                                     dc_kind,
                                     cd.data,
                                 )),
-                                None => tracing::debug!(
-                                    client = c.id,
-                                    participant = %c.label,
-                                    bytes = cd.data.len(),
-                                    "datachannel data on an unregistered channel, dropping"
-                                ),
+                                None => {
+                                    // Bounded like the ignored-open line:
+                                    // one per session, however much a peer
+                                    // floods a channel this SFU never
+                                    // registered.
+                                    if !c.dc_unregistered_data_logged {
+                                        c.dc_unregistered_data_logged = true;
+                                        tracing::debug!(
+                                            client = c.id,
+                                            participant = %c.label,
+                                            bytes = cd.data.len(),
+                                            "datachannel data on an unregistered channel, dropping (logged once per session)"
+                                        );
+                                    }
+                                }
                             },
                             _ => {}
                         },

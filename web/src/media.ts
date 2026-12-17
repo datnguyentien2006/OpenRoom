@@ -119,12 +119,15 @@ const channelOptions = (label: ChannelLabel): RTCDataChannelInit =>
 /** The publisher's channels, by contract label: the only leg with a data section. */
 let pubChannels = new Map<ChannelLabel, RTCDataChannel>();
 /**
- * The subscriber's channels: deliberately never populated, because the
- * subscriber offers no application m-line. Kept (and reported by
- * `subChannelCount`) so the E2E check of "no subscriber channels" is a real
- * observation: re-adding subscriber wiring would fill this map and fail it.
+ * The subscriber's channels: empty by design, because the subscriber offers
+ * no application m-line. Kept (and reported by `subChannelCount`) so the E2E
+ * check of "no subscriber channels" is a real observation from both
+ * directions: re-adding client-side wiring would fill this map, and a
+ * server-opened channel would raise `subChannelEvents` below.
  */
 let subChannels = new Map<ChannelLabel, RTCDataChannel>();
+/** Server-created channels adopted on the subscriber; none by design. */
+let subChannelEvents = 0;
 /**
  * The broadcasts this page accepted, newest last, capped like the wire's own
  * burst allowance. The E2E hook reads it; nothing in the app does.
@@ -385,7 +388,7 @@ export function sendReaction(kind: 1 | 2 | 3 | 4): boolean {
  * passing silently.
  */
 export function subChannelCount(): number {
-  return subChannels.size;
+  return subChannels.size + subChannelEvents;
 }
 
 /** The data channels' live state, for the E2E hook: the publisher's channels
@@ -762,8 +765,13 @@ async function buildSubscriber(
 
   const pc = new RTCPeerConnection({ iceServers: [] });
   // No data channels here: the application m-line belongs to the publisher
-  // (see the data-channel block above), so this offer carries none and
-  // nothing adopts a server-created channel on this leg.
+  // (see the data-channel block above), so this offer carries none. If a
+  // server-opened channel ever arrived on this leg it is counted (never
+  // wired), so the E2E "subscriber has none" check would fail instead of
+  // silently passing.
+  pc.ondatachannel = () => {
+    subChannelEvents += 1;
+  };
   // The transceiver object is the mapping key: `ontrack` hands back the very
   // transceiver `addTransceiver` returned, so a table from it to
   // {participant index, camera|screen} replaces the old `floor(mid/2)`
