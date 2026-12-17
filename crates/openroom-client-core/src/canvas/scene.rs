@@ -774,12 +774,23 @@ impl CanvasScene {
     /// Feed one laser position for `sender`: appends to the trail,
     /// keeping the last [`MAX_LASER_POINTS`] points and refreshing the
     /// trail's timestamp (and last seen sequence).
+    ///
+    /// Out-of-order and duplicated realtime packets are dropped: a sequence
+    /// is accepted only when it is newer in wrapping order (the u32
+    /// difference is non-zero and below 2^31), so a stale packet cannot
+    /// append a stale point or extend the trail's TTL.
     pub fn feed_laser(&mut self, sender: u64, seq: u32, point: NormPoint, now_ms: u64) {
+        // A fresh trail starts "one before" the first sequence so that first
+        // packet is accepted by the wrapping-order check below.
         let trail = self.lasers.entry(sender).or_insert_with(|| LaserTrail {
             points: Vec::new(),
             updated_ms: now_ms,
-            last_seq: seq,
+            last_seq: seq.wrapping_sub(1),
         });
+        let delta = seq.wrapping_sub(trail.last_seq);
+        if delta == 0 || delta >= 1 << 31 {
+            return;
+        }
         trail.points.push(point);
         if trail.points.len() > MAX_LASER_POINTS {
             let drop = trail.points.len() - MAX_LASER_POINTS;

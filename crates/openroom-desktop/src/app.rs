@@ -2088,7 +2088,24 @@ fn ensure_wb_author(app: &mut App) {
 /// or participant drawing allowed), refreshing the local author first.
 fn wb_can_draw(app: &mut App) -> bool {
     ensure_wb_author(app);
-    app.wb.can_draw(crate::whiteboard::is_privileged(app))
+    app.wb.can_draw()
+}
+
+/// Ask the SFU for a snapshot, rate-limited to one per
+/// [`crate::whiteboard::RESYNC_RATE_LIMIT_MS`] window. Used by every path
+/// that discovers its local view may be divergent (revision gap, unconfirmed
+/// optimistic commit, incomplete snapshot).
+fn request_wb_resync(app: &mut App, now_ms: u64) {
+    if !crate::whiteboard::resync_allowed(app.wb.last_resync_ms, now_ms) {
+        return;
+    }
+    app.wb.last_resync_ms = Some(now_ms);
+    send_canvas_msg(
+        app,
+        &CanvasMsg::ResyncRequest {
+            domain: crate::whiteboard::RESYNC_DOMAIN_WHITEBOARD,
+        },
+    );
 }
 
 /// Start the whiteboard ticker when the scene has a live streak to animate
@@ -2106,6 +2123,25 @@ fn start_wb_ticker(app: &mut App) {
 /// the live geometry, and drop the ticker once nothing is active.
 fn whiteboard_tick(app: &mut App) {
     let now = reaction_now_ms();
+    if app.wb.take_expired_snapshot(now) {
+        app.wb.snapshot.reset();
+        request_wb_resync(app, now);
+        tracing::debug!("whiteboard snapshot incomplete past its deadline; resync requested");
+    }
+    let expired = app.wb.expired_pending_commits(now);
+    if !expired.is_empty() {
+        for id in expired {
+            app.wb.scene.apply_erase_broadcast(id);
+            tracing::debug!(
+                author = id.author,
+                seq = id.local_seq,
+                "optimistic whiteboard commit unconfirmed; rolled back"
+            );
+        }
+        app.wb.sync_from_scene();
+        app.wb.invalidate_committed();
+        request_wb_resync(app, now);
+    }
     let pruned = app.wb.scene.prune_ephemeral(now);
     if pruned {
         app.wb.invalidate_live();
@@ -2118,7 +2154,7 @@ fn whiteboard_tick(app: &mut App) {
 /// Undo on the active page (see `crate::whiteboard::undo`). A no-op while
 /// the board is closed or the text field owns the keyboard.
 fn whiteboard_undo(app: &mut App) {
-    if !app.wb.open {
+    if !wb_can_draw(app) {
         return;
     }
     if let Some(msg) = crate::whiteboard::undo(&mut app.wb) {
@@ -2128,7 +2164,7 @@ fn whiteboard_undo(app: &mut App) {
 
 /// Redo on the active page (see `crate::whiteboard::redo`).
 fn whiteboard_redo(app: &mut App) {
-    if !app.wb.open {
+    if !wb_can_draw(app) {
         return;
     }
     if let Some(msg) = crate::whiteboard::redo(&mut app.wb) {
@@ -2350,13 +2386,13 @@ fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
             }
         }
         WbMsg::ClearMine => {
-            if app.wb.open {
+            if wb_can_draw(app) {
                 let msg = crate::whiteboard::clear(&mut app.wb, ClearMode::ClearMine);
                 send_canvas_msg(app, &msg);
             }
         }
         WbMsg::ClearPage => {
-            if app.wb.open {
+            if wb_can_draw(app) {
                 let msg = crate::whiteboard::clear(&mut app.wb, ClearMode::ClearPage);
                 send_canvas_msg(app, &msg);
             }
@@ -2364,6 +2400,7 @@ fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
         WbMsg::PrevPage => {
             let page = app.wb.active_page;
             if page > 0
+                && wb_can_draw(app)
                 && let Some(msg) = crate::whiteboard::select_page(&mut app.wb, page - 1)
             {
                 send_canvas_msg(app, &msg);
@@ -2372,18 +2409,21 @@ fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
         WbMsg::NextPage => {
             let next = app.wb.active_page.saturating_add(1);
             if next < app.wb.page_count
+                && wb_can_draw(app)
                 && let Some(msg) = crate::whiteboard::select_page(&mut app.wb, next)
             {
                 send_canvas_msg(app, &msg);
             }
         }
         WbMsg::SelectPage(page) => {
-            if let Some(msg) = crate::whiteboard::select_page(&mut app.wb, page) {
+            if wb_can_draw(app)
+                && let Some(msg) = crate::whiteboard::select_page(&mut app.wb, page)
+            {
                 send_canvas_msg(app, &msg);
             }
         }
         WbMsg::AddPage => {
-            if app.wb.open
+            if wb_can_draw(app)
                 && let Some(msg) = crate::whiteboard::add_page(&mut app.wb)
             {
                 send_canvas_msg(app, &msg);
@@ -2465,16 +2505,8 @@ fn handle_canvas_msg(app: &mut App, msg: CanvasMsg) {
                     return;
                 }
             };
-            if crate::whiteboard::revision_gap(app.wb.last_seen_revision, revision)
-                && crate::whiteboard::resync_allowed(app.wb.last_resync_ms, now)
-            {
-                app.wb.last_resync_ms = Some(now);
-                send_canvas_msg(
-                    app,
-                    &CanvasMsg::ResyncRequest {
-                        domain: crate::whiteboard::RESYNC_DOMAIN_WHITEBOARD,
-                    },
-                );
+            if crate::whiteboard::revision_gap(app.wb.last_seen_revision, revision) {
+                request_wb_resync(app, now);
                 tracing::debug!(
                     revision,
                     last_seen = app.wb.last_seen_revision,
@@ -2482,6 +2514,7 @@ fn handle_canvas_msg(app: &mut App, msg: CanvasMsg) {
                 );
             }
             let id = ObjectId { author, local_seq };
+            app.wb.confirm_pending_commit(id);
             app.wb
                 .scene
                 .apply_commit_broadcast_on_page(page, id, z_order, revision, data.clone());
@@ -2509,13 +2542,14 @@ fn handle_canvas_msg(app: &mut App, msg: CanvasMsg) {
             revision,
             ..
         } => {
-            app.wb.scene.apply_erase_broadcast_with_revision(
-                ObjectId {
-                    author: target_author,
-                    local_seq: target_seq,
-                },
-                revision,
-            );
+            let target = ObjectId {
+                author: target_author,
+                local_seq: target_seq,
+            };
+            app.wb.confirm_pending_commit(target);
+            app.wb
+                .scene
+                .apply_erase_broadcast_with_revision(target, revision);
             if revision > app.wb.last_seen_revision {
                 app.wb.last_seen_revision = revision;
             }
@@ -2596,17 +2630,29 @@ fn handle_canvas_msg(app: &mut App, msg: CanvasMsg) {
             total_chunks,
             payload,
         } => {
-            if let Err(error) = app.wb.snapshot.begin(snapshot_id, revision, total_chunks) {
-                tracing::debug!(?error, "whiteboard snapshot begin refused");
-                return;
+            // The ticker is the deadline's clock: it runs while an assembly
+            // is incomplete, so a lost chunk followed by silence still
+            // expires and resyncs.
+            if app.wb.snapshot_started_ms.is_none() {
+                app.wb.snapshot_started_ms = Some(now);
+                start_wb_ticker(app);
             }
-            if let Err(error) = app.wb.snapshot.chunk(chunk_idx, &payload) {
-                tracing::debug!(?error, "whiteboard snapshot chunk refused");
+            let accepted = app
+                .wb
+                .snapshot
+                .begin(snapshot_id, revision, total_chunks)
+                .and_then(|()| app.wb.snapshot.chunk(chunk_idx, &payload));
+            if let Err(error) = accepted {
+                tracing::debug!(?error, "whiteboard snapshot dropped; resync requested");
+                app.wb.snapshot.reset();
+                app.wb.snapshot_started_ms = None;
+                request_wb_resync(app, now);
                 return;
             }
             if app.wb.snapshot.is_complete()
                 && let Some(bytes) = app.wb.snapshot.assemble()
             {
+                app.wb.snapshot_started_ms = None;
                 match crate::whiteboard::apply_snapshot_payload(&mut app.wb, &bytes) {
                     Ok(true) => {
                         app.wb.invalidate_committed();
@@ -2617,6 +2663,7 @@ fn handle_canvas_msg(app: &mut App, msg: CanvasMsg) {
                     }
                     Err(error) => {
                         tracing::debug!(error = %error, "whiteboard snapshot parse failed");
+                        request_wb_resync(app, now);
                     }
                 }
             }

@@ -44,6 +44,19 @@ pub const STROKE_DELTA_THROTTLE_MS: u64 = 20;
 /// Minimum spacing between two gap-triggered resync requests, in
 /// milliseconds: a burst of out-of-order commits asks once, not per commit.
 pub const RESYNC_RATE_LIMIT_MS: u64 = 2_000;
+
+/// How long an optimistic commit may wait for its broadcast echo before it
+/// is rolled back and a resync requested.
+pub const PENDING_COMMIT_TTL_MS: u64 = 2_000;
+
+/// Cap on pending commits: the SFU's per-peer reliable rate limit makes a
+/// larger backlog impossible in practice, and the cap keeps memory flat.
+pub const PENDING_COMMITS_MAX: usize = 64;
+
+/// How long a snapshot assembly may stay incomplete before it is dropped
+/// and a resync requested: a partial snapshot followed by silence would
+/// otherwise leave this client divergent forever.
+pub const SNAPSHOT_DEADLINE_MS: u64 = 5_000;
 /// Domain byte naming the whiteboard in a canvas resync request
 /// (`CanvasMsg::ResyncRequest`), the only domain this build speaks.
 pub const RESYNC_DOMAIN_WHITEBOARD: u8 = 1;
@@ -261,6 +274,14 @@ pub struct WbState {
     pub last_seen_revision: u64,
     /// Snapshot chunk reassembly for late joiners.
     pub snapshot: SnapshotAssembler,
+    /// When the in-flight snapshot assembly started, in ms. While set, the
+    /// ticker stays alive so an incomplete snapshot expires and resyncs.
+    pub snapshot_started_ms: Option<u64>,
+    /// Locally committed objects awaiting their broadcast echo, stamped in
+    /// ms (0 until the first tick stamps them). Bounded
+    /// ([`PENDING_COMMITS_MAX`]); an entry past
+    /// [`PENDING_COMMIT_TTL_MS`] is rolled back and resynced.
+    pub pending_commits: std::collections::HashMap<ObjectId, u64>,
     /// Committed-sheet geometry cache (see the type docs).
     pub committed_cache: Rc<canvas::Cache>,
     /// Live-overlay geometry cache (see the type docs).
@@ -299,6 +320,8 @@ impl Default for WbState {
             last_resync_ms: None,
             last_seen_revision: 0,
             snapshot: SnapshotAssembler::new(),
+            snapshot_started_ms: None,
+            pending_commits: std::collections::HashMap::new(),
             committed_cache: Rc::new(canvas::Cache::new()),
             live_cache: Rc::new(canvas::Cache::new()),
             wb_ticker: None,
@@ -327,10 +350,13 @@ impl WbState {
     }
 
     /// Whether this participant may draw right now: the board is open and
-    /// either the caller is privileged (owner or host/co-host, computed by
-    /// the app) or the room allows participant drawing.
-    pub fn can_draw(&self, privileged: bool) -> bool {
-        self.open && (privileged || self.allow_draw)
+    /// either the room allows participant drawing, the board has no owner
+    /// (a departed owner must not trap it), or this participant is the
+    /// owner. This mirrors the SFU's predicate exactly; host/co-host roles
+    /// are not board privileges because the media plane has no roster to
+    /// check them against.
+    pub fn can_draw(&self) -> bool {
+        self.open && (self.allow_draw || self.owner_id == 0 || self.owner_id == self.local_author())
     }
 
     /// The stroke style the toolbar selection produces. A highlighter's
@@ -344,6 +370,53 @@ impl WbState {
         StrokeStyle {
             color_rgba,
             width_bp: self.width_bp.clamp(15, 400),
+        }
+    }
+
+    /// Remember an optimistic commit so its echo can confirm it (or its
+    /// silence expire it). The stamp is 0 until the next tick, so callers do
+    /// not need a clock; the oldest entry is dropped at the cap.
+    pub fn note_pending_commit(&mut self, id: ObjectId) {
+        if self.pending_commits.len() >= PENDING_COMMITS_MAX
+            && let Some((&oldest, _)) = self.pending_commits.iter().next()
+        {
+            self.pending_commits.remove(&oldest);
+        }
+        self.pending_commits.insert(id, 0);
+    }
+
+    /// The echo arrived: stop tracking the optimistic commit.
+    pub fn confirm_pending_commit(&mut self, id: ObjectId) {
+        self.pending_commits.remove(&id);
+    }
+
+    /// Pending commits past their deadline (the first tick stamps them, then
+    /// [`PENDING_COMMIT_TTL_MS`] runs out). Each returned id is removed from
+    /// the map: the caller rolls the object back and resyncs.
+    pub fn expired_pending_commits(&mut self, now_ms: u64) -> Vec<ObjectId> {
+        let mut expired = Vec::new();
+        for (id, at) in self.pending_commits.iter_mut() {
+            if *at == 0 {
+                *at = now_ms;
+            } else if now_ms.saturating_sub(*at) >= PENDING_COMMIT_TTL_MS {
+                expired.push(*id);
+            }
+        }
+        for id in &expired {
+            self.pending_commits.remove(id);
+        }
+        expired
+    }
+
+    /// Whether an incomplete snapshot is past its deadline; clears the stamp
+    /// so the caller can reset the assembly and resync.
+    pub fn take_expired_snapshot(&mut self, now_ms: u64) -> bool {
+        match self.snapshot_started_ms {
+            Some(started) if now_ms.saturating_sub(started) >= SNAPSHOT_DEADLINE_MS => {
+                self.snapshot_started_ms = None;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -381,11 +454,10 @@ impl WbState {
 }
 
 /// Whether this client may open the board right now, from the app's facts:
-/// another peer is presenting and this client is neither host/co-host nor
-/// the board owner. The dock draws its whiteboard control disabled with a
-/// cue on exactly this predicate (the server also refuses `Open` while a
-/// screen is authorized, so a press that slipped through would land
-/// nowhere).
+/// another peer is presenting. The dock draws its whiteboard control
+/// disabled with a cue on exactly this predicate - the server refuses
+/// `Open` while any screen is authorized, for every peer (this client stops
+/// its own share before opening, so its own presentation is not a block).
 pub fn open_blocked(app: &App) -> bool {
     if app.wb.open {
         return false;
@@ -399,27 +471,30 @@ pub fn open_blocked(app: &App) -> bool {
     let Some(presenter) = &live.share.presenter else {
         return false;
     };
-    Some(presenter.as_str()) != app.me() && !is_privileged(app)
+    Some(presenter.as_str()) != app.me()
 }
 
-/// Whether this client is privileged on the board: a host/co-host per the
-/// roster role, or the board owner per the last board-state broadcast.
+/// Whether this client is privileged on the board: the board owner per the
+/// last board-state broadcast. Host/co-host roles are deliberately not
+/// included: the SFU has no roster and would refuse what the client allowed.
 pub fn is_privileged(app: &App) -> bool {
     let Some(me) = app.me() else {
         return false;
     };
-    if app.my_role().is_some_and(|role| role.can_moderate()) {
-        return true;
-    }
-    let author = sender_id_for_participant(me);
-    app.wb.owner_id != 0 && app.wb.owner_id == author
+    app.wb.owner_id != 0 && app.wb.owner_id == sender_id_for_participant(me)
 }
 
 /// Whether the whiteboard clock must run at `now_ms`: any live stroke or
 /// any active laser in the scene. The ticker's start/stop gate (mirroring
 /// the reaction ticker): idle boards pay no tick at all.
 pub fn wb_ticker_needed(wb: &WbState, now_ms: u64) -> bool {
-    wb.scene.has_active_lasers(now_ms) || wb.scene.has_live_strokes(now_ms)
+    wb.scene.has_active_lasers(now_ms)
+        || wb.scene.has_live_strokes(now_ms)
+        // The ticker is also the only clock that can expire an unconfirmed
+        // optimistic commit or an incomplete snapshot when no further
+        // traffic arrives, so it runs while either exists.
+        || !wb.pending_commits.is_empty()
+        || wb.snapshot_started_ms.is_some()
 }
 
 /// Whether a stroke delta may go out at `now_ms` given the last send stamp:
@@ -608,10 +683,13 @@ fn commit_local(wb: &mut WbState, page: u8, local_seq: u32, data: CanvasObjectDa
         author: wb.local_author(),
         local_seq,
     };
-    wb.scene.note_local_commit_on_page(page, id, data.clone());
+    // History is recorded when the broadcast echo lands (app.rs), the core
+    // contract: an optimistic entry the SFU never confirms must not consume
+    // undo depth.
     let z_order = wb.scene.revision().saturating_add(1);
     wb.scene
         .apply_commit_broadcast_on_page(page, id, z_order, wb.scene.revision(), data.clone());
+    wb.note_pending_commit(id);
     wb.invalidate_committed();
     wb.invalidate_live();
     wb.sync_from_scene();

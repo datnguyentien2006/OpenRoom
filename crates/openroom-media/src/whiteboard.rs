@@ -61,6 +61,10 @@ pub enum WbReject {
     PermissionDenied,
     /// Opening the board while a screen share is authorized in the room.
     ScreenActive,
+    /// A sticky op on a board that is not open (never opened, or closed by
+    /// its owner or the stage arbiter). Pages survive a close; nothing
+    /// mutates a closed board.
+    BoardClosed,
     /// `AddPage` on a board already at `MAX_WHITEBOARD_PAGES`.
     PageLimit,
     /// A page at or past `page_count`.
@@ -218,6 +222,9 @@ impl WhiteboardRoomState {
     }
 
     pub fn apply_add_page(&mut self, actor: u64) -> Result<WbOutcome, WbReject> {
+        if !self.open {
+            return Err(WbReject::BoardClosed);
+        }
         if !self.can_draw(actor) {
             return Err(WbReject::PermissionDenied);
         }
@@ -230,6 +237,9 @@ impl WhiteboardRoomState {
     }
 
     pub fn apply_select_page(&mut self, actor: u64, page: u8) -> Result<WbOutcome, WbReject> {
+        if !self.open {
+            return Err(WbReject::BoardClosed);
+        }
         if !self.can_draw(actor) {
             return Err(WbReject::PermissionDenied);
         }
@@ -259,6 +269,9 @@ impl WhiteboardRoomState {
         data: CanvasObjectData,
     ) -> Result<(u64, u64), WbReject> {
         let page = whiteboard_page(scope)?;
+        if !self.open {
+            return Err(WbReject::BoardClosed);
+        }
         if !self.can_draw(actor) {
             return Err(WbReject::PermissionDenied);
         }
@@ -294,6 +307,9 @@ impl WhiteboardRoomState {
         target: ObjectId,
     ) -> Result<u64, WbReject> {
         let page = whiteboard_page(scope)?;
+        if !self.open {
+            return Err(WbReject::BoardClosed);
+        }
         if !self.can_draw(actor) {
             return Err(WbReject::PermissionDenied);
         }
@@ -318,6 +334,9 @@ impl WhiteboardRoomState {
         mode: ClearMode,
     ) -> Result<(u64, usize), WbReject> {
         let page = whiteboard_page(scope)?;
+        if !self.open {
+            return Err(WbReject::BoardClosed);
+        }
         if !self.can_draw(actor) {
             return Err(WbReject::PermissionDenied);
         }
@@ -413,46 +432,71 @@ impl WhiteboardRoomState {
     /// `BoardStateBroadcast` and can resync after page changes; the cap
     /// is 2 MiB framed, far past any realistic board (2000 small objects
     /// per page is ~60 KB/page at rect size).
+    /// The framed snapshot byte stream for a late joiner: a concatenation
+    /// of `u16` LE length-prefixed complete canvas messages -- first the
+    /// board-state broadcast, then one object-commit broadcast per object
+    /// in page-major, z-order. The SFU chunks this stream at
+    /// `MAX_SNAPSHOT_CHUNK_BYTES`.
+    ///
+    /// Bounded rule (the brief's open question): snapshots are
+    /// all-or-nothing. The frames are encoded and accumulated one at a time,
+    /// and the builder refuses (returning the bytes it would have needed) as
+    /// soon as the stream passes the chunk cap -- so an over-cap board costs
+    /// one chunk's worth of work, never the full encode. The SFU then logs a
+    /// WARN and sends no chunks: a partial snapshot would let a joiner
+    /// reconstruct a silently truncated board, which is worse than none. The
+    /// joiner still got the standalone `BoardStateBroadcast` and can resync
+    /// after page changes; the cap is 2 MiB framed, far past any realistic
+    /// board.
     pub fn build_snapshot_stream(&self) -> Result<Vec<u8>, usize> {
-        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(self.total_objects() + 1);
-        frames.push(self.encode_state_broadcast());
+        self.build_snapshot_stream_with_cap(MAX_SNAPSHOT_CHUNKS as usize * MAX_SNAPSHOT_CHUNK_BYTES)
+    }
+
+    /// [`Self::build_snapshot_stream`] with an explicit framed-byte budget:
+    /// the cap is a parameter so a test can prove the early abort with a few
+    /// objects instead of a multi-megabyte board.
+    pub fn build_snapshot_stream_with_cap(&self, max_stream: usize) -> Result<Vec<u8>, usize> {
+        let mut stream = Vec::new();
+        append_snapshot_frame(&mut stream, &self.encode_state_broadcast(), max_stream)?;
         for (page_idx, objects) in self.pages.iter().enumerate() {
             let scope = CanvasScope::Whiteboard {
                 page: page_idx as u8,
             };
             for (id, z, data) in objects {
-                frames.push(encode_object_commit_broadcast(
+                let frame = encode_object_commit_broadcast(
                     scope,
                     id.author,
                     id.local_seq,
                     *z,
                     self.revision,
                     data,
-                ));
+                );
+                append_snapshot_frame(&mut stream, &frame, max_stream)?;
             }
         }
-        let mut needed = 0usize;
-        for frame in &frames {
-            // u16 length prefix: every frame is a decoded-capped message
-            // (a few KiB at most), so this cannot overflow; refuse the
-            // snapshot rather than truncate a prefix if it ever did.
-            if frame.len() > usize::from(u16::MAX) {
-                return Err(usize::MAX);
-            }
-            needed = needed.saturating_add(frame.len() + 2);
-        }
-        let max_stream = MAX_SNAPSHOT_CHUNKS as usize * MAX_SNAPSHOT_CHUNK_BYTES;
-        if needed > max_stream {
-            return Err(needed);
-        }
-        let mut stream = Vec::with_capacity(needed);
-        for frame in &frames {
-            stream.extend_from_slice(&(frame.len() as u16).to_le_bytes());
-            stream.extend_from_slice(frame);
-        }
-        debug_assert_eq!(stream.len(), needed);
         Ok(stream)
     }
+}
+
+/// Append one `u16`-length-prefixed frame, refusing (with the byte count it
+/// would have needed) as soon as the stream would pass `max_stream`. Frames
+/// are encoded by the caller one at a time, so an over-cap board aborts
+/// early instead of encoding every object first.
+fn append_snapshot_frame(
+    stream: &mut Vec<u8>,
+    frame: &[u8],
+    max_stream: usize,
+) -> Result<(), usize> {
+    if frame.len() > usize::from(u16::MAX) {
+        return Err(usize::MAX);
+    }
+    let needed = stream.len().saturating_add(frame.len() + 2);
+    if needed > max_stream {
+        return Err(needed);
+    }
+    stream.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+    stream.extend_from_slice(frame);
+    Ok(())
 }
 
 fn whiteboard_page(scope: CanvasScope) -> Result<u8, WbReject> {
@@ -479,6 +523,10 @@ pub struct WbPeerLimiters {
     rt: TokenBucket,
     rel: TokenBucket,
     resync: TokenBucket,
+    /// Late-joiner snapshots, charged apart from explicit resyncs so a
+    /// join's automatic snapshot never spends the client's one resync
+    /// token (and a join loop still cannot amplify snapshot work).
+    snapshot: TokenBucket,
     /// SFU per-sender laser sequence stamped into laser broadcasts.
     pub laser_seq: u32,
 }
@@ -498,6 +546,7 @@ impl WbPeerLimiters {
             rel: TokenBucket::new(10, 20_000),
             // 1 token per 2 s (500 milli-tokens/s), burst 1.
             resync: TokenBucket::new(1, 500),
+            snapshot: TokenBucket::new(1, 500),
             laser_seq: 0,
         }
     }
@@ -515,6 +564,11 @@ impl WbPeerLimiters {
     /// Snapshot resync requests at `now`: one per 2 s.
     pub fn allow_resync(&mut self, now: Instant) -> bool {
         self.resync.allow(now)
+    }
+
+    /// Late-joiner snapshots at `now`: one per 2 s, apart from resyncs.
+    pub fn allow_snapshot(&mut self, now: Instant) -> bool {
+        self.snapshot.allow(now)
     }
 
     pub fn next_laser_seq(&mut self) -> u32 {
@@ -633,6 +687,7 @@ mod tests {
     #[test]
     fn pages_cap_at_ten_and_select_is_range_checked() {
         let mut b = WhiteboardRoomState::new();
+        b.apply_open(1, false).expect("open");
         assert_eq!(b.page_count, 1);
         for _ in 1..MAX_WHITEBOARD_PAGES {
             assert!(b.apply_add_page(1).is_ok());
@@ -682,6 +737,7 @@ mod tests {
     #[test]
     fn commit_assigns_monotonic_z_and_index_tracks_pages() {
         let mut b = WhiteboardRoomState::new();
+        b.apply_open(1, false).expect("open");
         let (z0, _) = b.commit(1, wb(0), 10, rect()).expect("commit 0");
         let (z1, _) = b.commit(2, wb(0), 20, pen(3)).expect("commit 1");
         let (z2, _) = b.commit(1, wb(0), 11, rect()).expect("commit 2");
@@ -746,6 +802,7 @@ mod tests {
     #[test]
     fn clear_mine_removes_only_the_actors_objects() {
         let mut b = WhiteboardRoomState::new();
+        b.apply_open(1, false).expect("open");
         b.commit(1, wb(0), 1, rect()).expect("a1");
         b.commit(2, wb(0), 1, rect()).expect("b1");
         b.commit(1, wb(0), 2, rect()).expect("a2");
@@ -773,6 +830,7 @@ mod tests {
     #[test]
     fn page_cap_refuses_the_2001st_object() {
         let mut b = WhiteboardRoomState::new();
+        b.apply_open(1, false).expect("open");
         for seq in 0..MAX_OBJECTS_PER_PAGE as u32 {
             b.commit(1, wb(0), seq, rect()).expect("under the cap");
         }
@@ -852,6 +910,7 @@ mod tests {
     #[test]
     fn snapshot_over_the_chunk_cap_is_refused_wholesale() {
         let mut b = WhiteboardRoomState::new();
+        b.apply_open(1, false).expect("open");
         for seq in 0..1_100u32 {
             b.commit(1, wb(0), seq, pen(512))
                 .expect("under the page cap");
@@ -895,5 +954,48 @@ mod tests {
         let mut l = WbPeerLimiters::new();
         assert_eq!(l.next_laser_seq(), 1);
         assert_eq!(l.next_laser_seq(), 2);
+    }
+
+    #[test]
+    fn closed_board_refuses_sticky_ops() {
+        let mut b = WhiteboardRoomState::new();
+        assert_eq!(b.commit(1, wb(0), 1, rect()), Err(WbReject::BoardClosed));
+        assert_eq!(b.apply_add_page(1), Err(WbReject::BoardClosed));
+        assert_eq!(b.apply_select_page(1, 0), Err(WbReject::BoardClosed));
+        assert_eq!(
+            b.clear(1, wb(0), ClearMode::ClearPage),
+            Err(WbReject::BoardClosed)
+        );
+        b.apply_open(1, false).expect("open");
+        b.commit(1, wb(0), 1, rect()).expect("commit");
+        b.apply_close(1).expect("close");
+        assert_eq!(b.commit(1, wb(0), 2, rect()), Err(WbReject::BoardClosed));
+        assert_eq!(
+            b.erase(
+                1,
+                wb(0),
+                ObjectId {
+                    author: 1,
+                    local_seq: 1,
+                },
+            ),
+            Err(WbReject::BoardClosed)
+        );
+        assert_eq!(b.total_objects(), 1, "a closed board keeps its pages");
+    }
+
+    #[test]
+    fn snapshot_builder_aborts_past_the_cap_early() {
+        let mut b = WhiteboardRoomState::new();
+        b.apply_open(1, false).expect("open");
+        b.commit(1, wb(0), 1, rect()).expect("a");
+        b.commit(1, wb(0), 2, rect()).expect("b");
+        let full = b.build_snapshot_stream().expect("fits");
+        // One byte under the full size: refused, naming the size it needs.
+        assert_eq!(
+            b.build_snapshot_stream_with_cap(full.len() - 1),
+            Err(full.len())
+        );
+        assert_eq!(b.build_snapshot_stream_with_cap(full.len()), Ok(full));
     }
 }

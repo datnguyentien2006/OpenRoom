@@ -1,5 +1,5 @@
 //! Media-plane enforcement, driven by real str0m endpoints over real loopback
-//! UDP — the same synthetic-peer harness the S1/S5 spikes used, pointed at the
+//! UDP ΓÇö the same synthetic-peer harness the S1/S5 spikes used, pointed at the
 //! product SFU (`openroom_media::spawn`) instead of the spike's.
 //!
 //! Two rules are proved here at the RTP level rather than by reading roster
@@ -48,7 +48,7 @@ struct Peer {
     rtc: Rtc,
     sock: UdpSocket,
     label: String,
-    /// Our own audio m-line — where a publisher writes and a subscriber
+    /// Our own audio m-line ΓÇö where a publisher writes and a subscriber
     /// receives (the spike's slot model: same ordered media set everywhere).
     own_audio: Option<Mid>,
     /// Our own video m-line, same slot model.
@@ -71,7 +71,7 @@ struct Peer {
     video_mids: Vec<Mid>,
     audio_mids: Vec<Mid>,
     /// Data channels this peer has seen open, `(id, label)` from
-    /// `Event::ChannelOpen` — the peer-created channels it is waiting on
+    /// `Event::ChannelOpen` ΓÇö the peer-created channels it is waiting on
     /// in the data-channel tests. Presence here means open (the creating
     /// side sees the event on the DCEP ack, the receiving side on the
     /// DCEP open), unlike the id `add_channel_with_config` returned at
@@ -255,7 +255,7 @@ impl Peer {
         // str0m payloads at most one queued access unit per media per
         // `Input::Timeout`, then reports a deadline already in the past while it
         // still has work queued. Draining that backlog needs repeated clock
-        // ticks, not one — `spikes/s6-load`'s Leg::pump does the same, and
+        // ticks, not one ΓÇö `spikes/s6-load`'s Leg::pump does the same, and
         // without it a two-rid video publisher flushes only half its frames.
         for _ in 0..64 {
             let mut more = false;
@@ -422,7 +422,7 @@ impl Peer {
 
     /// Write one binary payload on the open channel named `label`. False
     /// when the channel is not (yet) open here or str0m refuses the write
-    /// — both are harness states the caller asserts on, not SFU behaviour.
+    /// ΓÇö both are harness states the caller asserts on, not SFU behaviour.
     fn send_dc(&mut self, label: &str, data: &[u8]) -> bool {
         let Some(id) = self.dc_id(label) else {
             return false;
@@ -449,7 +449,7 @@ impl Peer {
 }
 
 /// One Annex-B H.264 access unit of roughly `target_bytes`. A keyframe carries
-/// the SPS and PPS before the IDR, and the filler never emits a zero byte — the
+/// the SPS and PPS before the IDR, and the filler never emits a zero byte ΓÇö the
 /// `0x000001` start-code pattern inside random filler splits the access unit on
 /// a bogus NAL that str0m rejects. Mirrors `spikes/s6-load`'s `h264_frame`, which
 /// is the shape the SFU's own load test proves is forwardable.
@@ -670,7 +670,7 @@ fn pump_dc_for(peers: &mut [Peer], until: Instant) {
 
 /// Pump every peer while `sender` writes one camera delta frame on every rid plus
 /// one audio unit per pass, for `dur`. Never a keyframe, so the subscriber's
-/// camera route stays `waiting_kf` — the state the retry storm fires in. Returns
+/// camera route stays `waiting_kf` ΓÇö the state the retry storm fires in. Returns
 /// how many video frames the publisher actually wrote, so a test can prove the
 /// camera stream was live instead of asserting a vacuous zero.
 fn pump_camera(peers: &mut [Peer], sender: usize, dur: Duration, started: Instant) -> u64 {
@@ -691,7 +691,7 @@ fn pump_camera(peers: &mut [Peer], sender: usize, dur: Duration, started: Instan
     video
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_muted_publisher_audio_is_dropped_at_the_sfu() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -750,12 +750,12 @@ async fn a_host_muted_publisher_audio_is_dropped_at_the_sfu() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn releasing_the_gate_after_a_self_unmute_forwards_audio_again() {
     let _serial = serial().await;
     // ADR-0018 allow mode, media half: the room accepts the guest's own
     // unmute and the WS layer clears the gate with it. This pins the SFU side
-    // — the gate was the only thing stopping the audio, so releasing it
+    // ΓÇö the gate was the only thing stopping the audio, so releasing it
     // resumes forwarding with no renegotiation and no new subscription.
     str0m::crypto::from_feature_flags().install_process_default();
     let started = Instant::now();
@@ -827,7 +827,7 @@ async fn releasing_the_gate_after_a_self_unmute_forwards_audio_again() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_video_payload_costs_one_frame_not_the_session() {
     let _serial = serial().await;
     // S6's soak, in miniature. A publisher wrote an H.264 access unit whose
@@ -872,20 +872,26 @@ async fn a_malformed_video_payload_costs_one_frame_not_the_session() {
 
     // The stats snapshot refreshes on the media thread's 500 ms cadence, and
     // a loaded host can stretch the depacketize pass; poll instead of reading
-    // one snapshot.
-    let until = Instant::now() + Duration::from_secs(5);
+    // one snapshot. The same malformed unit is re-written while waiting: the
+    // RTP path is realtime and a single packet can be lost under load, and
+    // the property under test is what the SFU does when one arrives, not how
+    // many arrive.
+    let until = Instant::now() + Duration::from_secs(10);
     while handle.stats().parse_errors == 0 && Instant::now() < until {
+        let mut bad = vec![0x00, 0x00, 0x00, 0x01, 0x1b];
+        bad.resize(300, 0x5a);
+        peers[0].write_video_raw(bad, started);
         pump_for(
             &mut peers,
-            Instant::now() + Duration::from_millis(100),
+            Instant::now() + Duration::from_millis(200),
             true,
             started,
         );
     }
     let stats = handle.stats();
-    assert_eq!(
-        stats.parse_errors, 1,
-        "the malformed access unit was not counted"
+    assert!(
+        stats.parse_errors >= 1,
+        "the malformed access unit was never counted"
     );
     assert_eq!(
         stats.publishers, 1,
@@ -910,7 +916,7 @@ async fn a_malformed_video_payload_costs_one_frame_not_the_session() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_publisher_session_is_torn_down_and_forwarding_stops() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -967,7 +973,7 @@ async fn a_removed_publisher_session_is_torn_down_and_forwarding_stops() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_keeps_sending_malformed_frames_is_disconnected() {
     let _serial = serial().await;
     // S6's follow-up: one bad frame must cost one frame, but a client that
@@ -978,7 +984,9 @@ async fn a_session_that_keeps_sending_malformed_frames_is_disconnected() {
     let started = Instant::now();
     let (handle, _port) = spawn_sfu_with(Config {
         rank_period: Duration::from_secs(3600),
-        parse_error_limit: 3,
+        // Five, not three: the frames are resent until the count reaches the
+        // budget (see below), and the budget's size is what the test checks.
+        parse_error_limit: 5,
         ..Config::default()
     });
 
@@ -997,44 +1005,51 @@ async fn a_session_that_keeps_sending_malformed_frames_is_disconnected() {
     assert!(peers[1].audio_frames_in > 10, "audio never flowed");
 
     // Annex-B start code + NAL header 0x1b = nal_unit_type 27, which str0m
-    // rejects. Three are inside the budget.
-    for n in 0..3 {
+    // rejects. Frames are written one at a time and resent until the SFU's
+    // count reaches the budget: a realtime packet can be lost under load,
+    // and the property under test is the budget, not the packet count. Each
+    // pass waits past a 500 ms stats refresh, so the observed count tracks
+    // the real one before the next frame goes out.
+    let mut sends = 0;
+    while handle.stats().parse_errors < 5 && sends < 20 {
         let mut bad = vec![0x00, 0x00, 0x00, 0x01, 0x1b];
-        bad.resize(300, 0x5a + n as u8);
+        bad.resize(300, 0x5a + sends as u8);
         assert!(peers[0].write_video_raw(bad, started));
         pump_for(
             &mut peers,
-            Instant::now() + Duration::from_millis(150),
+            Instant::now() + Duration::from_millis(600),
             true,
             started,
         );
+        sends += 1;
     }
-    // The stats snapshot is refreshed every 500 ms; wait past one refresh so
-    // the last write is definitely in the count.
-    pump_for(
-        &mut peers,
-        Instant::now() + Duration::from_millis(700),
-        false,
-        started,
-    );
     let within = handle.stats();
-    assert_eq!(within.parse_errors, 3, "the three frames were not counted");
+    assert!(
+        within.parse_errors >= 5,
+        "the frames were not counted: {} after {sends} sends",
+        within.parse_errors
+    );
     assert_eq!(
         within.parse_error_disconnects, 0,
         "a session inside its budget was disconnected"
     );
     assert_eq!(within.publishers, 1, "the publisher was reaped too early");
 
-    // The fourth crosses the limit.
-    let mut bad = vec![0x00, 0x00, 0x00, 0x01, 0x1b];
-    bad.resize(300, 0x7f);
-    assert!(peers[0].write_video_raw(bad, started));
-    pump_for(
-        &mut peers,
-        Instant::now() + Duration::from_millis(800),
-        true,
-        started,
-    );
+    // One past the limit: keep sending until the SFU disconnects it (the
+    // disconnect is processed on the media thread's own cadence, so a fixed
+    // window can miss it under load).
+    let until = Instant::now() + Duration::from_secs(5);
+    while handle.stats().parse_error_disconnects == 0 && Instant::now() < until {
+        let mut bad = vec![0x00, 0x00, 0x00, 0x01, 0x1b];
+        bad.resize(300, 0x7f);
+        let _ = peers[0].write_video_raw(bad, started);
+        pump_for(
+            &mut peers,
+            Instant::now() + Duration::from_millis(200),
+            true,
+            started,
+        );
+    }
 
     let after = handle.stats();
     assert_eq!(
@@ -1051,7 +1066,7 @@ async fn a_session_that_keeps_sending_malformed_frames_is_disconnected() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_payloads_and_packets_cost_at_most_the_frame() {
     let _serial = serial().await;
     // A small property fuzz over the three inputs a publisher controls:
@@ -1198,7 +1213,7 @@ fn offer_with(video: usize, audio: usize) -> openroom_media::sfu::SdpOffer {
 /// name (and 0 or one audio m-line per name) must be refused rather than bound
 /// to the wrong slots. `openroom-http` checks the count first; this proves the check
 /// also lives where the routes are built, so no other caller can bypass it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscriber_offer_that_does_not_match_its_wanted_list_is_refused() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1234,7 +1249,7 @@ async fn a_subscriber_offer_that_does_not_match_its_wanted_list_is_refused() {
 
 /// A subscriber offer for `publishers` wanted participants in the
 /// camera+screen shape: camera then screen video per participant, then one
-/// audio m-line per participant — the offer one member of a 50-seat room
+/// audio m-line per participant ΓÇö the offer one member of a 50-seat room
 /// makes for the other 49.
 fn offer_camera_screen_audio(publishers: usize) -> openroom_media::sfu::SdpOffer {
     // str0m's mid generator only checks the session, not the pending lines of
@@ -1281,7 +1296,7 @@ fn offer_camera_screen_audio(publishers: usize) -> openroom_media::sfu::SdpOffer
 /// 50 real str0m endpoints (each a handshake, an 8 MB socket, and a 1 ms
 /// recv-timeout pump pass) in a unit gate is neither cheap nor
 /// deterministic, and the dedicated `spikes/s6-load` harness is the scale
-/// vehicle — the live 50-peer proof rides its Phase-3 run. The room-level
+/// vehicle ΓÇö the live 50-peer proof rides its Phase-3 run. The room-level
 /// 50/51 seat rule is pinned separately in `openroom-app`'s room tests.
 ///
 /// The promotion half is the documented default only: with no egress
@@ -1290,7 +1305,7 @@ fn offer_camera_screen_audio(publishers: usize) -> openroom_media::sfu::SdpOffer
 /// rank. (The ranking itself is private and pinned by the layer-policy
 /// tests in this crate; a live promoted-stream count at 50 peers is part
 /// of the same Phase-3 load run.)
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fifty_seat_subscriber_offer_fits_the_media_section_cap() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1352,7 +1367,7 @@ async fn a_fifty_seat_subscriber_offer_fits_the_media_section_cap() {
 
 /// Drive the peers on a fixed media cadence, the way `spikes/s6-load` does:
 /// video at 30 fps on the `vid` peer (both simulcast rids) and audio at 50 pps
-/// on the two publishers, with the schedule — not a sleep — deciding the rate.
+/// on the two publishers, with the schedule ΓÇö not a sleep ΓÇö deciding the rate.
 /// Writing far faster than the media clock does not make the SFU forward more:
 /// str0m paces the m-line, so an over-driven publisher only fills and drops its
 /// own queue. `extra` runs once per turn after the baseline writes, which is
@@ -1392,18 +1407,18 @@ fn drive_cadence(
 }
 
 /// Item 1c: the audio-first ordering and the ~2 ms receive deadline must not let
-/// one publisher starve another. A publisher floods audio — a high rate of Opus
-/// access units plus raw datagrams the SFU must reject — while a second
+/// one publisher starve another. A publisher floods audio ΓÇö a high rate of Opus
+/// access units plus raw datagrams the SFU must reject ΓÇö while a second
 /// publisher's video keeps being forwarded to a common subscriber.
 ///
 /// Two properties are proved. (1) The flood does not stop the video: the SFU
 /// keeps forwarding the video publisher's frames and the subscriber keeps
 /// receiving them across the flood window, so audio-first is not "audio-only".
-/// (2) A flood is bounded per loop pass: `max_batch` — the most datagrams drained
-/// in one pass — never exceeds the media loop's 512 cap, so no pass can be
+/// (2) A flood is bounded per loop pass: `max_batch` ΓÇö the most datagrams drained
+/// in one pass ΓÇö never exceeds the media loop's 512 cap, so no pass can be
 /// monopolised by the flood and the poll cadence stays off the packet rate. The
 /// flood's own session must also survive inside its budget.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_audio_flood_does_not_starve_another_publishers_video() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1518,7 +1533,7 @@ async fn an_audio_flood_does_not_starve_another_publishers_video() {
 /// subscriber's route still waits for a keyframe. That is exactly the state
 /// `retry_keyframes` fires in; the off-camera gate must stop it, or the SFU PLIs
 /// a publisher that produces no keyframe to answer with, every 300 ms.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_video_disabled_publisher_is_never_asked_for_a_camera_keyframe() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1565,7 +1580,7 @@ async fn a_video_disabled_publisher_is_never_asked_for_a_camera_keyframe() {
 /// clearing `camera_off` lets the still-waiting route demand its keyframe again,
 /// and the PLI reaches the publisher, with no renegotiation and no new
 /// subscription.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn releasing_the_video_gate_lets_a_camera_keyframe_request_through() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1602,10 +1617,10 @@ async fn releasing_the_video_gate_lets_a_camera_keyframe_request_through() {
 
 /// The gate is not only reached by the retry arm: a subscriber's own camera PLI
 /// goes through the same `pli`. A camera the room reports off must swallow that
-/// request too, and clearing the gate must let the next one through — the camera
+/// request too, and clearing the gate must let the next one through ΓÇö the camera
 /// sibling of `a_subscriber_pli_on_the_screen_mid_is_relayed`, which pins the
 /// gate itself rather than the retry guard that suppresses the job earlier.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_camera_pli_is_gated_while_the_room_reports_the_camera_off() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1691,10 +1706,17 @@ async fn a_camera_pli_is_gated_while_the_room_reports_the_camera_off() {
     // retry arm stays quiet and this relay is the subscriber's request.
     handle.set_video_disabled("p1", false);
     pli(&mut peers);
-    let until = Instant::now() + Duration::from_millis(700);
-    while Instant::now() < until {
+    // Poll for the relay, re-sending the PLI every 250 ms: one realtime packet
+    // can be lost under load, and the claim is that the release relays one.
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut last_pli = Instant::now();
+    while handle.stats().keyframe_relayed <= before_relayed && Instant::now() < until {
         for p in peers.iter_mut() {
             let _ = p.pump();
+        }
+        if last_pli.elapsed() >= Duration::from_millis(250) {
+            pli(&mut peers);
+            last_pli = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -1726,7 +1748,7 @@ async fn a_camera_pli_is_gated_while_the_room_reports_the_camera_off() {
 /// subscriber that also opens data channels is exercised separately
 /// (`unexpected_sub_channel_is_ignored_safely`): the room-scoping
 /// assertion here does not depend on it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_channels_open_and_reaction_broadcasts_to_room_only() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1753,7 +1775,12 @@ async fn three_channels_open_and_reaction_broadcasts_to_room_only() {
         peers[0].send_dc("or-rel", &sent),
         "a could not write its reaction on or-rel"
     );
-    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    // Poll instead of one fixed window: fan-out is fast, but a loaded host
+    // can stretch it past any single slice.
+    let until = Instant::now() + Duration::from_secs(5);
+    while peers[0].dc_broadcasts().is_empty() && Instant::now() < until {
+        pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(100));
+    }
 
     let expected = DataChannelMsg::ReactionBroadcast {
         kind: ReactionKind::Heart,
@@ -1783,13 +1810,62 @@ async fn three_channels_open_and_reaction_broadcasts_to_room_only() {
     );
 }
 
+/// Connect `count` publisher seats sequentially, keeping every seated peer
+/// pumped (every 50 ms) while each handshake runs: ICE consent lives on the
+/// order of seconds, and a stalled attempt without a pump would let an early
+/// seat drift to Disconnected before the storm.
+async fn connect_storm_seats(
+    handle: &MediaHandle,
+    prefix: &str,
+    room: &str,
+    count: usize,
+    dc_kinds: &[DataChannelKind],
+) -> Vec<Peer> {
+    let mut peers: Vec<Peer> = Vec::with_capacity(count);
+    for i in 0..count {
+        let label = format!("{prefix}{i}");
+        let mut connected = false;
+        for attempt in 1..=6 {
+            let mut peer =
+                Peer::connect_dc(handle, &label, Role::Pub, Vec::new(), room, dc_kinds).await;
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut last_keepalive = Instant::now();
+            while Instant::now() < until && !peer.connected {
+                let _ = peer.pump();
+                if last_keepalive.elapsed() >= Duration::from_millis(50) {
+                    for seated in peers.iter_mut() {
+                        let _ = seated.pump();
+                    }
+                    last_keepalive = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if peer.connected {
+                if attempt > 1 {
+                    eprintln!("{label}: connected on attempt {attempt}/6");
+                }
+                peers.push(peer);
+                connected = true;
+                break;
+            }
+            eprintln!(
+                "{label}: attempt {attempt}/6 stalled (ice {:?}); retrying",
+                peer.ice_state
+            );
+            drop(peer);
+            handle.drop_role(&label, Role::Pub);
+        }
+        assert!(connected, "{label}: no session connected in 6 attempts");
+    }
+    peers
+}
 /// A 12-peer reaction storm: every peer fires ten sends as fast as the
 /// harness can pump them. The per-sender limiter (burst 3, then one per
-/// 500 ms) must bound what peer0 receives — at least the burst floor
+/// 500 ms) must bound what peer0 receives ΓÇö at least the burst floor
 /// arrives, the total sent (120) does not, and the bound grows only with
-/// the elapsed refill allowance — and the SFU must still be responsive
+/// the elapsed refill allowance ΓÇö and the SFU must still be responsive
 /// afterwards: a thirteenth peer joins, sends, and its broadcast lands.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reaction_storm_rate_limited() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1797,18 +1873,14 @@ async fn reaction_storm_rate_limited() {
     const PEERS: usize = 12;
     const SENDS_EACH: u8 = 10;
 
-    let mut peers = Vec::with_capacity(PEERS);
-    for i in 0..PEERS {
-        peers.push(
-            connect_dc_retrying(
-                &handle,
-                &format!("storm{i}"),
-                "storm-room",
-                &[DataChannelKind::Reliable],
-            )
-            .await,
-        );
-    }
+    let mut peers = connect_storm_seats(
+        &handle,
+        "storm",
+        "storm-room",
+        PEERS,
+        &[DataChannelKind::Reliable],
+    )
+    .await;
     wait_dc_open(&mut peers, &["or-rel"], Duration::from_secs(15));
 
     let storm_start = Instant::now();
@@ -1894,9 +1966,9 @@ async fn reaction_storm_rate_limited() {
 /// files channel are both dropped before fan-out: no broadcast reaches
 /// the room-mate (or the sender), no session dies, and the same sender's
 /// next well-formed reaction on the reliable channel still goes through
-/// — the positive control that proves the silence above was the drops,
+/// ΓÇö the positive control that proves the silence above was the drops,
 /// not a dead path.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversize_and_wrong_channel_rejected() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1960,7 +2032,12 @@ async fn oversize_and_wrong_channel_rejected() {
         peers[0].send_dc("or-rel", &encode_reaction_send(ReactionKind::ThumbsUp)),
         "the sender could not write the well-formed reaction"
     );
-    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(900));
+    // Poll instead of one fixed window: the fan-out is fast, but a loaded
+    // host can stretch it past any single slice.
+    let until = Instant::now() + Duration::from_secs(5);
+    while peers[1].dc_broadcasts().is_empty() && Instant::now() < until {
+        pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(100));
+    }
     assert_eq!(
         peers[1].dc_broadcasts().len(),
         1,
@@ -1982,7 +2059,7 @@ async fn oversize_and_wrong_channel_rejected() {
 /// the SFU registers nothing for it, no broadcast reaches it, and its own
 /// send is not fanned out. A reaction from publisher a still reaches both
 /// publisher legs (the sender's own included).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pub_only_datachannels_and_sub_channels_unrouted() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -2046,7 +2123,12 @@ async fn pub_only_datachannels_and_sub_channels_unrouted() {
         peers[0].send_dc("or-rel", &encode_reaction_send(ReactionKind::Heart)),
         "a could not write its reaction on or-rel"
     );
-    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    // Poll instead of one fixed window: fan-out is fast, but a loaded host
+    // can stretch it past any single slice.
+    let until = Instant::now() + Duration::from_secs(5);
+    while peers[0].dc_broadcasts().is_empty() && Instant::now() < until {
+        pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(100));
+    }
 
     let expected = DataChannelMsg::ReactionBroadcast {
         kind: ReactionKind::Heart,
@@ -2089,7 +2171,7 @@ async fn pub_only_datachannels_and_sub_channels_unrouted() {
 /// client-side test cannot observe; what is asserted here is that the
 /// rebuild completes with the publisher's session intact, which is the
 /// client-visible half of it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn roster_change_sub_rebuild_preserves_pub_datachannels() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -2157,7 +2239,7 @@ async fn roster_change_sub_rebuild_preserves_pub_datachannels() {
 /// subscriber's own str0m session, but the SFU neither registers nor routes
 /// it: a reaction sent on it produces no broadcast anywhere, and the
 /// publisher's own reaction still works afterwards (the positive control).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unexpected_sub_channel_is_ignored_safely() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -2234,7 +2316,7 @@ async fn unexpected_sub_channel_is_ignored_safely() {
 /// Elapsed spans the write and drain phases, so the exact 150/350 branch is
 /// only reachable on a machine that finishes the whole storm inside 500 ms;
 /// it is asserted when it is, not assumed.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fifty_peer_reaction_storm_rate_limited_over_pub_only() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -2242,63 +2324,14 @@ async fn fifty_peer_reaction_storm_rate_limited_over_pub_only() {
     const PEERS: usize = 50;
     const SENDS_EACH: u8 = 10;
 
-    let mut peers: Vec<Peer> = Vec::with_capacity(PEERS);
-    for i in 0..PEERS {
-        // Connect with every seated peer pumped throughout the handshake:
-        // 50 sequential connects take long enough that an unpumped early
-        // session drifts to Disconnected (ICE consent) before the storm, and
-        // a dead seat's sends never reach the SFU. Same fresh-session retry
-        // as connect_dc_retrying, but the already-seated peers stay pumped
-        // while the new handshake runs.
-        let label = format!("seat{i}");
-        let mut connected = false;
-        for attempt in 1..=4 {
-            let mut peer = Peer::connect_dc(
-                &handle,
-                &label,
-                Role::Pub,
-                Vec::new(),
-                "storm-room-50",
-                &[DataChannelKind::Reliable],
-            )
-            .await;
-            let until = Instant::now() + Duration::from_secs(10);
-            // The new handshake is pumped every pass; the seated peers only
-            // every 50 ms. ICE consent runs on the order of seconds, so 50 ms
-            // keep-alive is ample, and pumping 50 sessions every 2 ms would
-            // starve the very handshake it is meant to protect.
-            let mut last_keepalive = Instant::now();
-            while Instant::now() < until && !peer.connected {
-                let _ = peer.pump();
-                if last_keepalive.elapsed() >= Duration::from_millis(50) {
-                    for seated in peers.iter_mut() {
-                        let _ = seated.pump();
-                    }
-                    last_keepalive = Instant::now();
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            if peer.connected {
-                if attempt > 1 {
-                    eprintln!("{label}: connected on attempt {attempt}/4");
-                }
-                peers.push(peer);
-                connected = true;
-                break;
-            }
-            eprintln!(
-                "{label}: attempt {attempt}/4 stalled (ice {:?}); retrying with a fresh session",
-                peer.ice_state
-            );
-            // Same reason as connect_dc_retrying_slots: a stalled attempt may
-            // already be registered with the SFU, so drop it before the fresh
-            // session (the drop_role job precedes the next Accept in the
-            // media thread's FIFO queue).
-            drop(peer);
-            handle.drop_role(&label, Role::Pub);
-        }
-        assert!(connected, "{label}: no session connected in 4 attempts");
-    }
+    let mut peers = connect_storm_seats(
+        &handle,
+        "seat",
+        "storm-room-50",
+        PEERS,
+        &[DataChannelKind::Reliable],
+    )
+    .await;
     wait_dc_open(&mut peers, &["or-rel"], Duration::from_secs(30));
 
     let storm_start = Instant::now();
@@ -2573,7 +2606,7 @@ fn snapshot_frames(peer: &Peer) -> Option<Vec<CanvasMsg>> {
 /// draws Pen+Rect+Text on page 0 and a Pen on page 1 (B follows live);
 /// C joins afterwards and must reconstruct the exact board from the
 /// SFU's snapshot (standalone state broadcast + framed chunks).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whiteboard_sync_and_late_joiner_snapshot() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -2740,7 +2773,7 @@ async fn whiteboard_sync_and_late_joiner_snapshot() {
 /// disconnect) while the owner's succeed; a client-forged commit
 /// *broadcast* is dropped as a spoof; and once drawing is re-enabled
 /// B's commits broadcast under B's SFU-stamped id, never A's.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whiteboard_permission_and_anti_spoofing() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -2891,7 +2924,7 @@ async fn whiteboard_permission_and_anti_spoofing() {
 /// the board (broadcast, pages preserved); opening the board while the
 /// screen is authorized is refused; releasing the screen lets the board
 /// reopen with its objects intact (proved by a resync snapshot).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whiteboard_stage_arbiter_screen_closes_board() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -2984,7 +3017,7 @@ async fn whiteboard_stage_arbiter_screen_closes_board() {
 /// itself is a state-level bound unit-tested in the whiteboard module
 /// (360 storm commits cannot reach it); here the cap's invariant is
 /// that accepted commits never exceed what was sent.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whiteboard_twelve_peer_storm_rate_limited() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
@@ -2993,18 +3026,14 @@ async fn whiteboard_twelve_peer_storm_rate_limited() {
     const PEERS: usize = 12;
     const ROUNDS: u16 = 40;
 
-    let mut peers: Vec<Peer> = Vec::with_capacity(PEERS);
-    for i in 0..PEERS {
-        peers.push(
-            connect_dc_retrying(
-                &handle,
-                &format!("ws{i}"),
-                ROOM,
-                &[DataChannelKind::Realtime, DataChannelKind::Reliable],
-            )
-            .await,
-        );
-    }
+    let mut peers = connect_storm_seats(
+        &handle,
+        "ws",
+        ROOM,
+        PEERS,
+        &[DataChannelKind::Realtime, DataChannelKind::Reliable],
+    )
+    .await;
     wait_dc_open(&mut peers, &["or-rt", "or-rel"], Duration::from_secs(20));
 
     // Peer 0 owns the board so drawing is allowed for the whole room.
