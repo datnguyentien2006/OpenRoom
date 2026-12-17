@@ -79,29 +79,6 @@ struct Peer {
 }
 
 impl Peer {
-    /// Offer [Video, Audio] (the shape every participant offers) and complete
-    /// signalling directly against the media thread — no HTTP in these tests.
-    async fn connect(handle: &MediaHandle, label: &str, role: Role, wanted: Vec<String>) -> Peer {
-        Peer::connect_with(handle, label, role, wanted, false, 1).await
-    }
-
-    /// The same offer, optionally with two simulcast video rids (`q`, `h` — the
-    /// names `openroom-media`'s policy selects by) and `slots` video/audio m-lines.
-    /// A simulcast publisher is what a subscriber's video route forwards, so a
-    /// test that needs video to move at all needs that shape; a subscriber that
-    /// wants N publishers must offer N video and N audio m-lines, because the
-    /// SFU binds the wanted list to the offer positionally.
-    async fn connect_with(
-        handle: &MediaHandle,
-        label: &str,
-        role: Role,
-        wanted: Vec<String>,
-        simulcast: bool,
-        slots: usize,
-    ) -> Peer {
-        Peer::connect_inner(handle, label, role, wanted, simulcast, slots, "", &[]).await
-    }
-
     /// One video and one audio m-line (the `connect` shape) plus the given
     /// data channels, accepted into `room` so the SFU's room-scoped
     /// data-channel fan-out applies to this peer.
