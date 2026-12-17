@@ -2108,9 +2108,10 @@ fn request_wb_resync(app: &mut App, now_ms: u64) {
     );
 }
 
-/// Start the whiteboard ticker when the scene has a live streak to animate
-/// (the reaction ticker's gating: started on first activity, dropped at
-/// zero, so an idle board costs no tick at all).
+/// Start the whiteboard ticker when something needs the clock: a live
+/// streak, a laser, an unconfirmed optimistic commit or an incomplete
+/// snapshot (the reaction ticker's gating: started on first activity,
+/// dropped at zero, so an idle board costs no tick at all).
 fn start_wb_ticker(app: &mut App) {
     if app.wb.wb_ticker.is_none() && crate::whiteboard::wb_ticker_needed(&app.wb, reaction_now_ms())
     {

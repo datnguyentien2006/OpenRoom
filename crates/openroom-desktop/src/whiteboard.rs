@@ -487,9 +487,11 @@ pub fn is_privileged(app: &App) -> bool {
     app.wb.owner_id != 0 && app.wb.owner_id == sender_id_for_participant(me)
 }
 
-/// Whether the whiteboard clock must run at `now_ms`: any live stroke or
-/// any active laser in the scene. The ticker's start/stop gate (mirroring
-/// the reaction ticker): idle boards pay no tick at all.
+/// Whether the whiteboard clock must run at `now_ms`: any live stroke,
+/// any active laser, an unconfirmed optimistic commit, or an incomplete
+/// snapshot assembly (the ticker is the only clock that can expire the last
+/// two when no further traffic arrives). The ticker's start/stop gate
+/// (mirroring the reaction ticker): idle boards pay no tick at all.
 pub fn wb_ticker_needed(wb: &WbState, now_ms: u64) -> bool {
     wb.scene.has_active_lasers(now_ms)
         || wb.scene.has_live_strokes(now_ms)
