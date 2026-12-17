@@ -1651,8 +1651,9 @@ struct SendState {
     /// handle's shared flag; tests that never set it run with AEC on.
     aec_enabled: Arc<AtomicBool>,
     /// The shared data-channel readiness this thread reports opens/closes
-    /// into (see [`ChannelReadyState`]); seeded from the setup so the media
-    /// loop's subscriber leg merges into the same snapshot.
+    /// into (see [`ChannelReadyState`]); seeded from the publisher setup, and
+    /// the media loop only emits the snapshot (the subscriber leg has no data
+    /// channels).
     channel_ready: ChannelReadyState,
 }
 

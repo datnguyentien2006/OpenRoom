@@ -2308,6 +2308,12 @@ async fn fifty_peer_reaction_storm_rate_limited_over_pub_only() {
                 "{label}: attempt {attempt}/4 stalled (ice {:?}); retrying with a fresh session",
                 peer.ice_state
             );
+            // Same reason as connect_dc_retrying_slots: a stalled attempt may
+            // already be registered with the SFU, so drop it before the fresh
+            // session (the drop_role job precedes the next Accept in the
+            // media thread's FIFO queue).
+            drop(peer);
+            handle.drop_role(&label, Role::Pub);
         }
         assert!(connected, "{label}: no session connected in 4 attempts");
     }
