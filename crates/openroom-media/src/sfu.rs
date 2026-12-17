@@ -953,6 +953,8 @@ pub struct Stats {
     /// Whiteboard ops refused for permission (draw disabled, or a
     /// control action reserved to the board owner).
     pub wb_rejected_permission: u64,
+    /// Sticky canvas ops refused because the board was not open.
+    pub wb_rejected_closed: u64,
     /// Client-sent canvas broadcasts dropped: the SFU is the only
     /// broadcaster, so a client broadcast is a spoof attempt.
     pub wb_rejected_spoof: u64,
@@ -1230,6 +1232,7 @@ pub struct Sfu {
     wb_rt_dropped_ratelimit: u64,
     wb_rel_dropped_ratelimit: u64,
     wb_rejected_permission: u64,
+    wb_rejected_closed: u64,
     wb_rejected_spoof: u64,
     wb_rejected_cap: u64,
     wb_rejected_stage: u64,
@@ -1308,6 +1311,7 @@ impl Sfu {
             wb_rt_dropped_ratelimit: 0,
             wb_rel_dropped_ratelimit: 0,
             wb_rejected_permission: 0,
+            wb_rejected_closed: 0,
             wb_rejected_spoof: 0,
             wb_rejected_cap: 0,
             wb_rejected_stage: 0,
@@ -2556,16 +2560,31 @@ impl Sfu {
         // stamp's clock (milliseconds since this SFU started) so the
         // per-sender limiters see the same monotonic time the media path
         // does.
+        let now_ms = now.saturating_duration_since(self.started).as_millis() as u64;
         if !s.dc_inbox.is_empty() {
-            let now_ms = now.saturating_duration_since(self.started).as_millis() as u64;
             for (sender_client, label, room, kind, data) in s.dc_inbox.drain(..) {
                 self.handle_data_channel(sender_client, &label, &room, kind, &data, now_ms);
             }
         }
         // Late joiners: a publisher leg that just opened its reliable
-        // channel is due the room board snapshot, if the room has one.
+        // channel is due the room board snapshot, if the room has one. The
+        // snapshot is charged to the same 1-per-2 s bucket as an explicit
+        // resync, so a join/leave loop cannot amplify snapshot work.
         for (_client, label, room) in s.wb_join.drain(..) {
-            self.wb_send_snapshot(&room, &label);
+            let allowed = self
+                .wb_limiters
+                .entry(label.clone())
+                .or_default()
+                .allow_snapshot(now);
+            if allowed {
+                self.wb_send_snapshot(&room, &label);
+            } else {
+                tracing::debug!(
+                    participant = %label,
+                    room = %room,
+                    "late-joiner snapshot rate limited, dropping"
+                );
+            }
         }
     }
 
@@ -2793,6 +2812,15 @@ impl Sfu {
                 if !self.wb_allow_rt(label, now, sender_client) {
                     return;
                 }
+                if !self.wb_may_draw(room, label) {
+                    self.wb_rejected_permission += 1;
+                    tracing::debug!(
+                        client = sender_client,
+                        participant = %label,
+                        "whiteboard laser refused: board closed or draw not allowed"
+                    );
+                    return;
+                }
                 let seq = self
                     .wb_limiters
                     .entry(label.to_string())
@@ -2810,6 +2838,15 @@ impl Sfu {
                 points,
             } => {
                 if !self.wb_allow_rt(label, now, sender_client) {
+                    return;
+                }
+                if !self.wb_may_draw(room, label) {
+                    self.wb_rejected_permission += 1;
+                    tracing::debug!(
+                        client = sender_client,
+                        participant = %label,
+                        "whiteboard stroke delta refused: board closed or draw not allowed"
+                    );
                     return;
                 }
                 let bytes = encode_stroke_delta_broadcast(
@@ -2838,6 +2875,11 @@ impl Sfu {
                     domain,
                     "canvas resync request, sending board snapshot"
                 );
+                // Served: the sticky flag is cleared before the send, so a
+                // chunk dropped by backpressure raises it again.
+                for c in self.clients.iter_mut().filter(|c| c.label == label) {
+                    c.needs_resync = false;
+                }
                 self.wb_send_snapshot(room, label);
             }
             CanvasMsg::BoardControl { action } => {
@@ -2958,17 +3000,29 @@ impl Sfu {
         action: BoardAction,
     ) {
         let screen_active = self.wb_room_screen_active(room);
-        let outcome = {
-            let board = self.boards.entry(room.to_string()).or_default();
-            match action {
-                BoardAction::Open => board.apply_open(actor_id, screen_active),
-                BoardAction::Close => board.apply_close(actor_id),
-                BoardAction::AddPage => board.apply_add_page(actor_id),
-                BoardAction::SelectPage { page } => board.apply_select_page(actor_id, page),
-                BoardAction::SetAllowParticipantsDraw { allow } => {
-                    board.apply_set_allow(actor_id, allow)
-                }
-            }
+        // Only Open may mint a board; every other action needs one that
+        // exists (an absent board is the brief's close no-op, or a refusal).
+        let outcome = match action {
+            BoardAction::Open => self
+                .boards
+                .entry(room.to_string())
+                .or_default()
+                .apply_open(actor_id, screen_active),
+            _ => match self.boards.get_mut(room) {
+                Some(board) => match action {
+                    BoardAction::Close => board.apply_close(actor_id),
+                    BoardAction::AddPage => board.apply_add_page(actor_id),
+                    BoardAction::SelectPage { page } => board.apply_select_page(actor_id, page),
+                    BoardAction::SetAllowParticipantsDraw { allow } => {
+                        board.apply_set_allow(actor_id, allow)
+                    }
+                    BoardAction::Open => unreachable!("the outer match took Open"),
+                },
+                None => match action {
+                    BoardAction::Close => Ok(WbOutcome::NoOp),
+                    _ => Err(WbReject::BoardClosed),
+                },
+            },
         };
         match outcome {
             Ok(WbOutcome::Changed(_)) => {
@@ -2997,6 +3051,17 @@ impl Sfu {
         self.clients
             .iter()
             .any(|c| c.room == room && self.screen_allowed.contains(&c.label))
+    }
+
+    /// Whether `label` may mutate or draw on the room's board right now: a
+    /// board must exist, be open, and admit the actor (anyone on an
+    /// ownerless board, otherwise anyone while participants may draw, the
+    /// owner always). Reads without creating: an absent board admits nothing.
+    fn wb_may_draw(&self, room: &str, label: &str) -> bool {
+        let actor = sender_id_for_participant(label);
+        self.boards
+            .get(room)
+            .is_some_and(|board| board.open && board.can_draw(actor))
     }
 
     fn wb_allow_rt(&mut self, label: &str, now: Instant, client: u64) -> bool {
@@ -3038,6 +3103,7 @@ impl Sfu {
     fn wb_note_reject(&mut self, reject: WbReject, client: u64, label: &str, room: &str, op: &str) {
         match reject {
             WbReject::PermissionDenied => self.wb_rejected_permission += 1,
+            WbReject::BoardClosed => self.wb_rejected_closed += 1,
             WbReject::ScreenActive => self.wb_rejected_stage += 1,
             WbReject::PageFull => self.wb_rejected_cap += 1,
             WbReject::PageLimit
@@ -3092,11 +3158,9 @@ impl Sfu {
     fn wb_write_one(&mut self, idx: usize, kind: DataChannelKind, bytes: &[u8]) -> bool {
         match try_write_channel(&mut self.clients[idx], kind, bytes) {
             WriteOutcome::Written => {
-                let target = &mut self.clients[idx];
-                if kind == DataChannelKind::Reliable && target.needs_resync {
-                    target.needs_resync = false;
-                }
-                target.dirty = true;
+                // needs_resync is sticky: only a served ResyncRequest (or
+                // the peer leaving) clears it, never an unrelated later write.
+                self.clients[idx].dirty = true;
                 true
             }
             WriteOutcome::DroppedBackpressure => {
@@ -3729,6 +3793,12 @@ impl Sfu {
                 self.wb_fanout(&room, DataChannelKind::Reliable, &bytes);
             }
         }
+        // A room with no client leg left keeps no board: pages are session
+        // state, so an empty room's board goes with the room instead of
+        // accumulating for the process lifetime.
+        let live_rooms: std::collections::HashSet<String> =
+            self.clients.iter().map(|c| c.room.clone()).collect();
+        self.boards.retain(|room, _| live_rooms.contains(room));
         self.dirty_map = true;
     }
 
@@ -3775,6 +3845,7 @@ impl Sfu {
             wb_rt_dropped_ratelimit: self.wb_rt_dropped_ratelimit,
             wb_rel_dropped_ratelimit: self.wb_rel_dropped_ratelimit,
             wb_rejected_permission: self.wb_rejected_permission,
+            wb_rejected_closed: self.wb_rejected_closed,
             wb_rejected_spoof: self.wb_rejected_spoof,
             wb_rejected_cap: self.wb_rejected_cap,
             wb_rejected_stage: self.wb_rejected_stage,

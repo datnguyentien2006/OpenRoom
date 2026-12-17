@@ -39,6 +39,12 @@ export const MIN_SAMPLE_DIST = 0.0015;
 export const INITIAL_EPSILON = 0.0012;
 /** Laser trails older than this are fully faded (ms). */
 export const LASER_FADE_MS = 700;
+
+/** Cap on points held for one in-progress remote stroke (mirrors the Rust scene). */
+export const MAX_LIVE_STROKE_POINTS = 8192;
+
+/** Orphaned live strokes expire this long after their last delta. */
+export const LIVE_STROKE_TTL_MS = 5000;
 /** Points kept in one laser trail. */
 export const LASER_TRAIL_POINTS = 16;
 
@@ -398,16 +404,62 @@ function pointSegmentDistance(p: { x: number; y: number }, a: { x: number; y: nu
   return floatDistance(p, { x: a.x + t * dx, y: a.y + t * dy });
 }
 
-/** Half the stroke width in aspect units (width is bp of the longer side). */
-function halfWidthAspect(style: StrokeStyle): number {
-  return ((style.widthBp / 10000) * WHITEBOARD_ASPECT) / 2;
+type Pt = { x: number; y: number };
+
+/** A stroke width in normalised units: `width_bp / 10_000`, never aspect-scaled. */
+function strokeWidthNorm(style: StrokeStyle): number {
+  return style.widthBp / 10000;
+}
+
+/** The hit threshold, mirroring the Rust core: `max(radius, width / 2)`. */
+function hitThreshold(radius: number, style: StrokeStyle): number {
+  return Math.max(radius, strokeWidthNorm(style) / 2);
+}
+
+/** Arrowhead wing tips, the exact geometry of the Rust core's hit tester
+ * (wings 30 degrees back from the tip direction, ~18% of the shaft,
+ * clamped to [1.5 widths, 45%]). */
+function arrowheadWings(start: Pt, end: Pt, widthNorm: number): [Pt, Pt] {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const len = Math.sqrt(dx * dx + dy * dy);
+  if (len <= Number.EPSILON) return [end, end];
+  const ux = dx / len;
+  const uy = dy / len;
+  const nx = -uy;
+  const ny = ux;
+  const wingLen =
+    len < widthNorm * 2 ? len * 0.45 : Math.min(Math.max(len * 0.18, widthNorm * 1.5), len * 0.45);
+  const cos30 = 0.8660254;
+  const sin30 = 0.5;
+  const bx = -cos30 * ux;
+  const by = -cos30 * uy;
+  return [
+    { x: end.x + wingLen * (bx + sin30 * nx), y: end.y + wingLen * (by + sin30 * ny) },
+    { x: end.x + wingLen * (bx - sin30 * nx), y: end.y + wingLen * (by - sin30 * ny) },
+  ];
+}
+
+/** The conservative AABB reject, mirroring the Rust core. */
+function outsideExpandedAabb(p: Pt, pts: readonly Pt[], expand: number): boolean {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const q of pts) {
+    minX = Math.min(minX, q.x);
+    minY = Math.min(minY, q.y);
+    maxX = Math.max(maxX, q.x);
+    maxY = Math.max(maxY, q.y);
+  }
+  return p.x < minX - expand || p.x > maxX + expand || p.y < minY - expand || p.y > maxY + expand;
 }
 
 function objectHit(data: CanvasObjectData, p: NormPoint, radius: number): boolean {
   const pa = aspectPt(p);
   switch (data.kind) {
     case "freehand": {
-      const limit = Math.max(radius, halfWidthAspect(data.style));
+      const limit = hitThreshold(radius, data.style);
       const pts = data.points.map(aspectPt);
       if (pts.length === 1) return floatDistance(pa, pts[0] as { x: number; y: number }) <= limit;
       for (let i = 0; i + 1 < pts.length; i++) {
@@ -418,12 +470,21 @@ function objectHit(data: CanvasObjectData, p: NormPoint, radius: number): boolea
       return false;
     }
     case "arrow": {
-      const limit = Math.max(radius, halfWidthAspect(data.style));
-      return pointSegmentDistance(pa, aspectPt(data.start), aspectPt(data.end)) <= limit;
+      const limit = hitThreshold(radius, data.style);
+      const s = aspectPt(data.start);
+      const e = aspectPt(data.end);
+      const [w1, w2] = arrowheadWings(s, e, strokeWidthNorm(data.style));
+      if (outsideExpandedAabb(pa, [s, e, w1, w2], limit)) return false;
+      if (floatDistance(s, e) <= Number.EPSILON) return floatDistance(pa, e) <= limit;
+      return (
+        pointSegmentDistance(pa, s, e) <= limit ||
+        pointSegmentDistance(pa, e, w1) <= limit ||
+        pointSegmentDistance(pa, e, w2) <= limit
+      );
     }
     case "rect": {
       // Edges only: the interior of a rectangle is not a hit.
-      const limit = Math.max(radius, halfWidthAspect(data.style));
+      const limit = hitThreshold(radius, data.style);
       const c1 = aspectPt(data.min);
       const c2 = aspectPt(data.max);
       const x1 = Math.min(c1.x, c2.x);
@@ -444,14 +505,22 @@ function objectHit(data: CanvasObjectData, p: NormPoint, radius: number): boolea
       return false;
     }
     case "text": {
-      // The label box: lines run downward from pos (the render baseline),
-      // each char advances ~0.6 of the font height in aspect space.
-      const pos = aspectPt(data.pos);
-      const fontH = (data.fontSizeBp / 10000) * WHITEBOARD_ASPECT;
+      // Exactly the Rust core's estimate: pos is the top-left, each line is
+      // font_norm tall, the widest line is chars x font x 0.6 in normalised x
+      // (aspect-corrected), expanded by the eraser radius.
+      if (data.text.length === 0) return false;
+      const font = data.fontSizeBp / 10000;
       const lines = data.text.split("\n");
-      const width = Math.max(0, ...lines.map((line) => line.length * fontH * 0.6));
-      const height = lines.length * fontH * 1.15;
-      return pa.x >= pos.x && pa.x <= pos.x + width && pa.y >= pos.y - fontH * 0.8 && pa.y <= pos.y + height;
+      const maxChars = Math.max(0, ...lines.map((line) => [...line].length));
+      const pos = aspectPt(data.pos);
+      const widthCorr = maxChars * font * 0.6 * WHITEBOARD_ASPECT;
+      const heightCorr = lines.length * font;
+      return (
+        pa.x >= pos.x - radius &&
+        pa.x <= pos.x + widthCorr + radius &&
+        pa.y >= pos.y - radius &&
+        pa.y <= pos.y + heightCorr + radius
+      );
     }
   }
 }
@@ -492,19 +561,23 @@ export function encodeSnapshotPayload(messages: readonly Uint8Array[]): Uint8Arr
  * (truncated length, overrun, or a message that fails canvas decode)
  * and returns what decoded cleanly before it. Never throws.
  */
-export function parseSnapshotPayload(payload: Uint8Array): CanvasMsg[] {
+export function parseSnapshotPayload(payload: Uint8Array): CanvasMsg[] | null {
   const out: CanvasMsg[] = [];
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   let offset = 0;
   while (offset + 2 <= payload.length) {
     const len = view.getUint16(offset, true);
     offset += 2;
-    if (len === 0 || offset + len > payload.length) break;
+    if (len === 0 || offset + len > payload.length) return null;
     const decoded = decodeCanvasMessage("or-rel", payload.subarray(offset, offset + len));
-    if (!decoded.ok) break;
+    // Any malformed frame refuses the whole stream: a partially applied
+    // snapshot would be a silently truncated board.
+    if (!decoded.ok) return null;
     out.push(decoded.msg);
     offset += len;
   }
+  // A trailing fragment is a truncated stream, not a short one.
+  if (offset !== payload.length) return null;
   return out;
 }
 

@@ -187,7 +187,11 @@ test.describe.serial("whiteboard", () => {
       );
     }
 
-    // Redo brings her stroke back under the same id, everywhere.
+    // Redo brings her stroke back under a fresh id (a re-commit never
+    // reuses a sequence), everywhere; Bob's stroke is untouched.
+    const aliceAuthor = String(aliceNew?.author);
+    const afterUndo = await h.wbSnapshot(alice);
+    const aliceCountAfterUndo = afterUndo.objects.filter((o) => String(o.author) === aliceAuthor).length;
     await alice.evaluate(() => window.__or.wb.redo());
     for (const [who, page] of [
       ["alice", alice],
@@ -195,9 +199,11 @@ test.describe.serial("whiteboard", () => {
     ] as const) {
       await h.poll(
         () => h.wbSnapshot(page),
-        (s) => s.objects.some((o) => h.wbObjectId(o) === aliceStrokeId),
+        (s) =>
+          s.objects.filter((o) => String(o.author) === aliceAuthor).length === aliceCountAfterUndo + 1 &&
+          s.objects.some((o) => h.wbObjectId(o) === bobStrokeId),
         15_000,
-        who + ": redo restored alice's stroke",
+        who + ": redo restored alice's stroke under a fresh id",
       );
     }
   });

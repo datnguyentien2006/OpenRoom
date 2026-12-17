@@ -1738,6 +1738,8 @@ interface WbLiveStroke {
   style: wbcodec.StrokeStyle;
   page: number;
   points: wbcodec.NormPoint[];
+  /** Last delta stamp: an orphan expires 5 s after it, like the Rust scene. */
+  updatedAt: number;
 }
 
 interface WbLaserTrail {
@@ -1745,11 +1747,17 @@ interface WbLaserTrail {
   page: number;
   points: Array<{ x: number; y: number; at: number }>;
   lastAt: number;
+  /** Highest accepted sequence, for out-of-order realtime drops. */
+  lastSeq: number;
 }
 
 interface WbSnapshotAssembly {
   total: number;
   parts: Map<number, Uint8Array>;
+  /** Assembly start (ms) for the incomplete-snapshot expiry. */
+  startedAt: number;
+  /** The revision the snapshot was taken at. */
+  revision: bigint;
 }
 
 let wbBoard: WbBoardState = { open: false, activePage: 0, pageCount: 1, ownerId: 0n, allow: true, revision: 0n };
@@ -1763,6 +1771,7 @@ let wbObjects = new Map<string, wbcodec.CommittedObject>();
 let wbLiveStrokes = new Map<string, WbLiveStroke>();
 let wbLasers = new Map<string, WbLaserTrail>();
 let wbSnapshots = new Map<number, WbSnapshotAssembly>();
+let wbLastResyncAt = 0;
 let wbMySeq = 0;
 let wbLocalZ = 0n;
 let wbTool: WbToolName = "pen";
@@ -1773,7 +1782,6 @@ let wbRedoStack: WbHistory[] = [];
 let wbDrag: WbDrag | null = null;
 let wbErasing = false;
 let wbTextAt: wbcodec.NormPoint | null = null;
-let wbTextCancel = false;
 let wbAnimId: number | null = null;
 let wbRect: wbcodec.ContentRect = { x: 0, y: 0, w: 0, h: 0 };
 let wbCssW = 0;
@@ -1793,14 +1801,11 @@ function wbIsOwner(): boolean {
   return wbBoard.ownerId !== 0n && wbBoard.ownerId === wbMe();
 }
 
-function wbIsHost(): boolean {
-  const me = roster.find((p) => p.participant_id === getMe()?.participant_id);
-  return me?.role === "host" || me?.role === "cohost";
-}
-
-/** Who may draw: participants when the board allows it, else owner/host only. */
+/** Who may draw: exactly the SFU's predicate - anybody while the board
+ * allows it, anybody on an ownerless board, else the owner. Host roles are
+ * not board privileges: the media plane has no roster to check them. */
 function wbCanDraw(): boolean {
-  return wbBoard.allow || wbIsOwner() || wbIsHost();
+  return wbBoard.allow || wbBoard.ownerId === 0n || wbIsOwner();
 }
 
 function wbWarnOnce(what: string): void {
@@ -1838,6 +1843,14 @@ function wbSend(label: wbcodec.CanvasChannel, msg: wbcodec.CanvasMsg): boolean {
 
 function wbSendControl(action: wbcodec.BoardAction): boolean {
   return wbSend("or-rel", { type: "boardControl", action });
+}
+
+/** Ask for a snapshot, at most once per 2 s (the SFU's own resync budget). */
+function wbRequestResync(): void {
+  const now = Date.now();
+  if (now - wbLastResyncAt < 2000) return;
+  wbLastResyncAt = now;
+  wbSend("or-rel", { type: "resyncRequest", domain: wbcodec.RESYNC_DOMAIN_WHITEBOARD });
 }
 
 /** Open (when closed) and resync: the late-joiner's snapshot request. */
@@ -1908,15 +1921,14 @@ function initWhiteboard(): void {
   const textInput = byId<HTMLInputElement>("wb-text-input");
   textInput.addEventListener("keydown", (event) => {
     event.stopPropagation();
-    if (event.key === "Enter") closeWbTextEditor(true);
+    // Enter during IME composition confirms a candidate, not the text.
+    if (event.key === "Enter" && !event.isComposing) closeWbTextEditor(true);
     else if (event.key === "Escape") {
-      wbTextCancel = true;
       closeWbTextEditor(false);
     }
   });
-  textInput.addEventListener("blur", () => {
-    if (!wbTextCancel) closeWbTextEditor(true);
-  });
+  // Blur cancels: partial text is never committed behind the user's back.
+  textInput.addEventListener("blur", () => closeWbTextEditor(false));
 
   document.addEventListener("keydown", (event) => {
     if (!wbPanelOpen) return;
@@ -1961,7 +1973,6 @@ function resetWhiteboard(): void {
   wbDrag = null;
   wbErasing = false;
   wbTextAt = null;
-  wbTextCancel = false;
   if (wbAnimId !== null) {
     cancelAnimationFrame(wbAnimId);
     wbAnimId = null;
@@ -2019,7 +2030,7 @@ function paintWbChrome(): void {
   byId<HTMLButtonElement>("wb-page-next").disabled = wbBoard.activePage >= wbBoard.pageCount - 1;
   byId<HTMLButtonElement>("wb-add-page").disabled = wbBoard.pageCount >= wbcodec.MAX_WHITEBOARD_PAGES;
   const allow = byId<HTMLButtonElement>("wb-allow");
-  allow.hidden = !(wbIsOwner() || wbIsHost());
+  allow.hidden = !(wbIsOwner() || wbBoard.ownerId === 0n);
   allow.setAttribute("aria-pressed", String(wbBoard.allow));
   byId<HTMLButtonElement>("wb-undo").disabled = wbUndoStack.length === 0;
   byId<HTMLButtonElement>("wb-redo").disabled = wbRedoStack.length === 0;
@@ -2045,9 +2056,14 @@ function applyWbMsg(msg: wbcodec.CanvasMsg): void {
       const key = msg.senderId.toString();
       let trail = wbLasers.get(key);
       if (!trail) {
-        trail = { sender: msg.senderId, page, points: [], lastAt: at };
+        trail = { sender: msg.senderId, page, points: [], lastAt: at, lastSeq: (msg.seq - 1) >>> 0 };
         wbLasers.set(key, trail);
       }
+      // Realtime packets may arrive out of order or duplicated: accept only
+      // newer sequences in wrapping order, and refresh the TTL only then.
+      const delta = (msg.seq - trail.lastSeq) >>> 0;
+      if (delta === 0 || delta >= 0x80000000) return;
+      trail.lastSeq = msg.seq;
       trail.page = page;
       trail.lastAt = at;
       trail.points.push({ x: msg.x, y: msg.y, at });
@@ -2070,10 +2086,17 @@ function applyWbMsg(msg: wbcodec.CanvasMsg): void {
           style: msg.style,
           page,
           points: [],
+          updatedAt: performance.now(),
         };
         wbLiveStrokes.set(key, live);
       }
-      live.points.push(...msg.points);
+      // Bounded like the Rust scene: a hostile sender cannot grow one live
+      // stroke without limit, and an orphan expires with its stamp.
+      live.updatedAt = performance.now();
+      for (const pt of msg.points) {
+        if (live.points.length >= wbcodec.MAX_LIVE_STROKE_POINTS) break;
+        live.points.push(pt);
+      }
       ensureWbAnim();
       renderWb();
       return;
@@ -2104,15 +2127,19 @@ function applyWbMsg(msg: wbcodec.CanvasMsg): void {
         page,
         data: msg.data,
       };
-      wbObjects.set(wbcodec.objectKey(obj.author, obj.localSeq), obj);
-      wbLiveStrokes.delete(wbcodec.objectKey(obj.author, obj.localSeq));
+      const key = wbcodec.objectKey(obj.author, obj.localSeq);
+      wbConfirmPending(key);
+      wbObjects.set(key, obj);
+      wbLiveStrokes.delete(key);
       if (msg.zOrder > wbLocalZ) wbLocalZ = msg.zOrder;
       renderWb();
       return;
     }
     case "objectEraseBroadcast": {
-      wbObjects.delete(wbcodec.objectKey(msg.targetAuthor, msg.targetSeq));
-      wbLiveStrokes.delete(wbcodec.objectKey(msg.targetAuthor, msg.targetSeq));
+      const key = wbcodec.objectKey(msg.targetAuthor, msg.targetSeq);
+      wbConfirmPending(key);
+      wbObjects.delete(key);
+      wbLiveStrokes.delete(key);
       renderWb();
       return;
     }
@@ -2137,10 +2164,33 @@ function applyWbMsg(msg: wbcodec.CanvasMsg): void {
   }
 }
 
+/** How long an incomplete snapshot assembly may hold memory. */
+const WB_SNAPSHOT_EXPIRY_MS = 10_000;
+
 function applyWbSnapshotChunk(msg: Extract<wbcodec.CanvasMsg, { type: "boardSnapshotChunk" }>): void {
+  const now = Date.now();
+  // Expire assemblies that lost a chunk: a partial snapshot followed by
+  // silence must not pin memory or leave this client divergent forever.
+  for (const [id, assembly] of wbSnapshots) {
+    if (now - assembly.startedAt > WB_SNAPSHOT_EXPIRY_MS) {
+      wbSnapshots.delete(id);
+      wbRequestResync();
+    }
+  }
+  // A chunk older than the board's revision is already superseded.
+  if (msg.revision < wbBoard.revision) return;
   let assembly = wbSnapshots.get(msg.snapshotId);
-  if (!assembly || assembly.total !== msg.totalChunks) {
-    assembly = { total: msg.totalChunks, parts: new Map() };
+  if (assembly && (assembly.total !== msg.totalChunks || assembly.revision !== msg.revision)) {
+    wbSnapshots.delete(msg.snapshotId);
+    assembly = undefined;
+  }
+  if (!assembly) {
+    assembly = {
+      total: msg.totalChunks,
+      parts: new Map(),
+      startedAt: now,
+      revision: msg.revision,
+    };
     wbSnapshots.set(msg.snapshotId, assembly);
   }
   assembly.parts.set(msg.chunkIdx, msg.payload);
@@ -2160,9 +2210,25 @@ function applyWbSnapshotChunk(msg: Extract<wbcodec.CanvasMsg, { type: "boardSnap
     joined.set(part, offset);
     offset += part.length;
   }
-  // The payload stream opens with BoardStateBroadcast, then one
-  // ObjectCommitBroadcast per object; apply each through the live path.
-  for (const inner of wbcodec.parseSnapshotPayload(joined)) applyWbMsg(inner);
+  const msgs = wbcodec.parseSnapshotPayload(joined);
+  // Refuse the whole stream on any malformed frame: never apply a prefix.
+  if (!msgs) {
+    wbRequestResync();
+    return;
+  }
+  const state = msgs[0];
+  // Strictly older is stale: the SFU sends the standalone state broadcast
+  // (same revision) just before the chunks, so `<=` would refuse every
+  // snapshot. A duplicate at the same revision re-applies idempotently.
+  if (state?.type !== "boardStateBroadcast" || state.revision < wbBoard.revision) return;
+  // Atomic replacement, like the Rust scene's apply_board_snapshot: the
+  // snapshot is the truth at its revision, so local objects and history it
+  // does not contain are gone.
+  wbObjects.clear();
+  wbLiveStrokes.clear();
+  wbUndoStack = [];
+  wbRedoStack = [];
+  for (const inner of msgs) applyWbMsg(inner);
 }
 
 /* -- rendering ------------------------------------------------------------------ */
@@ -2338,6 +2404,13 @@ function pruneWbLasers(now: number): void {
   }
 }
 
+/** Drop live strokes whose author went away mid-stroke (5 s orphan TTL). */
+function pruneWbLiveStrokes(now: number): void {
+  for (const [key, live] of wbLiveStrokes) {
+    if (now - live.updatedAt > wbcodec.LIVE_STROKE_TTL_MS) wbLiveStrokes.delete(key);
+  }
+}
+
 function drawWbLasers(ctx: CanvasRenderingContext2D, rect: wbcodec.ContentRect): void {
   const now = performance.now();
   pruneWbLasers(now);
@@ -2399,7 +2472,9 @@ function wbNeedsAnim(now: number): boolean {
     if (trail.page === wbBoard.activePage && now - trail.lastAt <= wbcodec.LASER_FADE_MS) return true;
   }
   for (const live of wbLiveStrokes.values()) {
-    if (live.page === wbBoard.activePage) return true;
+    if (live.page === wbBoard.activePage && now - live.updatedAt <= wbcodec.LIVE_STROKE_TTL_MS) {
+      return true;
+    }
   }
   return wbDrag !== null;
 }
@@ -2410,6 +2485,7 @@ function ensureWbAnim(): void {
   wbAnimId = requestAnimationFrame(() => {
     wbAnimId = null;
     pruneWbLasers(performance.now());
+    pruneWbLiveStrokes(performance.now());
     renderWb();
     if (wbNeedsAnim(performance.now())) ensureWbAnim();
   });
@@ -2429,8 +2505,47 @@ function wbCurrentFreehandStyle(tool: wbcodec.FreehandTool): wbcodec.StrokeStyle
   return base;
 }
 
-/** Send one committed object and show it at once; the broadcast reconciles z. */
+/** Optimistic commits awaiting their echo, with their rollback timers. */
+const wbPending = new Map<string, number>();
+/** How long an optimistic commit may wait for its echo before rollback. */
+const WB_PENDING_TTL_MS = 2000;
+/** Cap on pending commits (flat memory under any sender behaviour). */
+const WB_PENDING_MAX = 64;
+/** Cap on each undo/redo stack, like the Rust core's 100 per page. */
+const WB_HISTORY_MAX = 100;
+
+/** Watch one optimistic object: at the deadline it is removed and a resync
+ * is requested, so a silently rejected commit cannot linger as a ghost. */
+function wbTrackPending(key: string): void {
+  if (wbPending.size >= WB_PENDING_MAX) {
+    const oldest = wbPending.entries().next().value as [string, number];
+    window.clearTimeout(oldest[1]);
+    wbPending.delete(oldest[0]);
+  }
+  const timer = window.setTimeout(() => {
+    if (!wbPending.has(key)) return;
+    wbPending.delete(key);
+    wbObjects.delete(key);
+    wbRequestResync();
+    paintWbChrome();
+    renderWb();
+  }, WB_PENDING_TTL_MS);
+  wbPending.set(key, timer);
+}
+
+/** The echo arrived: stop the rollback timer. */
+function wbConfirmPending(key: string): void {
+  const timer = wbPending.get(key);
+  if (timer === undefined) return;
+  window.clearTimeout(timer);
+  wbPending.delete(key);
+}
+
+/** Send one committed object and show it at once; the broadcast reconciles z.
+ * Only when the board is open, this client may draw, and the write succeeded:
+ * an optimistic object the SFU will refuse must never be inserted. */
 function wbCommitObject(data: wbcodec.CanvasObjectData, seq: number, page: number, recordUndo: boolean): void {
+  if (!wbBoard.open || !wbCanDraw()) return;
   const obj: wbcodec.CommittedObject = {
     author: wbMe(),
     localSeq: seq,
@@ -2438,10 +2553,15 @@ function wbCommitObject(data: wbcodec.CanvasObjectData, seq: number, page: numbe
     page,
     data,
   };
-  wbSend("or-rel", { type: "objectCommit", scope: wbcodec.pageScope(page), localSeq: seq, data });
-  wbObjects.set(wbcodec.objectKey(obj.author, obj.localSeq), obj);
+  if (!wbSend("or-rel", { type: "objectCommit", scope: wbcodec.pageScope(page), localSeq: seq, data })) {
+    return;
+  }
+  const key = wbcodec.objectKey(obj.author, obj.localSeq);
+  wbObjects.set(key, obj);
+  wbTrackPending(key);
   if (recordUndo) {
     wbUndoStack.push({ kind: "commit", obj });
+    if (wbUndoStack.length > WB_HISTORY_MAX) wbUndoStack.shift();
     wbRedoStack = [];
   }
   paintWbChrome();
@@ -2509,7 +2629,7 @@ function wbSendLaser(page: number, x: number, y: number): void {
   const key = wbMe().toString();
   let trail = wbLasers.get(key);
   if (!trail) {
-    trail = { sender: wbMe(), page, points: [], lastAt: at };
+    trail = { sender: wbMe(), page, points: [], lastAt: at, lastSeq: 0 };
     wbLasers.set(key, trail);
   }
   trail.page = page;
@@ -2648,7 +2768,6 @@ function wbSanitizeText(raw: string): string {
 
 function openWbTextEditor(p: wbcodec.NormPoint): void {
   wbTextAt = p;
-  wbTextCancel = false;
   const input = byId<HTMLInputElement>("wb-text-input");
   const wrap = byId("wb-canvas-wrap");
   const f = wbcodec.normFloat(p);
@@ -2662,7 +2781,6 @@ function openWbTextEditor(p: wbcodec.NormPoint): void {
 }
 
 function cancelWbTextEditor(): void {
-  wbTextCancel = true;
   closeWbTextEditor(false);
 }
 
@@ -2694,56 +2812,94 @@ function closeWbTextEditor(commit: boolean): void {
 
 /* -- undo / redo / clear / pages --------------------------------------------------- */
 
-/** Re-send one of my objects under its original sequence (undo of an erase). */
-function wbRecommit(obj: wbcodec.CommittedObject): void {
-  const restored: wbcodec.CommittedObject = { ...obj, zOrder: (wbLocalZ += 1n) };
+/** Re-send one of my objects under a fresh sequence (the inverse of an
+ * erase). Returns the object as re-inserted, so the history entry can point
+ * at the new id instead of a dead one. */
+function wbRecommit(obj: wbcodec.CommittedObject): wbcodec.CommittedObject {
+  const fresh: wbcodec.CommittedObject = {
+    ...obj,
+    localSeq: ++wbMySeq,
+    zOrder: (wbLocalZ += 1n),
+  };
   wbSend("or-rel", {
     type: "objectCommit",
     scope: wbcodec.pageScope(obj.page),
-    localSeq: obj.localSeq,
-    data: obj.data,
+    localSeq: fresh.localSeq,
+    data: fresh.data,
   });
-  wbObjects.set(wbcodec.objectKey(obj.author, obj.localSeq), restored);
+  const key = wbcodec.objectKey(fresh.author, fresh.localSeq);
+  wbObjects.set(key, fresh);
+  wbTrackPending(key);
+  return fresh;
 }
 
 /** Erase one of my objects by identity (the inverse of a commit). */
 function wbEraseObject(obj: wbcodec.CommittedObject): void {
-  wbSend("or-rel", {
+  if (!wbBoard.open || !wbCanDraw()) return;
+  const sent = wbSend("or-rel", {
     type: "objectErase",
     scope: wbcodec.pageScope(obj.page),
     targetAuthor: obj.author,
     targetSeq: obj.localSeq,
   });
+  if (!sent) return;
   wbObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
 }
 
+/** Whether one of my objects is still on the board. */
+function wbObjectLive(obj: wbcodec.CommittedObject): boolean {
+  return wbObjects.has(wbcodec.objectKey(obj.author, obj.localSeq));
+}
+
 function wbUndo(): void {
-  const entry = wbUndoStack.pop();
-  if (!entry) return;
-  if (entry.kind === "commit") wbEraseObject(entry.obj);
-  else if (entry.kind === "erase") wbRecommit(entry.obj);
-  else {
-    for (const obj of entry.objs) wbRecommit(obj);
+  if (!wbPanelOpen || !wbCanDraw()) return;
+  while (wbUndoStack.length > 0) {
+    const entry = wbUndoStack.pop() as WbHistory;
+    if (entry.kind === "commit") {
+      // A stale entry (erased by someone else, or cleared) is dropped
+      // without reaching redo: redo would resurrect an object the board no
+      // longer has.
+      if (!wbObjectLive(entry.obj)) continue;
+      wbEraseObject(entry.obj);
+    } else if (entry.kind === "erase") {
+      entry.obj = wbRecommit(entry.obj);
+    } else {
+      entry.objs = entry.objs.map((obj) => (wbObjectLive(obj) ? obj : wbRecommit(obj)));
   }
   wbRedoStack.push(entry);
+    if (wbRedoStack.length > WB_HISTORY_MAX) wbRedoStack.shift();
+    break;
+  }
   paintWbChrome();
   renderWb();
 }
 
 function wbRedo(): void {
-  const entry = wbRedoStack.pop();
-  if (!entry) return;
-  if (entry.kind === "commit") wbRecommit(entry.obj);
-  else if (entry.kind === "erase") wbEraseObject(entry.obj);
-  else {
-    for (const obj of entry.objs) wbEraseObject(obj);
+  if (!wbPanelOpen || !wbCanDraw()) return;
+  while (wbRedoStack.length > 0) {
+    const entry = wbRedoStack.pop() as WbHistory;
+    if (entry.kind === "commit") {
+      if (wbObjectLive(entry.obj)) continue;
+      entry.obj = wbRecommit(entry.obj);
+    } else if (entry.kind === "erase") {
+      if (!wbObjectLive(entry.obj)) continue;
+      wbEraseObject(entry.obj);
+    } else {
+      for (const obj of entry.objs) if (wbObjectLive(obj)) wbEraseObject(obj);
   }
   wbUndoStack.push(entry);
+    if (wbUndoStack.length > WB_HISTORY_MAX) wbUndoStack.shift();
+    break;
+  }
   paintWbChrome();
   renderWb();
 }
 
 function wbClearMine(): void {
+  if (!wbBoard.open || !wbCanDraw()) {
+    flashMessage(t("wb.drawDenied"), "warn");
+    return;
+  }
   const page = wbBoard.activePage;
   const mine = [...wbObjects.values()].filter((obj) => obj.page === page && obj.author === wbMe());
   wbSend("or-rel", { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_MINE });
@@ -2757,7 +2913,7 @@ function wbClearMine(): void {
 }
 
 function wbClearPage(): void {
-  if (!wbCanDraw()) {
+  if (!wbBoard.open || !wbCanDraw()) {
     flashMessage(t("wb.drawDenied"), "warn");
     return;
   }
@@ -2775,6 +2931,7 @@ function wbClearPage(): void {
 }
 
 function wbAddPage(): void {
+  if (!wbBoard.open || !wbCanDraw()) return;
   if (wbBoard.pageCount >= wbcodec.MAX_WHITEBOARD_PAGES) return;
   wbSendControl({ kind: "addPage" });
 }
