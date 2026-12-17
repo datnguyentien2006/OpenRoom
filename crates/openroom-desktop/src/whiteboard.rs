@@ -375,7 +375,9 @@ impl WbState {
 
     /// Remember an optimistic commit so its echo can confirm it (or its
     /// silence expire it). The stamp is 0 until the next tick, so callers do
-    /// not need a clock; the oldest entry is dropped at the cap.
+    /// not need a clock. At the cap an arbitrary entry is dropped (the map is
+    /// unordered): a dropped id is simply never rolled back, which the SFU's
+    /// rate limit makes unreachable in practice.
     pub fn note_pending_commit(&mut self, id: ObjectId) {
         if self.pending_commits.len() >= PENDING_COMMITS_MAX
             && let Some((&oldest, _)) = self.pending_commits.iter().next()
@@ -1872,5 +1874,82 @@ mod tests {
         ));
         assert!(wb.scene.object(id).is_none(), "removed locally at once");
         assert!(pointer_pressed(&mut wb, pt(0.9, 0.9), 5_100).is_empty());
+    }
+
+    #[test]
+    fn pending_commits_stamp_on_first_tick_then_expire_at_the_ttl() {
+        let mut wb = WbState::default();
+        let id = ObjectId {
+            author: 7,
+            local_seq: 1,
+        };
+        wb.note_pending_commit(id);
+        assert!(
+            wb.expired_pending_commits(1_000).is_empty(),
+            "the first tick stamps instead of expiring"
+        );
+        assert!(
+            wb.expired_pending_commits(1_000 + PENDING_COMMIT_TTL_MS - 1)
+                .is_empty()
+        );
+        assert_eq!(
+            wb.expired_pending_commits(1_000 + PENDING_COMMIT_TTL_MS),
+            vec![id]
+        );
+        assert!(wb.pending_commits.is_empty());
+    }
+
+    #[test]
+    fn pending_commits_are_capped() {
+        let mut wb = WbState::default();
+        for seq in 0..(PENDING_COMMITS_MAX as u32 + 5) {
+            wb.note_pending_commit(ObjectId {
+                author: 1,
+                local_seq: seq,
+            });
+        }
+        assert_eq!(wb.pending_commits.len(), PENDING_COMMITS_MAX);
+    }
+
+    #[test]
+    fn confirming_a_pending_commit_stops_its_expiry() {
+        let mut wb = WbState::default();
+        let id = ObjectId {
+            author: 3,
+            local_seq: 9,
+        };
+        wb.note_pending_commit(id);
+        wb.confirm_pending_commit(id);
+        assert!(
+            wb.expired_pending_commits(PENDING_COMMIT_TTL_MS * 10)
+                .is_empty()
+        );
+        assert!(wb.pending_commits.is_empty());
+    }
+
+    #[test]
+    fn snapshot_deadline_expires_once_and_clears() {
+        let mut wb = WbState {
+            snapshot_started_ms: Some(1_000),
+            ..WbState::default()
+        };
+        assert!(!wb.take_expired_snapshot(1_000 + SNAPSHOT_DEADLINE_MS - 1));
+        assert!(wb.take_expired_snapshot(1_000 + SNAPSHOT_DEADLINE_MS));
+        assert_eq!(wb.snapshot_started_ms, None);
+        assert!(!wb.take_expired_snapshot(10_000));
+    }
+
+    #[test]
+    fn ticker_needed_covers_pending_commits_and_snapshots() {
+        let mut wb = WbState::default();
+        assert!(!wb_ticker_needed(&wb, 0));
+        wb.snapshot_started_ms = Some(0);
+        assert!(wb_ticker_needed(&wb, 0));
+        wb.snapshot_started_ms = None;
+        wb.note_pending_commit(ObjectId {
+            author: 1,
+            local_seq: 1,
+        });
+        assert!(wb_ticker_needed(&wb, 0));
     }
 }

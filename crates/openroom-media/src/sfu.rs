@@ -2568,8 +2568,9 @@ impl Sfu {
         }
         // Late joiners: a publisher leg that just opened its reliable
         // channel is due the room board snapshot, if the room has one. The
-        // snapshot is charged to the same 1-per-2 s bucket as an explicit
-        // resync, so a join/leave loop cannot amplify snapshot work.
+        // snapshot is charged to its own 1-per-2 s bucket, apart from
+        // explicit resyncs, so a join/leave loop cannot amplify snapshot work
+        // (and a join never spends the client's resync token).
         for (_client, label, room) in s.wb_join.drain(..) {
             let allowed = self
                 .wb_limiters
@@ -2689,17 +2690,11 @@ impl Sfu {
                         match try_write_channel(&mut self.clients[idx], write_kind, &bytes) {
                             WriteOutcome::Written => {
                                 let target = &mut self.clients[idx];
-                                // The target is draining again: clear the resync
-                                // flag if this session had raised it. The flag is
-                                // the reliable channel's, so only its own
-                                // successful write clears it - a realtime or files
-                                // write says nothing about the reactions the target
-                                // missed. (No counter moves on success.)
-                                if write_kind == DataChannelKind::Reliable && target.needs_resync {
-                                    target.needs_resync = false;
-                                }
-                                // Due next pass, so the queued SCTP data is
-                                // transmitted promptly.
+                                // needs_resync is sticky: only a served
+                                // ResyncRequest clears it, never a successful
+                                // write (the payload that raised it may still be
+                                // missing). Due next pass, so the queued SCTP
+                                // data is transmitted promptly.
                                 target.dirty = true;
                             }
                             WriteOutcome::DroppedBackpressure => {

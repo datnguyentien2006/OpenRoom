@@ -1,5 +1,5 @@
 //! Media-plane enforcement, driven by real str0m endpoints over real loopback
-//! UDP ΓÇö the same synthetic-peer harness the S1/S5 spikes used, pointed at the
+//! UDP — the same synthetic-peer harness the S1/S5 spikes used, pointed at the
 //! product SFU (`openroom_media::spawn`) instead of the spike's.
 //!
 //! Two rules are proved here at the RTP level rather than by reading roster
@@ -48,7 +48,7 @@ struct Peer {
     rtc: Rtc,
     sock: UdpSocket,
     label: String,
-    /// Our own audio m-line ΓÇö where a publisher writes and a subscriber
+    /// Our own audio m-line — where a publisher writes and a subscriber
     /// receives (the spike's slot model: same ordered media set everywhere).
     own_audio: Option<Mid>,
     /// Our own video m-line, same slot model.
@@ -71,7 +71,7 @@ struct Peer {
     video_mids: Vec<Mid>,
     audio_mids: Vec<Mid>,
     /// Data channels this peer has seen open, `(id, label)` from
-    /// `Event::ChannelOpen` ΓÇö the peer-created channels it is waiting on
+    /// `Event::ChannelOpen` — the peer-created channels it is waiting on
     /// in the data-channel tests. Presence here means open (the creating
     /// side sees the event on the DCEP ack, the receiving side on the
     /// DCEP open), unlike the id `add_channel_with_config` returned at
@@ -255,7 +255,7 @@ impl Peer {
         // str0m payloads at most one queued access unit per media per
         // `Input::Timeout`, then reports a deadline already in the past while it
         // still has work queued. Draining that backlog needs repeated clock
-        // ticks, not one ΓÇö `spikes/s6-load`'s Leg::pump does the same, and
+        // ticks, not one — `spikes/s6-load`'s Leg::pump does the same, and
         // without it a two-rid video publisher flushes only half its frames.
         for _ in 0..64 {
             let mut more = false;
@@ -422,7 +422,7 @@ impl Peer {
 
     /// Write one binary payload on the open channel named `label`. False
     /// when the channel is not (yet) open here or str0m refuses the write
-    /// ΓÇö both are harness states the caller asserts on, not SFU behaviour.
+    /// — both are harness states the caller asserts on, not SFU behaviour.
     fn send_dc(&mut self, label: &str, data: &[u8]) -> bool {
         let Some(id) = self.dc_id(label) else {
             return false;
@@ -449,7 +449,7 @@ impl Peer {
 }
 
 /// One Annex-B H.264 access unit of roughly `target_bytes`. A keyframe carries
-/// the SPS and PPS before the IDR, and the filler never emits a zero byte ΓÇö the
+/// the SPS and PPS before the IDR, and the filler never emits a zero byte — the
 /// `0x000001` start-code pattern inside random filler splits the access unit on
 /// a bogus NAL that str0m rejects. Mirrors `spikes/s6-load`'s `h264_frame`, which
 /// is the shape the SFU's own load test proves is forwardable.
@@ -670,7 +670,7 @@ fn pump_dc_for(peers: &mut [Peer], until: Instant) {
 
 /// Pump every peer while `sender` writes one camera delta frame on every rid plus
 /// one audio unit per pass, for `dur`. Never a keyframe, so the subscriber's
-/// camera route stays `waiting_kf` ΓÇö the state the retry storm fires in. Returns
+/// camera route stays `waiting_kf` — the state the retry storm fires in. Returns
 /// how many video frames the publisher actually wrote, so a test can prove the
 /// camera stream was live instead of asserting a vacuous zero.
 fn pump_camera(peers: &mut [Peer], sender: usize, dur: Duration, started: Instant) -> u64 {
@@ -755,7 +755,7 @@ async fn releasing_the_gate_after_a_self_unmute_forwards_audio_again() {
     let _serial = serial().await;
     // ADR-0018 allow mode, media half: the room accepts the guest's own
     // unmute and the WS layer clears the gate with it. This pins the SFU side
-    // ΓÇö the gate was the only thing stopping the audio, so releasing it
+    // — the gate was the only thing stopping the audio, so releasing it
     // resumes forwarding with no renegotiation and no new subscription.
     str0m::crypto::from_feature_flags().install_process_default();
     let started = Instant::now();
@@ -1249,7 +1249,7 @@ async fn a_subscriber_offer_that_does_not_match_its_wanted_list_is_refused() {
 
 /// A subscriber offer for `publishers` wanted participants in the
 /// camera+screen shape: camera then screen video per participant, then one
-/// audio m-line per participant ΓÇö the offer one member of a 50-seat room
+/// audio m-line per participant — the offer one member of a 50-seat room
 /// makes for the other 49.
 fn offer_camera_screen_audio(publishers: usize) -> openroom_media::sfu::SdpOffer {
     // str0m's mid generator only checks the session, not the pending lines of
@@ -1296,7 +1296,7 @@ fn offer_camera_screen_audio(publishers: usize) -> openroom_media::sfu::SdpOffer
 /// 50 real str0m endpoints (each a handshake, an 8 MB socket, and a 1 ms
 /// recv-timeout pump pass) in a unit gate is neither cheap nor
 /// deterministic, and the dedicated `spikes/s6-load` harness is the scale
-/// vehicle ΓÇö the live 50-peer proof rides its Phase-3 run. The room-level
+/// vehicle — the live 50-peer proof rides its Phase-3 run. The room-level
 /// 50/51 seat rule is pinned separately in `openroom-app`'s room tests.
 ///
 /// The promotion half is the documented default only: with no egress
@@ -1367,7 +1367,7 @@ async fn a_fifty_seat_subscriber_offer_fits_the_media_section_cap() {
 
 /// Drive the peers on a fixed media cadence, the way `spikes/s6-load` does:
 /// video at 30 fps on the `vid` peer (both simulcast rids) and audio at 50 pps
-/// on the two publishers, with the schedule ΓÇö not a sleep ΓÇö deciding the rate.
+/// on the two publishers, with the schedule — not a sleep — deciding the rate.
 /// Writing far faster than the media clock does not make the SFU forward more:
 /// str0m paces the m-line, so an over-driven publisher only fills and drops its
 /// own queue. `extra` runs once per turn after the baseline writes, which is
@@ -1407,15 +1407,15 @@ fn drive_cadence(
 }
 
 /// Item 1c: the audio-first ordering and the ~2 ms receive deadline must not let
-/// one publisher starve another. A publisher floods audio ΓÇö a high rate of Opus
-/// access units plus raw datagrams the SFU must reject ΓÇö while a second
+/// one publisher starve another. A publisher floods audio — a high rate of Opus
+/// access units plus raw datagrams the SFU must reject — while a second
 /// publisher's video keeps being forwarded to a common subscriber.
 ///
 /// Two properties are proved. (1) The flood does not stop the video: the SFU
 /// keeps forwarding the video publisher's frames and the subscriber keeps
 /// receiving them across the flood window, so audio-first is not "audio-only".
-/// (2) A flood is bounded per loop pass: `max_batch` ΓÇö the most datagrams drained
-/// in one pass ΓÇö never exceeds the media loop's 512 cap, so no pass can be
+/// (2) A flood is bounded per loop pass: `max_batch` — the most datagrams drained
+/// in one pass — never exceeds the media loop's 512 cap, so no pass can be
 /// monopolised by the flood and the poll cadence stays off the packet rate. The
 /// flood's own session must also survive inside its budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1617,7 +1617,7 @@ async fn releasing_the_video_gate_lets_a_camera_keyframe_request_through() {
 
 /// The gate is not only reached by the retry arm: a subscriber's own camera PLI
 /// goes through the same `pli`. A camera the room reports off must swallow that
-/// request too, and clearing the gate must let the next one through ΓÇö the camera
+/// request too, and clearing the gate must let the next one through — the camera
 /// sibling of `a_subscriber_pli_on_the_screen_mid_is_relayed`, which pins the
 /// gate itself rather than the retry guard that suppresses the job earlier.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1861,9 +1861,9 @@ async fn connect_storm_seats(
 }
 /// A 12-peer reaction storm: every peer fires ten sends as fast as the
 /// harness can pump them. The per-sender limiter (burst 3, then one per
-/// 500 ms) must bound what peer0 receives ΓÇö at least the burst floor
+/// 500 ms) must bound what peer0 receives — at least the burst floor
 /// arrives, the total sent (120) does not, and the bound grows only with
-/// the elapsed refill allowance ΓÇö and the SFU must still be responsive
+/// the elapsed refill allowance — and the SFU must still be responsive
 /// afterwards: a thirteenth peer joins, sends, and its broadcast lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reaction_storm_rate_limited() {
@@ -1966,7 +1966,7 @@ async fn reaction_storm_rate_limited() {
 /// files channel are both dropped before fan-out: no broadcast reaches
 /// the room-mate (or the sender), no session dies, and the same sender's
 /// next well-formed reaction on the reliable channel still goes through
-/// ΓÇö the positive control that proves the silence above was the drops,
+/// — the positive control that proves the silence above was the drops,
 /// not a dead path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversize_and_wrong_channel_rejected() {

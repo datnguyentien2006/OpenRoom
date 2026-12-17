@@ -424,21 +424,6 @@ impl WhiteboardRoomState {
     /// `MAX_SNAPSHOT_CHUNK_BYTES`.
     ///
     /// Bounded rule (the brief's open question): snapshots are
-    /// all-or-nothing. If the framed stream would need more than
-    /// `MAX_SNAPSHOT_CHUNKS` chunks, this returns `Err(needed_bytes)`,
-    /// the SFU logs a WARN and sends *no* chunks -- a partial snapshot
-    /// would let a joiner reconstruct a silently truncated board, which
-    /// is worse than none. The joiner still got the standalone
-    /// `BoardStateBroadcast` and can resync after page changes; the cap
-    /// is 2 MiB framed, far past any realistic board (2000 small objects
-    /// per page is ~60 KB/page at rect size).
-    /// The framed snapshot byte stream for a late joiner: a concatenation
-    /// of `u16` LE length-prefixed complete canvas messages -- first the
-    /// board-state broadcast, then one object-commit broadcast per object
-    /// in page-major, z-order. The SFU chunks this stream at
-    /// `MAX_SNAPSHOT_CHUNK_BYTES`.
-    ///
-    /// Bounded rule (the brief's open question): snapshots are
     /// all-or-nothing. The frames are encoded and accumulated one at a time,
     /// and the builder refuses (returning the bytes it would have needed) as
     /// soon as the stream passes the chunk cap -- so an over-cap board costs
