@@ -1402,11 +1402,46 @@ enum SendCmd {
     FileChunk(Vec<u8>),
 }
 
-/// Most file chunks one send pass writes. The pass also carries the microphone
-/// at a 1 ms cadence, so the file stream is deliberately given a small slice:
-/// four 32 KiB chunks is 128 KiB per millisecond at the tick rate - far faster
-/// than a real link drains - while keeping any one pass short.
+/// Most file chunks one [`FILE_PACE_WINDOW`] writes - a rate, not a per-pass
+/// count. The send loop runs every ~1 ms (`SEND_TICK`), so a bare per-pass cap
+/// of four would be ~4000 chunks/s and overrun the peer's SCTP receive queue
+/// (the live SFU answered "Receive queue full" and then disconnected). Four
+/// 32 KiB chunks per 20 ms is 128 KiB per window (~6.25 MiB/s, ~6.55 MB/s):
+/// faster than a real link drains, slow enough for the receiver's queue.
 const FILE_CHUNKS_PER_PASS: usize = 4;
+
+/// The pacing window: the file stream writes at most
+/// [`FILE_CHUNKS_PER_PASS`] chunks per window of this length (a fixed window,
+/// not a sliding limiter: a span straddling a boundary can hold two windows).
+const FILE_PACE_WINDOW: Duration = Duration::from_millis(20);
+
+/// The file stream's pacing window, used by both drain sites (the media send
+/// thread and the data-only publisher loop - each owns its own instance; the
+/// two loops are mutually exclusive modes, so one rule is applied twice).
+/// `drained` counts the chunks written since `window_start`.
+#[derive(Debug, Default)]
+struct FilePace {
+    window_start: Option<Instant>,
+    drained: usize,
+}
+
+impl FilePace {
+    /// How many chunks may be written now, opening a fresh window when the
+    /// current one has elapsed. Pure over `now`, so the window arithmetic is
+    /// tested without sleeping.
+    fn budget(&mut self, now: Instant) -> usize {
+        let expired = match self.window_start {
+            Some(start) => now >= start + FILE_PACE_WINDOW,
+            None => true,
+        };
+        if expired {
+            self.window_start = Some(now);
+            self.drained = 0;
+            return FILE_CHUNKS_PER_PASS;
+        }
+        FILE_CHUNKS_PER_PASS.saturating_sub(self.drained)
+    }
+}
 
 /// The `or-files` buffered amount at which the pacer stops writing. Half the
 /// channel's own high-water ceiling (`FILES_HIGH_WATER_BYTES`, 512 KiB): the
@@ -1740,6 +1775,9 @@ struct SendState {
     /// cap of its own is needed - the sender never queues more than the
     /// receiver has granted.
     file_queue: VecDeque<Vec<u8>>,
+    /// The file stream's rate window ([`FilePace`]): the per-pass drain is
+    /// capped by time, not just by count, because this loop runs every 1 ms.
+    file_pace: FilePace,
 }
 
 impl SendState {
@@ -1759,6 +1797,7 @@ impl SendState {
             aec_enabled: Arc::new(AtomicBool::new(true)),
             channel_ready: Arc::new(Mutex::new([false; 3])),
             file_queue: VecDeque::new(),
+            file_pace: FilePace::default(),
         }
     }
 }
@@ -1858,20 +1897,26 @@ impl SendSession for AudioSender {
 }
 
 /// The anti-head-of-line pacer: write queued file chunks while the files
-/// channel has room, at most [`FILE_CHUNKS_PER_PASS`] per pass and never past
-/// [`FILE_CHUNK_BUFFERED_LIMIT`]. Returns how many chunks were written.
+/// channel has room, at most the pace's budget for `now` ([`FilePace`]) and
+/// never past [`FILE_CHUNK_BUFFERED_LIMIT`]. Returns how many chunks were
+/// written.
 ///
 /// The buffered amount is re-read before every chunk, because writing is what
 /// fills it: a burst that starts under the limit can reach it mid-pass and the
 /// next chunk must then wait for the wire to drain. A refused write puts the
-/// chunk back at the front and ends the pass - the channel is closed or over
-/// its own high-water, and retrying next pass is cheaper than dropping data.
+/// chunk back at the front and ends the call - the channel is closed or over
+/// its own high-water, and retrying next pass is cheaper than dropping data;
+/// a refusal spends no budget. Only written chunks advance the pace, so two
+/// calls inside one window can never exceed [`FILE_CHUNKS_PER_PASS`] together.
 fn drain_file_queue<Se: SendSession + ?Sized>(
     queue: &mut VecDeque<Vec<u8>>,
+    pace: &mut FilePace,
+    now: Instant,
     session: &mut Se,
 ) -> usize {
-    let mut drained = 0;
-    while drained < FILE_CHUNKS_PER_PASS {
+    let budget = pace.budget(now);
+    let mut written = 0;
+    while written < budget {
         if chunks_to_drain(session.buffered_files(), queue.len()) == 0 {
             break;
         }
@@ -1879,13 +1924,14 @@ fn drain_file_queue<Se: SendSession + ?Sized>(
             break;
         };
         if session.send_file_chunk(&payload) {
-            drained += 1;
+            written += 1;
+            pace.drained += 1;
         } else {
             queue.push_front(payload);
             break;
         }
     }
-    drained
+    written
 }
 
 /// Drain up to one pass's bound of encoded video access units from the slot
@@ -2152,8 +2198,15 @@ where
     }
     // The file chunk pacer runs last: bulk file data is the least urgent
     // traffic on this thread, and the bounded drain keeps the pass short.
+    // The pace is the rate cap - this loop runs every 1 ms, so four chunks per
+    // call would be thousands per second and overrun the peer's receive queue.
     // `serve` below is what puts the written chunks on the wire.
-    let _ = drain_file_queue(&mut state.file_queue, session);
+    let _ = drain_file_queue(
+        &mut state.file_queue,
+        &mut state.file_pace,
+        Instant::now(),
+        session,
+    );
     if !session.serve(SEND_TICK) {
         return SendStep::Session;
     }
@@ -2378,6 +2431,7 @@ fn data_only_worker(
         return;
     }
     let mut file_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut file_pace = FilePace::default();
     loop {
         match commands.recv_timeout(DATA_ONLY_TICK) {
             Ok(command) => handle_data_only_command(command, &mut sender, &mut file_queue),
@@ -2391,10 +2445,11 @@ fn data_only_worker(
         if !happenings.is_empty() {
             forward_channel_events(&events, &channel_ready, happenings);
         }
-        // The pacer, once per 20 ms tick here: the data-only leg has no capture
-        // cadence to protect, but the same bounded drain keeps a chunk burst
-        // from monopolising the loop.
-        let _ = drain_file_queue(&mut file_queue, &mut sender);
+        // The pacer here runs once per 20 ms tick with its own window, applying
+        // the same rate rule as the media send loop's: a burst of commands
+        // could otherwise drain the whole queue in one tick, and the window is
+        // what keeps each drain site to the documented rate.
+        let _ = drain_file_queue(&mut file_queue, &mut file_pace, Instant::now(), &mut sender);
         if !sender.pump(DATA_ONLY_TICK).alive {
             break;
         }
@@ -7912,6 +7967,29 @@ mod tests {
         }
     }
 
+    /// A session that refuses every file chunk, for the pacer's refusal path.
+    struct RefusingSession;
+
+    impl PacketSink for RefusingSession {
+        fn write_audio(&mut self, _packet: &[u8], _rtp_ms: u64) -> bool {
+            true
+        }
+    }
+
+    impl SendSession for RefusingSession {
+        fn serve(&mut self, _wait: Duration) -> bool {
+            true
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+
+        fn send_file_chunk(&mut self, _bytes: &[u8]) -> bool {
+            false
+        }
+    }
+
     #[test]
     fn chunks_to_drain_stops_at_the_buffer_limit_and_caps_the_burst() {
         // No channel to ask about is not "backed up": an attempt is allowed
@@ -7938,16 +8016,18 @@ mod tests {
             buffered_growth: 0,
             written: Vec::new(),
         };
+        let mut pace = FilePace::default();
+        let t0 = Instant::now();
         assert_eq!(
-            drain_file_queue(&mut queue, &mut session),
+            drain_file_queue(&mut queue, &mut pace, t0, &mut session),
             FILE_CHUNKS_PER_PASS
         );
         assert_eq!(session.written.len(), FILE_CHUNKS_PER_PASS);
         assert_eq!(queue.len(), 6);
-        // The next pass continues where the last stopped, in order: the
+        // The next window continues where the last stopped, in order: the
         // channel is ordered, so a reordered queue would corrupt the file.
         assert_eq!(
-            drain_file_queue(&mut queue, &mut session),
+            drain_file_queue(&mut queue, &mut pace, t0 + FILE_PACE_WINDOW, &mut session),
             FILE_CHUNKS_PER_PASS
         );
         let expected: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i]).collect();
@@ -7962,12 +8042,15 @@ mod tests {
             buffered_growth: 0,
             written: Vec::new(),
         };
-        assert_eq!(drain_file_queue(&mut queue, &mut session), 0);
+        let mut pace = FilePace::default();
+        let t0 = Instant::now();
+        assert_eq!(drain_file_queue(&mut queue, &mut pace, t0, &mut session), 0);
         assert!(session.written.is_empty());
         assert_eq!(queue.len(), 3, "a backed-up channel dropped chunks");
-        // Once the wire drains, the same queue goes out.
+        // Once the wire drains, the same queue goes out - in the same window,
+        // because the backed-up attempt spent no budget.
         session.buffered = Some(0);
-        assert_eq!(drain_file_queue(&mut queue, &mut session), 3);
+        assert_eq!(drain_file_queue(&mut queue, &mut pace, t0, &mut session), 3);
         assert!(queue.is_empty());
     }
 
@@ -8020,8 +8103,9 @@ mod tests {
             buffered_growth: 64 * 1024,
             written: Vec::new(),
         };
+        let mut pace = FilePace::default();
         assert_eq!(
-            drain_file_queue(&mut queue, &mut session),
+            drain_file_queue(&mut queue, &mut pace, Instant::now(), &mut session),
             1,
             "the pacer kept writing after the channel reached its limit"
         );
@@ -8031,32 +8115,92 @@ mod tests {
 
     #[test]
     fn a_refused_file_chunk_stays_at_the_front_of_the_queue() {
-        struct RefusingSession;
-
-        impl PacketSink for RefusingSession {
-            fn write_audio(&mut self, _packet: &[u8], _rtp_ms: u64) -> bool {
-                true
-            }
-        }
-
-        impl SendSession for RefusingSession {
-            fn serve(&mut self, _wait: Duration) -> bool {
-                true
-            }
-
-            fn connected(&self) -> bool {
-                true
-            }
-
-            fn send_file_chunk(&mut self, _bytes: &[u8]) -> bool {
-                false
-            }
-        }
-
         let mut queue = VecDeque::from(vec![vec![1u8], vec![2u8]]);
-        assert_eq!(drain_file_queue(&mut queue, &mut RefusingSession), 0);
+        let mut pace = FilePace::default();
+        assert_eq!(
+            drain_file_queue(&mut queue, &mut pace, Instant::now(), &mut RefusingSession),
+            0
+        );
         assert_eq!(queue.len(), 2, "a refused chunk was dropped");
         assert_eq!(queue.front(), Some(&vec![1u8]), "the order was lost");
+    }
+
+    #[test]
+    fn files_pace_allows_four_chunks_per_twenty_ms_window() {
+        let t0 = Instant::now();
+        let mut pace = FilePace::default();
+        // A fresh pace opens a window and allows the burst.
+        assert_eq!(pace.budget(t0), FILE_CHUNKS_PER_PASS);
+        pace.drained = FILE_CHUNKS_PER_PASS;
+        // Inside the window nothing more.
+        assert_eq!(
+            pace.budget(t0 + FILE_PACE_WINDOW - Duration::from_millis(1)),
+            0
+        );
+        // Exactly at the boundary the window reopens.
+        assert_eq!(pace.budget(t0 + FILE_PACE_WINDOW), FILE_CHUNKS_PER_PASS);
+        assert_eq!(pace.drained, 0, "a new window kept the old count");
+    }
+
+    #[test]
+    fn files_pace_partial_window_returns_only_the_remainder() {
+        let t0 = Instant::now();
+        let mut pace = FilePace::default();
+        assert_eq!(pace.budget(t0), FILE_CHUNKS_PER_PASS);
+        pace.drained = 3;
+        assert_eq!(pace.budget(t0), FILE_CHUNKS_PER_PASS - 3);
+        pace.drained = FILE_CHUNKS_PER_PASS;
+        assert_eq!(pace.budget(t0), 0);
+        // A regressed clock is still inside the window: no new budget.
+        assert_eq!(pace.budget(t0 - Duration::from_millis(5)), 0);
+    }
+
+    #[test]
+    fn files_two_drains_in_one_window_never_exceed_four() {
+        let mut queue: VecDeque<Vec<u8>> = (0..10u8).map(|i| vec![i]).collect();
+        let mut session = FilePacingSession {
+            buffered: Some(0),
+            buffered_growth: 0,
+            written: Vec::new(),
+        };
+        let mut pace = FilePace::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            drain_file_queue(&mut queue, &mut pace, t0, &mut session),
+            FILE_CHUNKS_PER_PASS
+        );
+        assert_eq!(
+            drain_file_queue(&mut queue, &mut pace, t0, &mut session),
+            0,
+            "a second call in the same window wrote more"
+        );
+        assert_eq!(session.written.len(), FILE_CHUNKS_PER_PASS);
+        // The next window resumes.
+        assert_eq!(
+            drain_file_queue(&mut queue, &mut pace, t0 + FILE_PACE_WINDOW, &mut session),
+            FILE_CHUNKS_PER_PASS
+        );
+        assert_eq!(session.written.len(), 2 * FILE_CHUNKS_PER_PASS);
+    }
+
+    #[test]
+    fn files_refused_chunk_does_not_spend_the_pace_budget() {
+        let mut queue = VecDeque::from(vec![vec![1u8], vec![2u8]]);
+        let mut pace = FilePace::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            drain_file_queue(&mut queue, &mut pace, t0, &mut RefusingSession),
+            0
+        );
+        assert_eq!(pace.drained, 0, "a refused write spent the budget");
+        // The same window still has its full budget for a working channel.
+        let mut session = FilePacingSession {
+            buffered: Some(0),
+            buffered_growth: 0,
+            written: Vec::new(),
+        };
+        assert_eq!(drain_file_queue(&mut queue, &mut pace, t0, &mut session), 2);
+        assert_eq!(session.written.len(), 2);
     }
 
     /// A capture that reports a device-layer delay the way a real backend does,
