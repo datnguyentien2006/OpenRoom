@@ -236,7 +236,7 @@ test.describe.serial("enabled room controls", () => {
 
     const rows = alice.locator("#more-list .more-item");
     const count = await rows.count();
-    expect(count, "the four controls the room does not implement").toBe(4);
+    expect(count, "the three controls the room does not implement").toBe(3);
     for (let i = 0; i < count; i += 1) {
       const row = rows.nth(i);
       // Inert in the DOM, not merely greyed: a disabled button cannot take focus
