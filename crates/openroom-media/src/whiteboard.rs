@@ -49,7 +49,7 @@ use std::time::Instant;
 use openroom_proto::canvas::{
     CanvasObjectData, CanvasScope, ClearMode, MAX_OBJECTS_PER_PAGE, MAX_SNAPSHOT_CHUNK_BYTES,
     MAX_SNAPSHOT_CHUNKS, MAX_WHITEBOARD_PAGES, ObjectId, RESYNC_DOMAIN_SCREEN_ANNOTATION,
-    RESYNC_DOMAIN_WHITEBOARD, encode_board_state_broadcast, encode_object_commit_broadcast,
+    encode_board_state_broadcast, encode_object_commit_broadcast,
 };
 
 /// Why a whiteboard op was refused. The SFU maps each variant to a DEBUG
@@ -665,7 +665,9 @@ impl TokenBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openroom_proto::canvas::{CanvasMsg, NormPoint, StrokeStyle, ToolKind, decode};
+    use openroom_proto::canvas::{
+        CanvasMsg, NormPoint, RESYNC_DOMAIN_WHITEBOARD, StrokeStyle, ToolKind, decode,
+    };
     use openroom_proto::datachannel::DataChannelKind;
 
     fn wb(page: u8) -> CanvasScope {
