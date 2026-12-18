@@ -112,6 +112,7 @@ export function initRoom(): void {
   byId("b-hand").addEventListener("click", () => toggleHand());
   byId("b-reaction").addEventListener("click", () => toggleReactionPicker());
   initWhiteboard();
+  initAnnotation();
   // Esc closes the pill first, like every other overlay in the room; dialogs
   // keep their own native Esc handling.
   document.addEventListener("keydown", (event) => {
@@ -227,6 +228,9 @@ export function initRoom(): void {
     renderChat();
     renderSharePanel();
     paintWbChrome();
+    // The annotation bar is built in JS (the screen tile is dynamic), so a
+    // language switch rebuilds it rather than repainting static slots.
+    rebuildAnnBar();
   });
   paintMicCam();
   paintShareControls();
@@ -284,6 +288,7 @@ export async function enterRoom(id: string): Promise<void> {
   closeReactionPicker();
   clearReactionSurfaces();
   resetWhiteboard();
+  resetAnnotation();
   byId("tiles").replaceChildren();
   byId("stage-empty").hidden = true;
   byId("stage-head").hidden = true;
@@ -754,6 +759,7 @@ function paintStage(): void {
     if (stale === document.fullscreenElement) continue;
     stale.remove();
   }
+  syncAnnLayer();
 }
 
 /**
@@ -1018,6 +1024,9 @@ function paintStageTools(): void {
 function setScreenZoom(zoom: "fit" | "native"): void {
   screenZoom = zoom;
   paintStageTools();
+  // 1:1 changes the tile's layout (a static, scrolling picture), so the
+  // annotation layer's geometry has to be re-derived from the new boxes.
+  sizeAnnCanvas();
 }
 
 async function toggleScreenFullscreen(): Promise<void> {
@@ -1634,6 +1643,7 @@ function leaveRoom(notice?: string): void {
   closeReactionPicker();
   clearReactionSurfaces();
   resetWhiteboard();
+  resetAnnotation();
   // No chat, no unread, no raised hand, no speaking. The speaking poll is
   // stopped inside `media.teardown()` above, with the rest of the capture.
   chatLines = [];
@@ -1999,6 +2009,9 @@ function closeWhiteboardPanel(sendClose: boolean): void {
   wbErasing = false;
   if (sendClose) wbSendControl({ kind: "close" });
   paintWbPanel();
+  // The board owned the stage while open; the screen tile (and the
+  // annotation layer over it) gets its size back now.
+  syncAnnLayer();
 }
 
 function paintWbPanel(): void {
@@ -2044,7 +2057,32 @@ function onCanvasMessage(label: string, data: ArrayBuffer | Uint8Array): void {
   if (label !== "or-rt" && label !== "or-rel") return;
   const decoded = wbcodec.decodeCanvasMessage(label, data);
   if (!decoded.ok) return;
-  applyWbMsg(decoded.msg);
+  routeCanvasMsg(decoded.msg);
+}
+
+/**
+ * Send one decoded message to the layer that owns it. The annotation layer
+ * owns its two unscoped verbs and every message scoped to a share session
+ * (tag 2); everything else is the whiteboard's, unchanged.
+ */
+function routeCanvasMsg(msg: wbcodec.CanvasMsg): void {
+  switch (msg.type) {
+    case "annotationControl":
+    case "annotationStateBroadcast":
+      applyAnnMsg(msg);
+      return;
+    case "boardSnapshotChunk":
+      // Snapshot chunks carry no scope: the assembled stream's first frame
+      // names its domain (see `applySnapshotStream`).
+      applyWbSnapshotChunk(msg);
+      return;
+    default:
+      if ("scope" in msg && msg.scope.kind === "screenAnnotation") {
+        applyAnnMsg(msg);
+        return;
+      }
+      applyWbMsg(msg);
+  }
 }
 
 function applyWbMsg(msg: wbcodec.CanvasMsg): void {
@@ -2171,14 +2209,15 @@ function applyWbSnapshotChunk(msg: Extract<wbcodec.CanvasMsg, { type: "boardSnap
   const now = Date.now();
   // Expire assemblies that lost a chunk: a partial snapshot followed by
   // silence must not pin memory or leave this client divergent forever.
+  // The stream's domain is unknown until it assembles, so both planes are
+  // asked to resend (each request is rate-limited on its own side).
   for (const [id, assembly] of wbSnapshots) {
     if (now - assembly.startedAt > WB_SNAPSHOT_EXPIRY_MS) {
       wbSnapshots.delete(id);
       wbRequestResync();
+      annRequestResync();
     }
   }
-  // A chunk older than the board's revision is already superseded.
-  if (msg.revision < wbBoard.revision) return;
   let assembly = wbSnapshots.get(msg.snapshotId);
   if (assembly && (assembly.total !== msg.totalChunks || assembly.revision !== msg.revision)) {
     wbSnapshots.delete(msg.snapshotId);
@@ -2214,9 +2253,32 @@ function applyWbSnapshotChunk(msg: Extract<wbcodec.CanvasMsg, { type: "boardSnap
   // Refuse the whole stream on any malformed frame: never apply a prefix.
   if (!msgs) {
     wbRequestResync();
+    annRequestResync();
     return;
   }
+  applySnapshotStream(msgs);
+}
+
+/**
+ * Apply one assembled snapshot stream. The first framed message names its
+ * domain - a whiteboard stream opens with BoardStateBroadcast, an annotation
+ * stream with AnnotationStateBroadcast - so one assembly map serves both:
+ * the SFU mints snapshot ids from a single counter across the two planes.
+ */
+function applySnapshotStream(msgs: wbcodec.CanvasMsg[]): void {
   const state = msgs[0];
+  if (state?.type === "annotationStateBroadcast") {
+    // Atomic replacement, like the whiteboard branch below: the snapshot is
+    // the annotation layer at its revision, so anything it does not contain
+    // is gone. Strictly older is stale and refused whole.
+    if (state.revision < annState.revision) return;
+    annObjects.clear();
+    annLive.clear();
+    annUndoStack = [];
+    annRedoStack = [];
+    for (const inner of msgs) applyAnnMsg(inner);
+    return;
+  }
   // Strictly older is stale: the SFU sends the standalone state broadcast
   // (same revision) just before the chunks, so `<=` would refuse every
   // snapshot. A duplicate at the same revision re-applies idempotently.
@@ -2476,7 +2538,20 @@ function wbNeedsAnim(now: number): boolean {
       return true;
     }
   }
-  return wbDrag !== null;
+  if (wbDrag !== null) return true;
+  // The annotation layer shares this loop: its lasers fade on the same clock,
+  // its orphaned live strokes expire, its author tags time out, and a drag is
+  // animating while it lasts.
+  for (const trail of annLasers.values()) {
+    if (now - trail.lastAt <= wbcodec.LASER_FADE_MS) return true;
+  }
+  for (const live of annLive.values()) {
+    if (now - live.updatedAt <= wbcodec.LIVE_STROKE_TTL_MS) return true;
+  }
+  for (const tag of annTags.values()) {
+    if (tag.expiresAt > now) return true;
+  }
+  return annDrag !== null;
 }
 
 /** The idle loop is off: rAF runs only while lasers/live strokes/drags exist. */
@@ -2486,7 +2561,11 @@ function ensureWbAnim(): void {
     wbAnimId = null;
     pruneWbLasers(performance.now());
     pruneWbLiveStrokes(performance.now());
+    pruneAnnLasers(performance.now());
+    pruneAnnLiveStrokes(performance.now());
+    pruneAnnTags(performance.now());
     renderWb();
+    renderAnn();
     if (wbNeedsAnim(performance.now())) ensureWbAnim();
   });
 }
@@ -3160,4 +3239,1165 @@ export const whiteboardMoveLaser = (at: { x: number; y: number }): void => {
 /** Erase the topmost object under a normalised point (the eraser, synthetically). */
 export const whiteboardEraseAt = (at: { x: number; y: number }): void => {
   wbEraseAt(wbcodec.quantizePoint(at.x, at.y));
+};
+
+/* -- screen annotation (Phase 3B) ------------------------------------------- */
+
+/**
+ * The annotation layer over a shared screen: a transparent canvas inside the
+ * screen tile (the presenter's local preview or a viewer's remote screen),
+ * drawing committed objects, in-flight strokes, fading lasers and author tags
+ * in normalised share coordinates. Wire truth comes only from the SFU's
+ * broadcasts: every scoped one names the share session, and a message from
+ * another session is stale and dropped. Objects are keyed by (author,
+ * localSeq) exactly as the whiteboard's are; their `page` field is unused
+ * here (always 0) because the share session is the layer's only scope.
+ */
+
+interface AnnLayerState {
+  active: boolean;
+  shareSession: number;
+  presenterId: bigint;
+  allow: boolean;
+  revision: bigint;
+}
+
+type AnnLiveStroke = Omit<WbLiveStroke, "page">;
+type AnnLaserTrail = Omit<WbLaserTrail, "page">;
+
+type AnnHistory =
+  | { kind: "commit"; obj: wbcodec.CommittedObject }
+  | { kind: "erase"; obj: wbcodec.CommittedObject }
+  | { kind: "clearMine"; objs: wbcodec.CommittedObject[] };
+
+type AnnDrag =
+  | {
+      mode: "freehand";
+      seq: number;
+      tool: wbcodec.FreehandTool;
+      style: wbcodec.StrokeStyle;
+      points: wbcodec.NormPoint[];
+      pending: wbcodec.NormPoint[];
+      isStartPending: boolean;
+      lastFlush: number;
+    }
+  | { mode: "shape"; shape: "arrow" | "rect"; start: wbcodec.NormPoint; end: wbcodec.NormPoint };
+
+/** Author pills live this long after their last event (ms). */
+const ANN_TAG_MS = 1500;
+/** Optimistic annotation commits roll back after this (the whiteboard rule). */
+const ANN_PENDING_TTL_MS = 2000;
+const ANN_PENDING_MAX = 64;
+const ANN_HISTORY_MAX = 100;
+
+let annState: AnnLayerState = {
+  active: false,
+  shareSession: 0,
+  presenterId: 0n,
+  allow: false,
+  revision: 0n,
+};
+let annObjects = new Map<string, wbcodec.CommittedObject>();
+let annLive = new Map<string, AnnLiveStroke>();
+let annLasers = new Map<string, AnnLaserTrail>();
+let annTags = new Map<string, { anchor: wbcodec.NormPoint; expiresAt: number }>();
+let annPending = new Map<string, number>();
+let annMySeq = 0;
+let annLocalZ = 0n;
+let annUndoStack: AnnHistory[] = [];
+let annRedoStack: AnnHistory[] = [];
+let annDrag: AnnDrag | null = null;
+let annErasing = false;
+let annTextAt: wbcodec.NormPoint | null = null;
+let annCanvas: HTMLCanvasElement | null = null;
+let annBar: HTMLElement | null = null;
+let annTextInput: HTMLInputElement | null = null;
+let annObserver: ResizeObserver | null = null;
+let annObservedTile: HTMLElement | null = null;
+let annVideoEl: HTMLVideoElement | null = null;
+let annRect: wbcodec.ContentRect = { x: 0, y: 0, w: 0, h: 0 };
+let annCssW = 0;
+let annCssH = 0;
+let annLayerVisible = true;
+let annLastResyncAt = 0;
+let annResyncPresenter: string | null = null;
+
+function annMe(): bigint {
+  return wbMe();
+}
+
+/** The scope every annotation message names: the live share session. */
+function annScope(): wbcodec.CanvasScope {
+  return { kind: "screenAnnotation", shareSession: annState.shareSession };
+}
+
+/** Whether one scoped broadcast belongs to the share this page is painting. */
+function annScopeOk(scope: wbcodec.CanvasScope): boolean {
+  return scope.kind === "screenAnnotation" && annState.active && scope.shareSession === annState.shareSession;
+}
+
+function annIsPresenter(): boolean {
+  return annState.active && annState.presenterId !== 0n && annState.presenterId === annMe();
+}
+
+/** Whether this page may commit annotation objects at all. The presenter
+ *  draws from the desktop overlay, but the programmatic hook paths share the
+ *  same predicate, so a denied send is never optimistic. */
+function annCanDraw(): boolean {
+  return annState.active && (annIsPresenter() || annState.allow);
+}
+
+/** Whether the pointer may draw on the canvas: viewers only, while allowed. */
+function annInputEnabled(): boolean {
+  return annState.active && annState.allow && !annIsPresenter();
+}
+
+/** Ask for the annotation snapshot, at most once per 2 s (the SFU budget). */
+function annRequestResync(): void {
+  const now = Date.now();
+  if (now - annLastResyncAt < 2000) return;
+  annLastResyncAt = now;
+  wbSend("or-rel", { type: "resyncRequest", domain: wbcodec.RESYNC_DOMAIN_SCREEN_ANNOTATION });
+}
+
+/** One resync per presenter slot: a share that never answers is not polled. */
+function maybeRequestAnnState(): void {
+  if (presenterId === null) {
+    annResyncPresenter = null;
+    return;
+  }
+  if (annState.active || annResyncPresenter === presenterId) return;
+  annResyncPresenter = presenterId;
+  annRequestResync();
+}
+
+function initAnnotation(): void {
+  document.addEventListener("fullscreenchange", () => syncAnnLayer());
+  window.addEventListener("resize", () => sizeAnnCanvas());
+}
+
+/** Forget the layer: room entered or left, no object carries over. */
+function resetAnnotation(): void {
+  annState = { active: false, shareSession: 0, presenterId: 0n, allow: false, revision: 0n };
+  annObjects = new Map();
+  annLive = new Map();
+  annLasers = new Map();
+  annTags = new Map();
+  for (const timer of annPending.values()) window.clearTimeout(timer);
+  annPending = new Map();
+  annMySeq = 0;
+  annLocalZ = 0n;
+  annUndoStack = [];
+  annRedoStack = [];
+  annDrag = null;
+  annErasing = false;
+  annTextAt = null;
+  annCanvas?.remove();
+  annCanvas = null;
+  annBar?.remove();
+  annBar = null;
+  annTextInput?.remove();
+  annTextInput = null;
+  annObserver?.disconnect();
+  annObserver = null;
+  annObservedTile = null;
+  if (annVideoEl) {
+    annVideoEl.removeEventListener("loadedmetadata", sizeAnnCanvas);
+    annVideoEl.removeEventListener("resize", sizeAnnCanvas);
+    annVideoEl = null;
+  }
+  annRect = { x: 0, y: 0, w: 0, h: 0 };
+  annCssW = 0;
+  annCssH = 0;
+  annLayerVisible = true;
+  annLastResyncAt = 0;
+  annResyncPresenter = null;
+}
+
+/* -- mount + geometry --------------------------------------------------------- */
+
+/** The screen tile currently painted: the last one in DOM order is the top. */
+function annTile(): HTMLElement | null {
+  const all = byId("tiles").querySelectorAll<HTMLElement>(".tile.screen");
+  return all.length > 0 ? (all[all.length - 1] as HTMLElement) : null;
+}
+
+/**
+ * Attach the layer to the screen tile (creating it once) and re-derive its
+ * geometry. Called whenever the Stage repaints: a subscriber rebuild can
+ * replace the tile under it, and the canvas has to follow.
+ */
+function syncAnnLayer(): void {
+  const tile = annTile();
+  if (!tile) {
+    // No screen on the stage: nothing to draw over. The canvas is kept
+    // (detached) for the next share, and the geometry is forgotten so the
+    // hook reports "no layer" honestly.
+    annDrag = null;
+    annErasing = false;
+    closeAnnTextEditor(false);
+    annRect = { x: 0, y: 0, w: 0, h: 0 };
+    annCssW = 0;
+    annCssH = 0;
+    annResyncPresenter = null;
+    paintAnnChrome();
+    return;
+  }
+  if (!annCanvas) {
+    annCanvas = document.createElement("canvas");
+    annCanvas.className = "ann-canvas";
+    annCanvas.setAttribute("aria-label", t("wb.tools"));
+    annCanvas.addEventListener("pointerdown", onAnnPointerDown);
+    annCanvas.addEventListener("pointermove", onAnnPointerMove);
+    annCanvas.addEventListener("pointerup", onAnnPointerUp);
+    annCanvas.addEventListener("pointercancel", onAnnPointerUp);
+  }
+  if (annCanvas.parentElement !== tile) tile.append(annCanvas);
+  annCanvas.style.visibility = annLayerVisible ? "" : "hidden";
+  if (!annBar) annBar = buildAnnBar();
+  if (annBar.parentElement !== tile) tile.append(annBar);
+
+  const video = tile.querySelector("video");
+  if (video !== annVideoEl) {
+    annVideoEl?.removeEventListener("loadedmetadata", sizeAnnCanvas);
+    annVideoEl?.removeEventListener("resize", sizeAnnCanvas);
+    annVideoEl = video;
+    video?.addEventListener("loadedmetadata", sizeAnnCanvas);
+    // The intrinsic size can change after metadata (the SFU switches nothing
+    // here, but a track replace can); the element's own resize says so.
+    video?.addEventListener("resize", sizeAnnCanvas);
+  }
+  if (typeof ResizeObserver !== "undefined" && annObservedTile !== tile) {
+    annObserver?.disconnect();
+    annObserver = new ResizeObserver(() => sizeAnnCanvas());
+    annObserver.observe(tile);
+    annObservedTile = tile;
+  }
+  sizeAnnCanvas();
+  paintAnnChrome();
+  maybeRequestAnnState();
+}
+
+/**
+ * Size the canvas to the tile's CSS box (times dpr) and derive the picture
+ * rect in CSS px, relative to the canvas origin.
+ *
+ * Contain mode: the video element fills the tile and letterboxes its picture,
+ * so the rect is `fitContain(video box, intrinsic aspect)` inside it.
+ * Native (1:1) mode: the tile scrolls a static picture, and the canvas scrolls
+ * with the content, so the video's content-space box (viewport box minus the
+ * tile's scroll offset) IS the rect.
+ */
+function sizeAnnCanvas(): void {
+  const canvas = annCanvas;
+  const tile = canvas?.parentElement;
+  if (!canvas || !(tile instanceof HTMLElement)) return;
+  if (tile.clientWidth <= 0 || tile.clientHeight <= 0) return;
+  const video = tile.querySelector("video");
+  const dpr = window.devicePixelRatio || 1;
+  let cssW = tile.clientWidth;
+  let cssH = tile.clientHeight;
+  let rect: wbcodec.ContentRect;
+  if (video) {
+    const tileBox = tile.getBoundingClientRect();
+    const videoBox = video.getBoundingClientRect();
+    // The canvas is the tile's padding-box origin, translated by its scroll.
+    const originX = tileBox.left + tile.clientLeft - tile.scrollLeft;
+    const originY = tileBox.top + tile.clientTop - tile.scrollTop;
+    const vx = videoBox.left - originX;
+    const vy = videoBox.top - originY;
+    const aspect =
+      video.videoWidth > 0 && video.videoHeight > 0
+        ? video.videoWidth / video.videoHeight
+        : wbcodec.WHITEBOARD_ASPECT;
+    if (tile.classList.contains("native")) {
+      rect = { x: vx, y: vy, w: videoBox.width, h: videoBox.height };
+      cssW = Math.max(cssW, Math.ceil(rect.x + rect.w));
+      cssH = Math.max(cssH, Math.ceil(rect.y + rect.h));
+    } else {
+      const fit = wbcodec.fitContain(videoBox.width, videoBox.height, aspect);
+      rect = { x: vx + fit.x, y: vy + fit.y, w: fit.w, h: fit.h };
+    }
+  } else {
+    rect = wbcodec.fitContain(cssW, cssH);
+  }
+  annCssW = cssW;
+  annCssH = cssH;
+  annRect = rect;
+  canvas.width = Math.max(1, Math.round(cssW * dpr));
+  canvas.height = Math.max(1, Math.round(cssH * dpr));
+  canvas.style.width = `${cssW}px`;
+  canvas.style.height = `${cssH}px`;
+  renderAnn();
+}
+
+/* -- rendering ---------------------------------------------------------------- */
+
+function annActiveObjects(): wbcodec.CommittedObject[] {
+  return [...annObjects.values()].sort((a, b) =>
+    a.zOrder < b.zOrder ? -1 : a.zOrder > b.zOrder ? 1 : 0,
+  );
+}
+
+function pruneAnnLasers(now: number): void {
+  for (const [key, trail] of annLasers) {
+    if (now - trail.lastAt > wbcodec.LASER_FADE_MS) annLasers.delete(key);
+  }
+}
+
+/** Drop live strokes whose author went away mid-stroke (5 s orphan TTL). */
+function pruneAnnLiveStrokes(now: number): void {
+  for (const [key, live] of annLive) {
+    if (now - live.updatedAt > wbcodec.LIVE_STROKE_TTL_MS) annLive.delete(key);
+  }
+}
+
+function pruneAnnTags(now: number): void {
+  for (const [key, tag] of annTags) {
+    if (tag.expiresAt <= now) annTags.delete(key);
+  }
+}
+
+function drawAnnLasers(ctx: CanvasRenderingContext2D): void {
+  const now = performance.now();
+  pruneAnnLasers(now);
+  for (const trail of annLasers.values()) {
+    if (trail.points.length === 0) continue;
+    const alpha = Math.max(0, 1 - (now - trail.lastAt) / wbcodec.LASER_FADE_MS);
+    if (alpha <= 0) continue;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = "#e11d48";
+    ctx.fillStyle = "#e11d48";
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    trail.points.forEach((pt, i) => {
+      const sx = annRect.x + (pt.x / 65535) * annRect.w;
+      const sy = annRect.y + (pt.y / 65535) * annRect.h;
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+    ctx.stroke();
+    const head = trail.points[trail.points.length - 1] as { x: number; y: number };
+    ctx.beginPath();
+    ctx.arc(annRect.x + (head.x / 65535) * annRect.w, annRect.y + (head.y / 65535) * annRect.h, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+/** Author pills at their anchor, fading out over their last 300 ms. */
+function drawAnnTags(ctx: CanvasRenderingContext2D): void {
+  const now = performance.now();
+  for (const [key, tag] of annTags) {
+    if (tag.expiresAt <= now) continue;
+    const p = wbcodec.normToScreen(annRect, tag.anchor);
+    const name = wbAuthorName(BigInt(key));
+    const alpha = Math.max(0, Math.min(1, (tag.expiresAt - now) / 300));
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = "600 12px sans-serif";
+    const width = ctx.measureText(name).width + 12;
+    ctx.fillStyle = "rgba(17,24,39,0.85)";
+    ctx.fillRect(p.x + 8, p.y - 24, width, 18);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(name, p.x + 14, p.y - 11);
+    ctx.restore();
+  }
+}
+
+function renderAnn(): void {
+  const canvas = annCanvas;
+  if (!canvas || canvas.width === 0 || annCssW === 0) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const dpr = window.devicePixelRatio || 1;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, annCssW, annCssH);
+  if (!annState.active) return;
+  for (const obj of annActiveObjects()) drawWbObject(ctx, annRect, obj.data);
+  for (const live of annLive.values()) drawWbFreehand(ctx, annRect, live.tool, live.style, live.points);
+  if (annDrag?.mode === "freehand") {
+    drawWbFreehand(ctx, annRect, annDrag.tool, annDrag.style, annDrag.points);
+  } else if (annDrag?.mode === "shape") {
+    if (annDrag.shape === "arrow") {
+      drawWbObject(ctx, annRect, { kind: "arrow", style: wbCurrentStyle(), start: annDrag.start, end: annDrag.end });
+    } else {
+      drawWbObject(ctx, annRect, {
+        kind: "rect",
+        style: wbCurrentStyle(),
+        min: { x: Math.min(annDrag.start.x, annDrag.end.x), y: Math.min(annDrag.start.y, annDrag.end.y) },
+        max: { x: Math.max(annDrag.start.x, annDrag.end.x), y: Math.max(annDrag.start.y, annDrag.end.y) },
+      });
+    }
+  }
+  drawAnnLasers(ctx);
+  drawAnnTags(ctx);
+}
+
+/* -- inbound ------------------------------------------------------------------ */
+
+function applyAnnMsg(msg: wbcodec.CanvasMsg): void {
+  const now = performance.now();
+  switch (msg.type) {
+    case "annotationStateBroadcast": {
+      const sessionChanged =
+        msg.shareSession !== annState.shareSession || msg.active !== annState.active;
+      annState = {
+        active: msg.active,
+        shareSession: msg.shareSession,
+        presenterId: msg.presenterId,
+        allow: msg.allowViewersAnnotate,
+        revision: msg.revision,
+      };
+      if (sessionChanged) {
+        // A new share (or a stopped one) starts empty: the previous session's
+        // objects and history can never name the new one.
+        annObjects.clear();
+        annLive.clear();
+        annLasers.clear();
+        annTags.clear();
+        annUndoStack = [];
+        annRedoStack = [];
+        annLocalZ = 0n;
+        annDrag = null;
+        annErasing = false;
+      }
+      // An active state is the answer the one-shot resync was waiting for; an
+      // inactive one must not re-arm it (there is nothing to ask for).
+      if (msg.active) annResyncPresenter = null;
+      paintAnnChrome();
+      renderAnn();
+      return;
+    }
+    case "annotationControl": {
+      // The SFU fans the control out to the whole room when the presenter
+      // flips allow (annotation.rs set_allow_viewers), and 0x2D carries the
+      // rest; applying it here is what unlocks a viewer's toolbar without a
+      // second state broadcast.
+      annState = { ...annState, allow: msg.allowViewersAnnotate };
+      paintAnnChrome();
+      return;
+    }
+    case "laserBroadcast": {
+      if (!annScopeOk(msg.scope)) return;
+      const key = msg.senderId.toString();
+      let trail = annLasers.get(key);
+      if (!trail) {
+        trail = { sender: msg.senderId, points: [], lastAt: now, lastSeq: (msg.seq - 1) >>> 0 };
+        annLasers.set(key, trail);
+      }
+      // Realtime packets may arrive out of order or duplicated: accept only
+      // newer sequences in wrapping order, and refresh the TTL only then.
+      const delta = (msg.seq - trail.lastSeq) >>> 0;
+      if (delta === 0 || delta >= 0x80000000) return;
+      trail.lastSeq = msg.seq;
+      trail.lastAt = now;
+      trail.points.push({ x: msg.x, y: msg.y, at: now });
+      if (trail.points.length > wbcodec.LASER_TRAIL_POINTS) {
+        trail.points.splice(0, trail.points.length - wbcodec.LASER_TRAIL_POINTS);
+      }
+      annTags.set(key, { anchor: { x: msg.x, y: msg.y }, expiresAt: now + ANN_TAG_MS });
+      ensureWbAnim();
+      return;
+    }
+    case "strokeDeltaBroadcast": {
+      if (!annScopeOk(msg.scope)) return;
+      const key = wbcodec.objectKey(msg.author, msg.localSeq);
+      let live = annLive.get(key);
+      if (msg.isStart || !live) {
+        live = {
+          author: msg.author,
+          localSeq: msg.localSeq,
+          tool: msg.tool,
+          style: msg.style,
+          points: [],
+          updatedAt: now,
+        };
+        annLive.set(key, live);
+      }
+      live.updatedAt = now;
+      for (const pt of msg.points) {
+        if (live.points.length >= wbcodec.MAX_LIVE_STROKE_POINTS) break;
+        live.points.push(pt);
+      }
+      ensureWbAnim();
+      return;
+    }
+    case "objectCommitBroadcast": {
+      if (!annScopeOk(msg.scope)) return;
+      const obj: wbcodec.CommittedObject = {
+        author: msg.author,
+        localSeq: msg.localSeq,
+        zOrder: msg.zOrder,
+        page: 0,
+        data: msg.data,
+      };
+      const key = wbcodec.objectKey(obj.author, obj.localSeq);
+      annConfirmPending(key);
+      annObjects.set(key, obj);
+      annLive.delete(key);
+      if (msg.zOrder > annLocalZ) annLocalZ = msg.zOrder;
+      annTags.set(obj.author.toString(), { anchor: annAnchorOf(msg.data), expiresAt: now + ANN_TAG_MS });
+      ensureWbAnim();
+      return;
+    }
+    case "objectEraseBroadcast": {
+      if (!annScopeOk(msg.scope)) return;
+      const key = wbcodec.objectKey(msg.targetAuthor, msg.targetSeq);
+      annConfirmPending(key);
+      annObjects.delete(key);
+      annLive.delete(key);
+      renderAnn();
+      return;
+    }
+    case "boardClearBroadcast": {
+      if (!annScopeOk(msg.scope)) return;
+      const keeps = (author: bigint): boolean => {
+        if (msg.clearMode === wbcodec.CLEAR_PAGE) return false;
+        if (msg.clearMode === wbcodec.CLEAR_VIEWERS) return author === annState.presenterId;
+        return author !== msg.actorId;
+      };
+      for (const [key, obj] of annObjects) {
+        if (!keeps(obj.author)) annObjects.delete(key);
+      }
+      for (const [key, live] of annLive) {
+        if (!keeps(live.author)) annLive.delete(key);
+      }
+      renderAnn();
+      return;
+    }
+    default:
+      // Client-to-SFU forms and requests are never room truth inbound.
+      return;
+  }
+}
+
+/** A stable anchor for an author pill: the object's first drawn point. */
+function annAnchorOf(data: wbcodec.CanvasObjectData): wbcodec.NormPoint {
+  switch (data.kind) {
+    case "freehand":
+      return data.points[0] ?? { x: 0, y: 0 };
+    case "arrow":
+      return data.start;
+    case "rect":
+      return data.min;
+    case "text":
+      return data.pos;
+  }
+}
+
+/* -- outbound: commits, strokes, lasers, erasing -------------------------------- */
+
+/** Watch one optimistic object: at the deadline it is removed and a resync
+ *  is requested, so a silently rejected commit cannot linger as a ghost. */
+function annTrackPending(key: string): void {
+  if (annPending.size >= ANN_PENDING_MAX) {
+    const oldest = annPending.entries().next().value as [string, number];
+    window.clearTimeout(oldest[1]);
+    annPending.delete(oldest[0]);
+  }
+  const timer = window.setTimeout(() => {
+    if (!annPending.has(key)) return;
+    annPending.delete(key);
+    annObjects.delete(key);
+    annRequestResync();
+    paintAnnChrome();
+    renderAnn();
+  }, ANN_PENDING_TTL_MS);
+  annPending.set(key, timer);
+}
+
+function annConfirmPending(key: string): void {
+  const timer = annPending.get(key);
+  if (timer === undefined) return;
+  window.clearTimeout(timer);
+  annPending.delete(key);
+}
+
+/** Send one committed object and show it at once; the broadcast reconciles z. */
+function annCommitObject(data: wbcodec.CanvasObjectData, seq: number, recordUndo: boolean): void {
+  if (!annCanDraw()) return;
+  const obj: wbcodec.CommittedObject = {
+    author: annMe(),
+    localSeq: seq,
+    zOrder: (annLocalZ += 1n),
+    page: 0,
+    data,
+  };
+  if (!wbSend("or-rel", { type: "objectCommit", scope: annScope(), localSeq: seq, data })) return;
+  const key = wbcodec.objectKey(obj.author, obj.localSeq);
+  annObjects.set(key, obj);
+  annTrackPending(key);
+  if (recordUndo) {
+    annUndoStack.push({ kind: "commit", obj });
+    if (annUndoStack.length > ANN_HISTORY_MAX) annUndoStack.shift();
+    annRedoStack = [];
+  }
+  paintAnnChrome();
+  renderAnn();
+}
+
+function annFlushDelta(drag: Extract<AnnDrag, { mode: "freehand" }>): void {
+  while (drag.pending.length > 0) {
+    const chunk = drag.pending.splice(0, wbcodec.MAX_DELTA_POINTS);
+    wbSend("or-rt", {
+      type: "strokeDelta",
+      scope: annScope(),
+      localSeq: drag.seq,
+      tool: drag.tool,
+      style: drag.style,
+      isStart: drag.isStartPending,
+      points: chunk,
+    });
+    drag.isStartPending = false;
+  }
+  drag.lastFlush = performance.now();
+}
+
+function annFinishFreehand(drag: Extract<AnnDrag, { mode: "freehand" }>): void {
+  annFlushDelta(drag);
+  const simplified = wbcodec.simplifyCommit(drag.points);
+  if (simplified.length === 0) return;
+  annCommitObject({ kind: "freehand", tool: drag.tool, style: drag.style, points: simplified }, drag.seq, true);
+}
+
+function annEraseAt(p: wbcodec.NormPoint): void {
+  if (!annCanDraw()) return;
+  const desc = [...annActiveObjects()].reverse();
+  // Ownership: a viewer may erase only its own objects (the SFU refuses the
+  // rest), the presenter anything.
+  const candidates = annIsPresenter() ? desc : desc.filter((obj) => obj.author === annMe());
+  const hit = wbcodec.hitTestObject(candidates, p, WB_ERASER_RADIUS);
+  if (!hit) return;
+  const sent = wbSend("or-rel", {
+    type: "objectErase",
+    scope: annScope(),
+    targetAuthor: hit.author,
+    targetSeq: hit.localSeq,
+  });
+  // A local erase without a wire erase would diverge until the next snapshot.
+  if (!sent) return;
+  annObjects.delete(wbcodec.objectKey(hit.author, hit.localSeq));
+  if (hit.author === annMe()) {
+    annUndoStack.push({ kind: "erase", obj: hit });
+    annRedoStack = [];
+    paintAnnChrome();
+  }
+  renderAnn();
+}
+
+function annSendLaser(x: number, y: number): void {
+  if (!annState.active) return;
+  wbSend("or-rt", { type: "laserMove", scope: annScope(), x, y });
+  const at = performance.now();
+  const key = annMe().toString();
+  let trail = annLasers.get(key);
+  if (!trail) {
+    trail = { sender: annMe(), points: [], lastAt: at, lastSeq: 0 };
+    annLasers.set(key, trail);
+  }
+  trail.lastAt = at;
+  trail.points.push({ x, y, at });
+  if (trail.points.length > wbcodec.LASER_TRAIL_POINTS) {
+    trail.points.splice(0, trail.points.length - wbcodec.LASER_TRAIL_POINTS);
+  }
+  annTags.set(key, { anchor: { x, y }, expiresAt: at + ANN_TAG_MS });
+  ensureWbAnim();
+}
+
+/* -- undo / redo / clear mine --------------------------------------------------- */
+
+function annRecommit(obj: wbcodec.CommittedObject): wbcodec.CommittedObject {
+  const fresh: wbcodec.CommittedObject = { ...obj, localSeq: ++annMySeq, zOrder: (annLocalZ += 1n) };
+  wbSend("or-rel", { type: "objectCommit", scope: annScope(), localSeq: fresh.localSeq, data: fresh.data });
+  const key = wbcodec.objectKey(fresh.author, fresh.localSeq);
+  annObjects.set(key, fresh);
+  annTrackPending(key);
+  return fresh;
+}
+
+function annEraseObject(obj: wbcodec.CommittedObject): void {
+  if (!annCanDraw()) return;
+  const sent = wbSend("or-rel", {
+    type: "objectErase",
+    scope: annScope(),
+    targetAuthor: obj.author,
+    targetSeq: obj.localSeq,
+  });
+  if (!sent) return;
+  annObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
+}
+
+function annObjectLive(obj: wbcodec.CommittedObject): boolean {
+  return annObjects.has(wbcodec.objectKey(obj.author, obj.localSeq));
+}
+
+function annUndo(): void {
+  if (!annCanDraw()) return;
+  while (annUndoStack.length > 0) {
+    const entry = annUndoStack.pop() as AnnHistory;
+    if (entry.kind === "commit") {
+      if (!annObjectLive(entry.obj)) continue;
+      annEraseObject(entry.obj);
+    } else if (entry.kind === "erase") {
+      entry.obj = annRecommit(entry.obj);
+    } else {
+      entry.objs = entry.objs.map((obj) => (annObjectLive(obj) ? obj : annRecommit(obj)));
+    }
+    annRedoStack.push(entry);
+    if (annRedoStack.length > ANN_HISTORY_MAX) annRedoStack.shift();
+    break;
+  }
+  paintAnnChrome();
+  renderAnn();
+}
+
+function annRedo(): void {
+  if (!annCanDraw()) return;
+  while (annRedoStack.length > 0) {
+    const entry = annRedoStack.pop() as AnnHistory;
+    if (entry.kind === "commit") {
+      if (annObjectLive(entry.obj)) continue;
+      entry.obj = annRecommit(entry.obj);
+    } else if (entry.kind === "erase") {
+      if (!annObjectLive(entry.obj)) continue;
+      annEraseObject(entry.obj);
+    } else {
+      for (const obj of entry.objs) if (annObjectLive(obj)) annEraseObject(obj);
+    }
+    annUndoStack.push(entry);
+    if (annUndoStack.length > ANN_HISTORY_MAX) annUndoStack.shift();
+    break;
+  }
+  paintAnnChrome();
+  renderAnn();
+}
+
+function annClearMine(): void {
+  if (!annCanDraw()) {
+    flashMessage(t("wb.drawDenied"), "warn");
+    return;
+  }
+  const mine = [...annObjects.values()].filter((obj) => obj.author === annMe());
+  if (!wbSend("or-rel", { type: "boardClear", scope: annScope(), clearMode: wbcodec.CLEAR_MINE })) return;
+  for (const obj of mine) annObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
+  if (mine.length > 0) {
+    annUndoStack.push({ kind: "clearMine", objs: mine });
+    annRedoStack = [];
+  }
+  paintAnnChrome();
+  renderAnn();
+}
+
+/* -- presenter controls -------------------------------------------------------- */
+
+function annSetAllow(next: boolean): void {
+  if (!annIsPresenter() || !annState.active) return;
+  if (!wbSend("or-rel", { type: "annotationControl", allowViewersAnnotate: next })) return;
+  // Optimistic; the SFU's control broadcast is the truth that follows.
+  annState = { ...annState, allow: next };
+  paintAnnChrome();
+}
+
+function annClearViewers(): void {
+  if (!annIsPresenter() || !annState.active) return;
+  if (!wbSend("or-rel", { type: "boardClear", scope: annScope(), clearMode: wbcodec.CLEAR_VIEWERS })) return;
+  for (const [key, obj] of annObjects) {
+    if (obj.author !== annState.presenterId) annObjects.delete(key);
+  }
+  paintAnnChrome();
+  renderAnn();
+}
+
+/* -- toolbar ------------------------------------------------------------------- */
+
+function wbColorCss(rgba: number): string {
+  return `#${((rgba >>> 8) & 0xffffff).toString(16).padStart(6, "0")}`;
+}
+
+function onAnnBarClick(event: MouseEvent): void {
+  const el = (event.target as HTMLElement).closest<HTMLElement>(
+    "[data-ann-action],[data-wb-tool],[data-wb-color],[data-wb-width]",
+  );
+  if (!el) return;
+  const action = el.dataset.annAction;
+  if (action === "allow") annSetAllow(!annState.allow);
+  else if (action === "clearViewers") annClearViewers();
+  else if (action === "undo") annUndo();
+  else if (action === "redo") annRedo();
+  else if (action === "clearMine") annClearMine();
+  else if (el.dataset.wbTool) whiteboardSetTool(el.dataset.wbTool);
+  else if (el.dataset.wbColor !== undefined) {
+    const idx = Number(el.dataset.wbColor);
+    if (Number.isInteger(idx) && idx >= 0 && idx < WB_COLORS.length) {
+      wbColorIdx = idx;
+      paintWbChrome();
+    }
+  } else if (el.dataset.wbWidth) {
+    const width = Number(el.dataset.wbWidth);
+    if (width >= wbcodec.MIN_STYLE_WIDTH_BP && width <= wbcodec.MAX_STYLE_WIDTH_BP) {
+      wbWidthBp = width;
+      paintWbChrome();
+    }
+  }
+}
+
+function buildAnnBar(): HTMLElement {
+  const bar = h("div", { class: "ann-bar", role: "toolbar", "aria-label": t("wb.tools") });
+
+  const viewer = h("div", { class: "ann-viewer" });
+  const tools = h("div", { class: "ann-group" });
+  for (const name of ["pen", "highlighter", "arrow", "rect", "text", "laser", "eraser"] as const) {
+    const label = t(`wb.${name}`);
+    tools.append(
+      h("button", {
+        type: "button",
+        class: "btn btn-ghost ann-tool",
+        dataset: { wbTool: name },
+        "aria-pressed": "false",
+        "aria-label": label,
+        title: label,
+        text: label,
+      }),
+    );
+  }
+  const colors = h("div", { class: "ann-group ann-swatches" });
+  WB_COLORS.forEach((rgba, i) => {
+    const key = WB_COLOR_KEYS[i] as string;
+    const swatch = h("button", {
+      type: "button",
+      class: "wb-swatch ann-swatch",
+      dataset: { wbColor: String(i) },
+      "aria-pressed": "false",
+      "aria-label": t(key),
+      title: t(key),
+    });
+    swatch.style.setProperty("--wb-swatch", wbColorCss(rgba));
+    colors.append(swatch);
+  });
+  const widths = h("div", { class: "ann-group" });
+  for (const [width, key] of [
+    [50, "wb.thin"],
+    [130, "wb.medium"],
+    [280, "wb.thick"],
+  ] as const) {
+    widths.append(
+      h("button", {
+        type: "button",
+        class: "btn btn-ghost ann-width",
+        dataset: { wbWidth: String(width) },
+        "aria-pressed": "false",
+        text: t(key),
+      }),
+    );
+  }
+  const actions = h("div", { class: "ann-group" });
+  for (const [action, key] of [
+    ["undo", "wb.undo"],
+    ["redo", "wb.redo"],
+    ["clearMine", "wb.clearMine"],
+  ] as const) {
+    actions.append(
+      h("button", {
+        type: "button",
+        class: "btn btn-ghost",
+        dataset: { annAction: action },
+        text: t(key),
+      }),
+    );
+  }
+  viewer.append(tools, colors, widths, actions);
+
+  // No draw rights: a quiet pill instead of a dead toolbar.
+  const viewOnly = h("span", { class: "ann-viewonly", text: t("wb.viewOnly") });
+
+  const presenter = h("div", { class: "ann-presenter" });
+  presenter.append(
+    h("button", {
+      type: "button",
+      class: "btn btn-secondary",
+      dataset: { annAction: "allow" },
+      "aria-pressed": "false",
+      text: t("wb.allowDraw"),
+    }),
+    h("button", {
+      type: "button",
+      class: "btn btn-secondary",
+      dataset: { annAction: "clearViewers" },
+      text: t("wb.clearViewers"),
+    }),
+  );
+
+  bar.append(viewer, viewOnly, presenter);
+  bar.addEventListener("click", onAnnBarClick);
+  return bar;
+}
+
+/** Rebuild the dynamically constructed bar (language change, tile replaced). */
+function rebuildAnnBar(): void {
+  annBar?.remove();
+  annBar = null;
+  syncAnnLayer();
+}
+
+/** Repaint the layer's controls from the state (also on language change). */
+function paintAnnChrome(): void {
+  const bar = annBar;
+  if (!bar) return;
+  bar.hidden = !annState.active;
+  const presenter = annIsPresenter();
+  const viewer = bar.querySelector<HTMLElement>(".ann-viewer");
+  const viewOnly = bar.querySelector<HTMLElement>(".ann-viewonly");
+  const presenterBox = bar.querySelector<HTMLElement>(".ann-presenter");
+  if (viewer) viewer.hidden = presenter || !annState.allow;
+  if (viewOnly) viewOnly.hidden = presenter || annState.allow;
+  if (presenterBox) presenterBox.hidden = !presenter;
+  const allow = bar.querySelector<HTMLButtonElement>('[data-ann-action="allow"]');
+  if (allow) allow.setAttribute("aria-pressed", String(annState.allow));
+  const undo = bar.querySelector<HTMLButtonElement>('[data-ann-action="undo"]');
+  const redo = bar.querySelector<HTMLButtonElement>('[data-ann-action="redo"]');
+  if (undo) undo.disabled = annUndoStack.length === 0;
+  if (redo) redo.disabled = annRedoStack.length === 0;
+  annCanvas?.classList.toggle("active-input", annInputEnabled());
+  // Tool / colour / width pressed states are shared with the board toolbar.
+  paintWbChrome();
+}
+
+/* -- pointer input ------------------------------------------------------------- */
+
+function annPointerNorm(event: PointerEvent): wbcodec.NormPoint | null {
+  if (!annCanvas) return null;
+  // offsetX/Y are CSS px relative to the canvas, the same space `annRect`
+  // lives in: the dpr backing-store scale is a draw-time transform only.
+  return wbcodec.screenToNorm(annRect, event.offsetX, event.offsetY);
+}
+
+function onAnnPointerDown(event: PointerEvent): void {
+  if (!annInputEnabled()) return;
+  try {
+    annCanvas?.setPointerCapture(event.pointerId);
+  } catch {
+    /* capture is a nicety; the drag still tracks moves over the canvas */
+  }
+  const p = annPointerNorm(event);
+  if (!p) return;
+  if (wbTool === "laser") {
+    annSendLaser(p.x, p.y);
+    return;
+  }
+  if (wbTool === "text") {
+    openAnnTextEditor(p);
+    return;
+  }
+  if (wbTool === "eraser") {
+    annErasing = true;
+    annEraseAt(p);
+    return;
+  }
+  if (wbTool === "pen" || wbTool === "highlighter") {
+    const seq = ++annMySeq;
+    const tool: wbcodec.FreehandTool = wbTool === "pen" ? wbcodec.TOOL.pen : wbcodec.TOOL.highlighter;
+    annDrag = {
+      mode: "freehand",
+      seq,
+      tool,
+      style: wbCurrentFreehandStyle(tool),
+      points: [p],
+      pending: [p],
+      isStartPending: true,
+      lastFlush: 0,
+    };
+    annFlushDelta(annDrag);
+    ensureWbAnim();
+    renderAnn();
+    return;
+  }
+  // arrow | rect
+  annDrag = { mode: "shape", shape: wbTool, start: p, end: p };
+  ensureWbAnim();
+  renderAnn();
+}
+
+function onAnnPointerMove(event: PointerEvent): void {
+  if (!annInputEnabled()) return;
+  if (wbTool === "laser" && !annDrag) {
+    const p = annPointerNorm(event);
+    if (p) annSendLaser(p.x, p.y);
+    return;
+  }
+  const p = annPointerNorm(event);
+  if (!p) return;
+  if (annErasing && wbTool === "eraser") {
+    annEraseAt(p);
+    return;
+  }
+  if (!annDrag) return;
+  if (annDrag.mode === "freehand") {
+    const last = annDrag.points[annDrag.points.length - 1] as wbcodec.NormPoint;
+    if (!wbcodec.sampleKept(last, p)) return;
+    annDrag.points.push(p);
+    annDrag.pending.push(p);
+    if (performance.now() - annDrag.lastFlush >= WB_SEND_INTERVAL_MS) annFlushDelta(annDrag);
+    renderAnn();
+    return;
+  }
+  annDrag.end = p;
+  renderAnn();
+}
+
+function onAnnPointerUp(): void {
+  annErasing = false;
+  if (!annDrag) return;
+  const drag = annDrag;
+  annDrag = null;
+  if (drag.mode === "freehand") {
+    annFinishFreehand(drag);
+    return;
+  }
+  if (drag.start.x === drag.end.x && drag.start.y === drag.end.y) return;
+  const style = wbCurrentStyle();
+  const seq = ++annMySeq;
+  if (drag.shape === "arrow") {
+    annCommitObject({ kind: "arrow", style, start: drag.start, end: drag.end }, seq, true);
+  } else {
+    annCommitObject(
+      {
+        kind: "rect",
+        style,
+        min: { x: Math.min(drag.start.x, drag.end.x), y: Math.min(drag.start.y, drag.end.y) },
+        max: { x: Math.max(drag.start.x, drag.end.x), y: Math.max(drag.start.y, drag.end.y) },
+      },
+      seq,
+      true,
+    );
+  }
+}
+
+/* -- text tool ------------------------------------------------------------------- */
+
+function openAnnTextEditor(p: wbcodec.NormPoint): void {
+  annTextAt = p;
+  const tile = annCanvas?.parentElement;
+  if (!(tile instanceof HTMLElement)) return;
+  if (!annTextInput) {
+    annTextInput = document.createElement("input");
+    annTextInput.type = "text";
+    annTextInput.className = "ann-text-input";
+    annTextInput.autocomplete = "off";
+    annTextInput.hidden = true;
+    annTextInput.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      // Enter during IME composition confirms a candidate, not the text.
+      if (event.key === "Enter" && !event.isComposing) closeAnnTextEditor(true);
+      else if (event.key === "Escape") closeAnnTextEditor(false);
+    });
+    // Blur cancels: partial text is never committed behind the user's back.
+    annTextInput.addEventListener("blur", () => closeAnnTextEditor(false));
+  }
+  if (annTextInput.parentElement !== tile) tile.append(annTextInput);
+  const at = wbcodec.normToScreen(annRect, p);
+  annTextInput.style.left = `${Math.max(0, Math.min(at.x, Math.max(0, annCssW - 252)))}px`;
+  annTextInput.style.top = `${Math.max(0, Math.min(at.y, Math.max(0, annCssH - 44)))}px`;
+  annTextInput.value = "";
+  annTextInput.hidden = false;
+  annTextInput.focus();
+}
+
+function closeAnnTextEditor(commit: boolean): void {
+  const at = annTextAt;
+  if (!at) return;
+  const input = annTextInput;
+  const value = input?.value ?? "";
+  if (input) {
+    input.hidden = true;
+    input.value = "";
+  }
+  annTextAt = null;
+  if (!commit) return;
+  const text = wbSanitizeText(value);
+  if (text.trim().length === 0) return;
+  const seq = ++annMySeq;
+  annCommitObject(
+    { kind: "text", colorRgba: WB_COLORS[wbColorIdx] as number, fontSizeBp: 200, pos: at, text },
+    seq,
+    true,
+  );
+}
+
+/* -- hook surface (window.__or.ann, via hook.ts) --------------------------------- */
+
+export interface AnnStateView {
+  active: boolean;
+  shareSession: number;
+  presenterId: string;
+  allow: boolean;
+  revision: string;
+  objectCount: number;
+}
+
+export interface AnnObjectView {
+  author: string;
+  seq: number;
+  tool: string;
+}
+
+export const getAnnotationState = (): AnnStateView => ({
+  active: annState.active,
+  shareSession: annState.shareSession,
+  presenterId: annState.presenterId.toString(),
+  allow: annState.allow,
+  revision: annState.revision.toString(),
+  objectCount: annObjects.size,
+});
+
+export const annotationObjects = (): AnnObjectView[] =>
+  annActiveObjects().map((obj) => ({ author: obj.author.toString(), seq: obj.localSeq, tool: obj.data.kind }));
+
+export const annotationSetAllow = (allow: boolean): void => annSetAllow(allow);
+export const annotationClearViewers = (): void => annClearViewers();
+
+/** Deterministic blue rectangle: the same commit path the pointer takes. */
+export const annotationDrawRectStroke = (): void => {
+  if (!annCanDraw()) return;
+  const seq = ++annMySeq;
+  const style: wbcodec.StrokeStyle = { colorRgba: 0x2563ebff, widthBp: 130 };
+  const a = wbcodec.quantizePoint(0.2, 0.2);
+  const b = wbcodec.quantizePoint(0.5, 0.5);
+  annCommitObject(
+    {
+      kind: "rect",
+      style,
+      min: { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y) },
+      max: { x: Math.max(a.x, b.x), y: Math.max(a.y, b.y) },
+    },
+    seq,
+    true,
+  );
+};
+
+export const annotationLaserSweep = (): void => {
+  if (!annCanDraw()) return;
+  for (const [x, y] of [
+    [0.3, 0.5],
+    [0.4, 0.5],
+    [0.5, 0.5],
+  ] as const) {
+    const p = wbcodec.quantizePoint(x, y);
+    annSendLaser(p.x, p.y);
+  }
+  renderAnn();
+};
+
+export const annotationToggleLayerVisible = (visible: boolean): void => {
+  annLayerVisible = visible;
+  if (annCanvas) annCanvas.style.visibility = visible ? "" : "hidden";
+};
+
+export const annotationCanvasRect = (): { x: number; y: number; w: number; h: number } | null => {
+  if (!annState.active || !annCanvas || annCanvas.width === 0) return null;
+  if (!(annRect.w > 0) || !(annRect.h > 0)) return null;
+  return { x: annRect.x, y: annRect.y, w: annRect.w, h: annRect.h };
 };

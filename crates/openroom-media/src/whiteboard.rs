@@ -48,8 +48,8 @@ use std::time::Instant;
 
 use openroom_proto::canvas::{
     CanvasObjectData, CanvasScope, ClearMode, MAX_OBJECTS_PER_PAGE, MAX_SNAPSHOT_CHUNK_BYTES,
-    MAX_SNAPSHOT_CHUNKS, MAX_WHITEBOARD_PAGES, ObjectId, encode_board_state_broadcast,
-    encode_object_commit_broadcast,
+    MAX_SNAPSHOT_CHUNKS, MAX_WHITEBOARD_PAGES, ObjectId, RESYNC_DOMAIN_SCREEN_ANNOTATION,
+    RESYNC_DOMAIN_WHITEBOARD, encode_board_state_broadcast, encode_object_commit_broadcast,
 };
 
 /// Why a whiteboard op was refused. The SFU maps each variant to a DEBUG
@@ -350,6 +350,10 @@ impl WhiteboardRoomState {
                 .iter()
                 .filter(|(id, _, _)| id.author == actor)
                 .count(),
+            // ClearViewers is an annotation-layer mode. The SFU refuses it on
+            // a whiteboard scope before dispatch (counted wb_rejected_invalid);
+            // the state API stays total for every wire mode regardless.
+            ClearMode::ClearViewers => return Err(WbReject::PermissionDenied),
         };
         if removed == 0 {
             return Ok((self.revision, 0));
@@ -373,6 +377,8 @@ impl WhiteboardRoomState {
                 }
                 self.reindex_page(page);
             }
+            // Statically unreachable: the count match above returned for it.
+            ClearMode::ClearViewers => {}
         }
         let _ = self.changed();
         Ok((self.revision, removed))
@@ -466,8 +472,9 @@ impl WhiteboardRoomState {
 /// Append one `u16`-length-prefixed frame, refusing (with the byte count it
 /// would have needed) as soon as the stream would pass `max_stream`. Frames
 /// are encoded by the caller one at a time, so an over-cap board aborts
-/// early instead of encoding every object first.
-fn append_snapshot_frame(
+/// early instead of encoding every object first. Shared with the screen
+/// annotation module, whose snapshots have the same framing and cap.
+pub(crate) fn append_snapshot_frame(
     stream: &mut Vec<u8>,
     frame: &[u8],
     max_stream: usize,
@@ -500,20 +507,32 @@ fn whiteboard_page(scope: CanvasScope) -> Result<u8, WbReject> {
 ///
 /// Rates are the brief's: realtime (laser move, stroke delta) 60/s burst 15;
 /// reliable (commit, erase, clear, board control) 20/s burst 10; resync
-/// 1 per 2 s burst 1. Refusal spends nothing (hammering digs no deeper
+/// 1 per 2 s burst 1 per domain (whiteboard and screen annotation have a
+/// bucket each, so re-requesting both streams is not self-defeating).
+/// Refusal spends nothing (hammering digs no deeper
 /// hole), and a backwards `now` earns nothing and moves nothing, the same
 /// monotonic discipline as `ReactionRateLimiter`.
 #[derive(Clone, Debug)]
 pub struct WbPeerLimiters {
     rt: TokenBucket,
     rel: TokenBucket,
-    resync: TokenBucket,
+    /// Resync requests for the whiteboard snapshot stream (domain 1).
+    resync_wb: TokenBucket,
+    /// Resync requests for the screen-annotation snapshot stream (domain
+    /// 2). Kept apart from the whiteboard's: a client whose canvas streams
+    /// fail re-requests both, and one shared token would silently drop the
+    /// second.
+    resync_ann: TokenBucket,
     /// Late-joiner snapshots, charged apart from explicit resyncs so a
     /// join's automatic snapshot never spends the client's one resync
     /// token (and a join loop still cannot amplify snapshot work).
     snapshot: TokenBucket,
     /// SFU per-sender laser sequence stamped into laser broadcasts.
     pub laser_seq: u32,
+    /// When the sampled "canvas laser relayed" DEBUG line last fired for this
+    /// peer, in milliseconds since SFU start; `0` = never. See
+    /// [`Self::allow_laser_log`].
+    pub laser_logged_ms: u64,
 }
 
 impl Default for WbPeerLimiters {
@@ -529,10 +548,12 @@ impl WbPeerLimiters {
             rt: TokenBucket::new(15, 60_000),
             // 20 tokens/s, burst 10.
             rel: TokenBucket::new(10, 20_000),
-            // 1 token per 2 s (500 milli-tokens/s), burst 1.
-            resync: TokenBucket::new(1, 500),
+            // 1 token per 2 s (500 milli-tokens/s), burst 1, per domain.
+            resync_wb: TokenBucket::new(1, 500),
+            resync_ann: TokenBucket::new(1, 500),
             snapshot: TokenBucket::new(1, 500),
             laser_seq: 0,
+            laser_logged_ms: 0,
         }
     }
 
@@ -546,9 +567,18 @@ impl WbPeerLimiters {
         self.rel.allow(now)
     }
 
-    /// Snapshot resync requests at `now`: one per 2 s.
-    pub fn allow_resync(&mut self, now: Instant) -> bool {
-        self.resync.allow(now)
+    /// Snapshot resync requests for `domain` at `now`: one per 2 s, per
+    /// domain. The whiteboard and the screen-annotation stream are separate
+    /// snapshots a client may need independently (a failed stream is
+    /// re-requested per domain), so a shared token would silently drop the
+    /// second request.
+    pub fn allow_resync(&mut self, domain: u8, now: Instant) -> bool {
+        match domain {
+            RESYNC_DOMAIN_SCREEN_ANNOTATION => self.resync_ann.allow(now),
+            // Decode accepts only the two domains; anything else is charged
+            // to the whiteboard bucket so the signature stays total.
+            _ => self.resync_wb.allow(now),
+        }
     }
 
     /// Late-joiner snapshots at `now`: one per 2 s, apart from resyncs.
@@ -559,6 +589,20 @@ impl WbPeerLimiters {
     pub fn next_laser_seq(&mut self) -> u32 {
         self.laser_seq = self.laser_seq.wrapping_add(1);
         self.laser_seq
+    }
+
+    /// Whether the sampled "canvas laser relayed" DEBUG line may be emitted
+    /// at `now_ms` (milliseconds since SFU start): at most one per 2 s per
+    /// peer, so a laser streaming at 60 Hz cannot flood the log.
+    /// `laser_logged_ms` starts at `0` meaning "never logged", so the first
+    /// relay logs at once; the stamp is kept non-zero so that sentinel is
+    /// not re-armed (the window is then at least 2 s, never shorter).
+    pub fn allow_laser_log(&mut self, now_ms: u64) -> bool {
+        if self.laser_logged_ms != 0 && now_ms.saturating_sub(self.laser_logged_ms) < 2_000 {
+            return false;
+        }
+        self.laser_logged_ms = now_ms.max(1);
+        true
     }
 }
 
@@ -923,10 +967,16 @@ mod tests {
         assert!(!l.allow_rel(t0));
         let t2 = t0 + std::time::Duration::from_millis(500);
         assert!(l.allow_rel(t2));
-        assert!(l.allow_resync(t0));
-        assert!(!l.allow_resync(t0));
-        assert!(!l.allow_resync(t0 + std::time::Duration::from_millis(1_999)));
-        assert!(l.allow_resync(t0 + std::time::Duration::from_millis(2_000)));
+        assert!(l.allow_resync(RESYNC_DOMAIN_WHITEBOARD, t0));
+        assert!(!l.allow_resync(RESYNC_DOMAIN_WHITEBOARD, t0));
+        assert!(!l.allow_resync(
+            RESYNC_DOMAIN_WHITEBOARD,
+            t0 + std::time::Duration::from_millis(1_999)
+        ));
+        assert!(l.allow_resync(
+            RESYNC_DOMAIN_WHITEBOARD,
+            t0 + std::time::Duration::from_millis(2_000)
+        ));
         let mut l2 = WbPeerLimiters::new();
         for _ in 0..15 {
             assert!(l2.allow_rt(t1));
@@ -935,10 +985,56 @@ mod tests {
     }
 
     #[test]
+    fn resync_buckets_are_independent_per_domain() {
+        let t0 = Instant::now();
+        let mut l = WbPeerLimiters::new();
+        // Drain the whiteboard bucket: the annotation stream still has its
+        // own token, so a client re-requesting both gets both snapshots.
+        assert!(l.allow_resync(RESYNC_DOMAIN_WHITEBOARD, t0));
+        assert!(!l.allow_resync(RESYNC_DOMAIN_WHITEBOARD, t0));
+        assert!(l.allow_resync(RESYNC_DOMAIN_SCREEN_ANNOTATION, t0));
+        assert!(!l.allow_resync(RESYNC_DOMAIN_SCREEN_ANNOTATION, t0));
+        // Each refills on its own clock after 2 s.
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        assert!(l.allow_resync(RESYNC_DOMAIN_WHITEBOARD, t1));
+        assert!(l.allow_resync(RESYNC_DOMAIN_SCREEN_ANNOTATION, t1));
+
+        // The other order: draining the annotation bucket leaves the
+        // whiteboard's token untouched.
+        let mut l2 = WbPeerLimiters::new();
+        assert!(l2.allow_resync(RESYNC_DOMAIN_SCREEN_ANNOTATION, t0));
+        assert!(!l2.allow_resync(RESYNC_DOMAIN_SCREEN_ANNOTATION, t0));
+        assert!(l2.allow_resync(RESYNC_DOMAIN_WHITEBOARD, t0));
+    }
+
+    #[test]
     fn laser_sequence_is_per_sender_and_monotonic() {
         let mut l = WbPeerLimiters::new();
         assert_eq!(l.next_laser_seq(), 1);
         assert_eq!(l.next_laser_seq(), 2);
+    }
+
+    #[test]
+    fn laser_log_samples_at_most_once_per_two_seconds() {
+        let mut l = WbPeerLimiters::new();
+        assert!(l.allow_laser_log(0), "the first relay logs at once");
+        assert!(!l.allow_laser_log(1_000));
+        assert!(l.allow_laser_log(2_001));
+        assert!(!l.allow_laser_log(3_000));
+        assert!(l.allow_laser_log(4_002));
+    }
+
+    #[test]
+    fn clear_viewers_is_refused_on_a_whiteboard_scope() {
+        let mut b = WhiteboardRoomState::new();
+        b.apply_open(1, false).expect("open");
+        b.commit(1, wb(0), 1, rect()).expect("own");
+        b.commit(2, wb(0), 1, rect()).expect("other");
+        assert_eq!(
+            b.clear(1, wb(0), ClearMode::ClearViewers),
+            Err(WbReject::PermissionDenied)
+        );
+        assert_eq!(b.total_objects(), 2, "a refused clear removed nothing");
     }
 
     #[test]

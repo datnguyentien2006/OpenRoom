@@ -88,6 +88,27 @@ export type WbState = { open: boolean; activePage: number; pageCount: number; al
 export type WbObject = { author: string; localSeq: number; z: string; page: number; kind: string };
 export type WbPoint = { x: number; y: number };
 export type WbPages = { activePage: number; pageCount: number; pages: number[] };
+/** The screen-annotation layer's state, as `__or.ann.state()` reports it. */
+export type AnnState = {
+  active: boolean;
+  shareSession: number;
+  presenterId: string;
+  allow: boolean;
+  revision: string;
+  objectCount: number;
+};
+export type AnnObject = { author: string; seq: number; tool: string };
+export type AnnRect = { x: number; y: number; w: number; h: number };
+export type Ann = {
+  state: () => AnnState;
+  objects: () => AnnObject[];
+  setAllow: (v: boolean) => void;
+  clearViewers: () => void;
+  drawRectStroke: () => void;
+  laserSweep: () => void;
+  toggleLayerVisible: (visible: boolean) => void;
+  canvasRect: () => AnnRect | null;
+};
 export type Wb = {
   open: () => void;
   close: () => void;
@@ -123,6 +144,7 @@ export type Zr = {
   subChannelCount: () => number;
   reactions: () => Array<{ kind: number; senderId: string; seq: number; at: number }>;
   wb: Wb;
+  ann: Ann;
   screenSend: () => ScreenSend | null;
   screenTier: () => TierInfo;
   screenTierSample: (sample: TierSample) => ScreenTierName;
@@ -388,6 +410,63 @@ export async function wbEraseAt(page: Page, at: WbPoint): Promise<void> {
 
 export async function wbExportPng(page: Page): Promise<{ length: number; base64: string }> {
   return page.evaluate(() => window.__or.wb.exportPng());
+}
+
+/* -- screen annotation ----------------------------------------------------------------- */
+
+/** The annotation layer's state on one page. */
+export async function annState(page: Page): Promise<AnnState> {
+  return page.evaluate(() => window.__or.ann.state());
+}
+
+/** Committed annotation objects, in z order. */
+export async function annObjects(page: Page): Promise<AnnObject[]> {
+  return page.evaluate(() => window.__or.ann.objects());
+}
+
+/** One round trip: state, objects, picture rect. */
+export async function annSnapshot(
+  page: Page,
+): Promise<{ state: AnnState; objects: AnnObject[]; rect: AnnRect | null }> {
+  return page.evaluate(() => ({
+    state: window.__or.ann.state(),
+    objects: window.__or.ann.objects(),
+    rect: window.__or.ann.canvasRect(),
+  }));
+}
+
+export const annObjectId = (o: AnnObject): string => o.author + ":" + o.seq;
+
+/** The picture rect the page's annotation canvas derived, CSS px. */
+export async function annRect(page: Page): Promise<AnnRect | null> {
+  return page.evaluate(() => window.__or.ann.canvasRect());
+}
+
+/**
+ * The rect the video picture should occupy under `object-fit: contain`,
+ * computed in the page from the video element's own box and intrinsic size:
+ * the independent expectation the annotation layer's geometry is checked
+ * against. The last screen tile is used, matching what the stage paints on top.
+ */
+export async function videoContainRect(page: Page): Promise<AnnRect | null> {
+  return page.evaluate(() => {
+    const tiles = [...document.querySelectorAll<HTMLElement>("#tiles .tile.screen")];
+    const tile = tiles[tiles.length - 1];
+    const video = tile?.querySelector("video");
+    if (!tile || !video) return null;
+    const vr = video.getBoundingClientRect();
+    const aspect = video.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 16 / 9;
+    let w: number;
+    let h: number;
+    if (vr.width / vr.height >= aspect) {
+      h = vr.height;
+      w = h * aspect;
+    } else {
+      w = vr.width;
+      h = w / aspect;
+    }
+    return { x: (vr.width - w) / 2, y: (vr.height - h) / 2, w, h };
+  });
 }
 
 

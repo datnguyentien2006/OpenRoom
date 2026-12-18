@@ -28,15 +28,15 @@ pub mod scene;
 pub mod simplify;
 pub mod snapshot;
 
-pub use content::{ContentRect, fit_contain};
+pub use content::{ContentRect, MonitorRect, fit_contain};
 pub use export::{
     EXPORT_HEIGHT, EXPORT_WIDTH, encode_png, render_page, render_page_png, write_page_png_atomic,
     write_png_atomic,
 };
 pub use hit_test::hit;
 pub use scene::{
-    BoardState, CanvasObject, CanvasScene, LASER_TTL_MS, LIVE_STROKE_TTL_MS, LaserTrail,
-    LiveStroke, ObjectEraseRequest, Page,
+    AUTHOR_TAG_TTL_MS, AuthorTagState, BoardState, CanvasObject, CanvasScene, LASER_TTL_MS,
+    LIVE_STROKE_TTL_MS, LaserTrail, LiveStroke, ObjectEraseRequest, OverlayProjection, Page,
 };
 pub use simplify::{StrokeFilter, rdp, simplify_commit};
 pub use snapshot::{SnapshotAssembler, SnapshotError};

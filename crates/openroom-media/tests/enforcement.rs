@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use openroom_media::{Config, MediaHandle, Role, VideoKind};
 use openroom_proto::canvas::{
     BoardAction, CanvasMsg, CanvasObjectData, CanvasScope, ClearMode, NormPoint, StrokeStyle,
-    ToolKind, encode_board_clear, encode_board_control, encode_laser_move, encode_object_commit,
-    encode_object_commit_broadcast, encode_object_erase, encode_resync_request,
+    ToolKind, encode_annotation_control, encode_board_clear, encode_board_control,
+    encode_laser_move, encode_object_commit, encode_object_commit_broadcast, encode_object_erase,
+    encode_resync_request,
 };
 use openroom_proto::datachannel::{
     DataChannelKind, DataChannelMsg, ReactionKind, encode_reaction_send, sender_id_for_participant,
@@ -3135,4 +3136,865 @@ async fn whiteboard_twelve_peer_storm_rate_limited() {
         peers.iter().all(|p| p.connected),
         "the storm took a session down"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Screen-annotation tests: the SFU-stamped annotation layer over the same
+// real loopback peers as the whiteboard tests above. The share is started by
+// the screen gate (`set_screen_sharing`), not by a board control, and the
+// "presenter" is the peer the room authorized for the screen -- the SFU has
+// no host notion of its own (`crate::annotation`).
+// ---------------------------------------------------------------------------
+
+/// The wire scope of an annotation op on share `session`.
+fn ann_scope(session: u32) -> CanvasScope {
+    CanvasScope::ScreenAnnotation {
+        share_session: session,
+    }
+}
+
+/// Every `AnnotationStateBroadcast` this peer received on `or-rel`, as
+/// `(active, share_session, presenter_id, allow_viewers_annotate, revision)`.
+fn ann_states(peer: &Peer) -> Vec<(bool, u32, u64, bool, u64)> {
+    canvas_msgs(peer, "or-rel")
+        .into_iter()
+        .filter_map(|m| match m {
+            CanvasMsg::AnnotationStateBroadcast {
+                active,
+                share_session,
+                presenter_id,
+                allow_viewers_annotate,
+                revision,
+            } => Some((
+                active,
+                share_session,
+                presenter_id,
+                allow_viewers_annotate,
+                revision,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every `AnnotationControl` this peer received on `or-rel`, as its allow flag.
+fn ann_controls(peer: &Peer) -> Vec<bool> {
+    canvas_msgs(peer, "or-rel")
+        .into_iter()
+        .filter_map(|m| match m {
+            CanvasMsg::AnnotationControl {
+                allow_viewers_annotate,
+            } => Some(allow_viewers_annotate),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Annotation-scoped `ObjectCommitBroadcast`s this peer received, as
+/// `(author, local_seq, z_order, revision)`.
+fn ann_commits(peer: &Peer) -> Vec<(u64, u32, u64, u64)> {
+    canvas_msgs(peer, "or-rel")
+        .into_iter()
+        .filter_map(|m| match m {
+            CanvasMsg::ObjectCommitBroadcast {
+                scope: CanvasScope::ScreenAnnotation { .. },
+                author,
+                local_seq,
+                z_order,
+                revision,
+                ..
+            } => Some((author, local_seq, z_order, revision)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Annotation-scoped `ObjectEraseBroadcast`s this peer received, as
+/// `(target_author, target_seq)`.
+fn ann_erases(peer: &Peer) -> Vec<(u64, u32)> {
+    canvas_msgs(peer, "or-rel")
+        .into_iter()
+        .filter_map(|m| match m {
+            CanvasMsg::ObjectEraseBroadcast {
+                scope: CanvasScope::ScreenAnnotation { .. },
+                target_author,
+                target_seq,
+                ..
+            } => Some((target_author, target_seq)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Annotation-scoped `BoardClearBroadcast`s this peer received, as
+/// `(clear_mode, actor_id, revision)`.
+fn ann_clears(peer: &Peer) -> Vec<(ClearMode, u64, u64)> {
+    canvas_msgs(peer, "or-rel")
+        .into_iter()
+        .filter_map(|m| match m {
+            CanvasMsg::BoardClearBroadcast {
+                scope: CanvasScope::ScreenAnnotation { .. },
+                clear_mode,
+                actor_id,
+                revision,
+            } => Some((clear_mode, actor_id, revision)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `LaserBroadcast`s this peer received on `or-rt`, as
+/// `(scope, sender_id, x, y)`.
+fn laser_broadcasts(peer: &Peer) -> Vec<(CanvasScope, u64, u16, u16)> {
+    canvas_msgs(peer, "or-rt")
+        .into_iter()
+        .filter_map(|m| match m {
+            CanvasMsg::LaserBroadcast {
+                scope,
+                sender_id,
+                x,
+                y,
+                ..
+            } => Some((scope, sender_id, x, y)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Reassemble a peer's snapshot chunks grouped by `snapshot_id` and parse the
+/// u16 length-prefixed frames, returning the newest complete stream with its
+/// id. `snapshot_frames` groups by chunk index only, which is enough when one
+/// stream is in flight; annotation tests can see several (the join snapshot
+/// and an explicit resync), and chunks from different streams share indices,
+/// so this helper keeps each stream whole instead of merging them.
+fn snapshot_frames_by_id(peer: &Peer) -> Option<(u32, Vec<CanvasMsg>)> {
+    type SnapshotGroups = Vec<(u32, Vec<(u16, u16, Vec<u8>)>)>;
+    let mut groups: SnapshotGroups = Vec::new();
+    for m in canvas_msgs(peer, "or-rel") {
+        if let CanvasMsg::BoardSnapshotChunk {
+            snapshot_id,
+            chunk_idx,
+            total_chunks,
+            payload,
+            ..
+        } = m
+        {
+            match groups.iter_mut().find(|(id, _)| *id == snapshot_id) {
+                Some((_, chunks)) => chunks.push((chunk_idx, total_chunks, payload)),
+                None => groups.push((snapshot_id, vec![(chunk_idx, total_chunks, payload)])),
+            }
+        }
+    }
+    groups.sort_by_key(|(id, _)| *id);
+    for (id, mut chunks) in groups.into_iter().rev() {
+        chunks.sort_by_key(|c| c.0);
+        let total = usize::from(chunks[0].1);
+        if chunks.len() < total {
+            continue;
+        }
+        if chunks
+            .iter()
+            .enumerate()
+            .take(total)
+            .any(|(want, (idx, _, _))| usize::from(*idx) != want)
+        {
+            continue;
+        }
+        let stream: Vec<u8> = chunks.iter().flat_map(|c| c.2.iter().copied()).collect();
+        let mut frames = Vec::new();
+        let mut pos = 0usize;
+        let mut complete = true;
+        while pos < stream.len() {
+            if pos + 2 > stream.len() {
+                complete = false;
+                break;
+            }
+            let len = usize::from(u16::from_le_bytes([stream[pos], stream[pos + 1]]));
+            pos += 2;
+            if pos + len > stream.len() {
+                complete = false;
+                break;
+            }
+            match openroom_proto::canvas::decode(DataChannelKind::Reliable, &stream[pos..pos + len])
+            {
+                Ok(frame) => frames.push(frame),
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            }
+            pos += len;
+        }
+        if complete {
+            return Some((id, frames));
+        }
+    }
+    None
+}
+
+/// The share lifecycle: authorizing the screen mints session 1 and broadcasts
+/// it, stopping ends it (inactive, session 0), restarting mints session 2
+/// (never reusing 1), and an op still tagged session 1 after the restart is a
+/// stale-session drop: counted, mutating nothing, broadcasting nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn annotation_session_lifecycle_and_stale_session_rejected() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "ann-lifecycle-room";
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "ann-a", ROOM, &[DataChannelKind::Reliable]).await,
+        connect_dc_retrying(&handle, "ann-b", ROOM, &[DataChannelKind::Reliable]).await,
+    ];
+    wait_dc_open(&mut peers, &["or-rel"], Duration::from_secs(20));
+    let a_id = sender_id_for_participant("ann-a");
+
+    // Authorizing the screen mints the room's first annotation share and
+    // broadcasts it to every peer in the room (the presenter included).
+    handle.set_screen_sharing("ann-a", true);
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter().all(|p| {
+                ann_states(p)
+                    .iter()
+                    .any(|(active, session, presenter, allow, _)| {
+                        *active && *session == 1 && *presenter == a_id && !*allow
+                    })
+            })
+        }),
+        "both peers must see share session 1 start: a={:?} b={:?}",
+        ann_states(&peers[0]),
+        ann_states(&peers[1])
+    );
+
+    // Stopping the share ends it: inactive, session 0.
+    handle.set_screen_sharing("ann-a", false);
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter().all(|p| {
+                ann_states(p)
+                    .iter()
+                    .any(|(active, session, ..)| !*active && *session == 0)
+            })
+        }),
+        "the stop was not broadcast: a={:?} b={:?}",
+        ann_states(&peers[0]),
+        ann_states(&peers[1])
+    );
+
+    // A restart mints session 2: the last session is never reused, so a stale
+    // client op naming 1 can be told apart from the live share.
+    handle.set_screen_sharing("ann-a", true);
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter().all(|p| {
+                ann_states(p)
+                    .iter()
+                    .any(|(active, session, ..)| *active && *session == 2)
+            })
+        }),
+        "the restart did not mint session 2: a={:?} b={:?}",
+        ann_states(&peers[0]),
+        ann_states(&peers[1])
+    );
+
+    // A commit still tagged with session 1 mutates nothing: counted as a
+    // stale-session drop, and no broadcast reaches anyone.
+    let commits_before: Vec<usize> = peers.iter().map(|p| ann_commits(p).len()).collect();
+    assert!(
+        peers[1].send_dc(
+            "or-rel",
+            &encode_object_commit(ann_scope(1), 1, &wb_rect(70))
+        ),
+        "the stale commit could not be written"
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.ann_stale_session_dropped >= 1
+        }),
+        "the stale-session commit was not counted: ann_stale_session_dropped={}",
+        handle.stats().ann_stale_session_dropped
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(300));
+    for (i, p) in peers.iter().enumerate() {
+        assert_eq!(
+            ann_commits(p).len(),
+            commits_before[i],
+            "a stale-session commit broadcast to {}: {:?}",
+            p.label,
+            p.received_dcs
+        );
+    }
+}
+
+/// The viewer permission matrix end to end: viewer annotation is off by
+/// default (a viewer commit is refused and counted, silently), the presenter's
+/// `AnnotationControl` grant turns it on (the viewer's commit then fans out
+/// stamped with the viewer's SFU-derived id), a viewer still cannot erase the
+/// presenter's object or clear the layer, its own object is its to erase, and
+/// the presenter's `ClearViewers` removes exactly the viewer's objects --
+/// proved by a resync snapshot, then by the z-order/revision of a fresh commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn annotation_viewer_permissions_default_off_then_on_and_clear_viewers() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "ann-perm-room";
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "ann-p", ROOM, &[DataChannelKind::Reliable]).await,
+        connect_dc_retrying(&handle, "ann-v", ROOM, &[DataChannelKind::Reliable]).await,
+    ];
+    wait_dc_open(&mut peers, &["or-rel"], Duration::from_secs(20));
+    let p_id = sender_id_for_participant("ann-p");
+    let v_id = sender_id_for_participant("ann-v");
+
+    handle.set_screen_sharing("ann-p", true);
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ann_states(&ps[0])
+                .iter()
+                .any(|(active, session, ..)| *active && *session == 1)
+        }),
+        "the share did not start: {:?}",
+        ann_states(&peers[0])
+    );
+
+    // The presenter draws while the layer is view-only for everyone else.
+    assert!(
+        peers[0].send_dc(
+            "or-rel",
+            &encode_object_commit(ann_scope(1), 1, &wb_rect(10))
+        ),
+        "the presenter could not commit"
+    );
+    assert!(pump_until(&mut peers, Duration::from_secs(10), |ps| {
+        ann_commits(&ps[0])
+            .iter()
+            .any(|(author, seq, ..)| *author == p_id && *seq == 1)
+    }));
+
+    // The viewer's commit while allow is off is refused: counted, and no
+    // broadcast reaches anyone (the presenter least of all).
+    assert!(
+        peers[1].send_dc(
+            "or-rel",
+            &encode_object_commit(ann_scope(1), 10, &wb_rect(20))
+        ),
+        "the viewer could not write its commit"
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.ann_permission_denied >= 1
+        }),
+        "the refused viewer commit was not counted: ann_permission_denied={}",
+        handle.stats().ann_permission_denied
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(300));
+    for p in &peers {
+        assert!(
+            ann_commits(p).iter().all(|(author, ..)| *author != v_id),
+            "a refused viewer commit broadcast to {}: {:?}",
+            p.label,
+            p.received_dcs
+        );
+    }
+
+    // The presenter grants viewer annotation; the grant broadcasts.
+    assert!(
+        peers[0].send_dc("or-rel", &encode_annotation_control(true)),
+        "the presenter could not send AnnotationControl"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter()
+                .all(|p| ann_controls(p).iter().any(|allow| *allow))
+        }),
+        "the allow grant did not broadcast: p={:?} v={:?}",
+        ann_controls(&peers[0]),
+        ann_controls(&peers[1])
+    );
+
+    // The same viewer commit now fans out, stamped with the viewer's id.
+    assert!(
+        peers[1].send_dc(
+            "or-rel",
+            &encode_object_commit(ann_scope(1), 11, &wb_text())
+        ),
+        "the viewer could not write its allowed commit"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ann_commits(&ps[0])
+                .iter()
+                .any(|(author, seq, ..)| *author == v_id && *seq == 11)
+        }),
+        "the allowed viewer commit never fanned out stamped as the viewer: {:?}",
+        peers[0].received_dcs
+    );
+
+    // Still not a manager: the presenter's object is not the viewer's to erase.
+    let denied = handle.stats().ann_permission_denied;
+    assert!(
+        peers[1].send_dc("or-rel", &encode_object_erase(ann_scope(1), p_id, 1)),
+        "the viewer could not write the erase"
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.ann_permission_denied > denied
+        }),
+        "the refused viewer erase was not counted: ann_permission_denied={}",
+        handle.stats().ann_permission_denied
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(300));
+    assert!(
+        ann_erases(&peers[0]).is_empty(),
+        "a refused viewer erase broadcast: {:?}",
+        peers[0].received_dcs
+    );
+
+    // Its own object is.
+    assert!(
+        peers[1].send_dc("or-rel", &encode_object_erase(ann_scope(1), v_id, 11)),
+        "the viewer could not erase its own object"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ann_erases(&ps[0])
+                .iter()
+                .any(|(author, seq)| *author == v_id && *seq == 11)
+        }),
+        "the viewer's own erase did not broadcast: {:?}",
+        peers[0].received_dcs
+    );
+
+    // One more viewer object, so the presenter's ClearViewers has something
+    // to remove.
+    assert!(
+        peers[1].send_dc(
+            "or-rel",
+            &encode_object_commit(ann_scope(1), 12, &wb_rect(30))
+        ),
+        "the viewer could not write its second object"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ann_commits(&ps[0])
+                .iter()
+                .any(|(author, seq, ..)| *author == v_id && *seq == 12)
+        }),
+        "the viewer's second object did not broadcast"
+    );
+    let (v2_z, v2_rev) = ann_commits(&peers[0])
+        .iter()
+        .find(|(author, seq, ..)| *author == v_id && *seq == 12)
+        .map(|(_, _, z, r)| (*z, *r))
+        .expect("the viewer's second commit is missing");
+
+    // ClearViewers is presenter-only even while allow is on.
+    let denied = handle.stats().ann_permission_denied;
+    assert!(
+        peers[1].send_dc(
+            "or-rel",
+            &encode_board_clear(ann_scope(1), ClearMode::ClearViewers)
+        ),
+        "the viewer could not write the clear"
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.ann_permission_denied > denied
+        }),
+        "the refused viewer clear was not counted: ann_permission_denied={}",
+        handle.stats().ann_permission_denied
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(300));
+    assert!(
+        ann_clears(&peers[0]).is_empty(),
+        "a refused viewer clear broadcast: {:?}",
+        peers[0].received_dcs
+    );
+
+    // The presenter's ClearViewers removes the viewer's objects and keeps its
+    // own, verified against the authoritative snapshot.
+    assert!(
+        peers[0].send_dc(
+            "or-rel",
+            &encode_board_clear(ann_scope(1), ClearMode::ClearViewers)
+        ),
+        "the presenter could not clear the viewers"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ann_clears(&ps[0])
+                .iter()
+                .any(|(mode, actor, _)| *mode == ClearMode::ClearViewers && *actor == p_id)
+        }),
+        "the presenter's ClearViewers did not broadcast: {:?}",
+        peers[0].received_dcs
+    );
+    assert!(
+        peers[1].send_dc("or-rel", &encode_resync_request(2)),
+        "the viewer could not ask for a resync"
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && snapshot_frames_by_id(&peers[1]).is_none() {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+    }
+    let (_, frames) = snapshot_frames_by_id(&peers[1]).expect("the resync snapshot never arrived");
+    let snapshot_authors: Vec<u64> = frames
+        .iter()
+        .filter_map(|m| match m {
+            CanvasMsg::ObjectCommitBroadcast { author, .. } => Some(*author),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        snapshot_authors,
+        vec![p_id],
+        "ClearViewers must leave exactly the presenter's object: {frames:?}"
+    );
+    assert!(
+        matches!(
+            frames.first(),
+            Some(CanvasMsg::AnnotationStateBroadcast {
+                active,
+                allow_viewers_annotate,
+                ..
+            }) if *active && *allow_viewers_annotate
+        ),
+        "the snapshot state frame is wrong: {frames:?}"
+    );
+
+    // And a fresh commit continues the z-order and revision: ClearViewers
+    // rebuilt the index, it did not reset the layer's history.
+    assert!(
+        peers[0].send_dc(
+            "or-rel",
+            &encode_object_commit(ann_scope(1), 2, &wb_rect(40))
+        ),
+        "the presenter could not write the post-clear commit"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ann_commits(&ps[1])
+                .iter()
+                .any(|(author, seq, ..)| *author == p_id && *seq == 2)
+        }),
+        "the post-clear commit did not broadcast"
+    );
+    let (p2_z, p2_rev) = ann_commits(&peers[1])
+        .iter()
+        .find(|(author, seq, ..)| *author == p_id && *seq == 2)
+        .map(|(_, _, z, r)| (*z, *r))
+        .expect("the post-clear commit is missing");
+    assert_eq!(
+        p2_z,
+        v2_z + 1,
+        "ClearViewers reset the z-order counter ({v2_z} -> {p2_z})"
+    );
+    assert!(
+        p2_rev > v2_rev,
+        "ClearViewers reset the revision ({v2_rev} -> {p2_rev})"
+    );
+    assert!(peers.iter().all(|p| p.connected));
+}
+
+/// Late-joiner sync: the presenter draws two objects on the share, a third
+/// peer joins afterwards, and the SFU hands it the standalone state broadcast
+/// plus a snapshot chunk stream that reconstructs the same objects and
+/// revision. An explicit domain-2 resync re-sends the identical layer under a
+/// newer snapshot id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn annotation_late_joiner_snapshot_sync() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "ann-snapshot-room";
+    let both = [DataChannelKind::Realtime, DataChannelKind::Reliable];
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "ann-p", ROOM, &both).await,
+        connect_dc_retrying(&handle, "ann-f", ROOM, &both).await,
+    ];
+    wait_dc_open(&mut peers, &["or-rt", "or-rel"], Duration::from_secs(20));
+    let p_id = sender_id_for_participant("ann-p");
+
+    handle.set_screen_sharing("ann-p", true);
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter().all(|p| {
+                ann_states(p)
+                    .iter()
+                    .any(|(active, session, ..)| *active && *session == 1)
+            })
+        }),
+        "the share did not start: {:?}",
+        ann_states(&peers[0])
+    );
+
+    // Two objects on the layer, drawn by the presenter; the seated follower
+    // receives them live.
+    let objects: [(CanvasObjectData, u32); 2] = [(wb_rect(10), 1), (wb_pen(), 2)];
+    for (i, (data, seq)) in objects.iter().enumerate() {
+        assert!(
+            peers[0].send_dc("or-rel", &encode_object_commit(ann_scope(1), *seq, data)),
+            "the presenter could not commit object {i}"
+        );
+        let want = i + 1;
+        assert!(
+            pump_until(&mut peers, Duration::from_secs(10), |ps| {
+                ann_commits(&ps[1]).len() >= want
+            }),
+            "the follower did not receive live commit {i}: {:?}",
+            ann_commits(&peers[1])
+        );
+    }
+
+    // Third peer joins after the layer exists. Opening its reliable channel
+    // is the join trigger: the SFU sends the standalone state broadcast plus
+    // the framed snapshot stream (state first, then every object in z-order).
+    let mut late = vec![connect_dc_retrying(&handle, "ann-l", ROOM, &both).await];
+    wait_dc_open(&mut late, &["or-rt", "or-rel"], Duration::from_secs(20));
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until && snapshot_frames_by_id(&late[0]).is_none() {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        let _ = late[0].pump();
+    }
+    let (join_snapshot_id, frames) = snapshot_frames_by_id(&late[0])
+        .expect("the late joiner never got a complete annotation snapshot");
+    assert!(
+        ann_states(&late[0])
+            .iter()
+            .any(|(active, session, presenter, allow, _)| {
+                *active && *session == 1 && *presenter == p_id && !*allow
+            }),
+        "the late joiner missed the standalone state broadcast: {:?}",
+        ann_states(&late[0])
+    );
+    let revision = match frames.last() {
+        Some(CanvasMsg::ObjectCommitBroadcast { revision, .. }) => *revision,
+        other => panic!("the snapshot ends with {other:?}"),
+    };
+    assert_eq!(
+        frames[0],
+        CanvasMsg::AnnotationStateBroadcast {
+            active: true,
+            share_session: 1,
+            presenter_id: p_id,
+            allow_viewers_annotate: false,
+            revision,
+        },
+        "the snapshot must start with the layer state"
+    );
+    assert_eq!(
+        frames.len(),
+        1 + objects.len(),
+        "snapshot frames: {frames:?}"
+    );
+    for (i, (frame, (data, seq))) in frames[1..].iter().zip(objects.iter()).enumerate() {
+        match frame {
+            CanvasMsg::ObjectCommitBroadcast {
+                scope,
+                author,
+                local_seq,
+                z_order,
+                data: d,
+                ..
+            } => {
+                assert_eq!(*scope, ann_scope(1));
+                assert_eq!(*author, p_id);
+                assert_eq!(*local_seq, *seq);
+                assert_eq!(*z_order, i as u64, "the snapshot must replay in z-order");
+                assert_eq!(d, data);
+            }
+            other => panic!("a snapshot frame is not a commit broadcast: {other:?}"),
+        }
+    }
+
+    // An explicit domain-2 resync re-sends the same layer: a newer snapshot
+    // id, exactly the same frames.
+    assert!(
+        late[0].send_dc("or-rel", &encode_resync_request(2)),
+        "the late joiner could not ask for a resync"
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some((id, _)) = snapshot_frames_by_id(&late[0])
+            && id > join_snapshot_id
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "the resync snapshot never arrived");
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        let _ = late[0].pump();
+    }
+    let (resync_id, resync_frames) =
+        snapshot_frames_by_id(&late[0]).expect("the resync snapshot vanished");
+    assert!(
+        resync_id > join_snapshot_id,
+        "the resync reused snapshot id {resync_id}"
+    );
+    assert_eq!(
+        resync_frames, frames,
+        "the resync re-sent a different layer than the join snapshot"
+    );
+}
+
+/// Laser relay accounting for both canvas scopes. A viewer's laser while
+/// annotation is off is refused (counted as a permission denial, nothing
+/// relayed); after the presenter's grant it relays as a `LaserBroadcast`
+/// stamped with the viewer's id and `canvas_laser_relayed` grows. A
+/// whiteboard-scope laser grows the same counter: `note_laser_relayed` runs
+/// once per accepted move after the fan-out (sfu.rs), so the counter counts
+/// relayed messages, not deliveries, and `> before` holds for any fan-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn annotation_laser_relay_counted() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "ann-laser-room";
+    let both = [DataChannelKind::Realtime, DataChannelKind::Reliable];
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "ann-p", ROOM, &both).await,
+        connect_dc_retrying(&handle, "ann-v", ROOM, &both).await,
+    ];
+    wait_dc_open(&mut peers, &["or-rt", "or-rel"], Duration::from_secs(20));
+    let v_id = sender_id_for_participant("ann-v");
+
+    handle.set_screen_sharing("ann-p", true);
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ann_states(&ps[0])
+                .iter()
+                .any(|(active, session, ..)| *active && *session == 1)
+        }),
+        "the share did not start: {:?}",
+        ann_states(&peers[0])
+    );
+
+    // A viewer laser while viewer annotation is off is refused: counted as a
+    // permission denial, never relayed.
+    let relayed_before = handle.stats().canvas_laser_relayed;
+    assert!(
+        peers[1].send_dc("or-rt", &encode_laser_move(ann_scope(1), 11, 22)),
+        "the viewer could not write its laser"
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.ann_permission_denied >= 1
+        }),
+        "the refused viewer laser was not counted: ann_permission_denied={}",
+        handle.stats().ann_permission_denied
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(300));
+    assert_eq!(
+        handle.stats().canvas_laser_relayed,
+        relayed_before,
+        "a refused viewer laser was relayed and counted"
+    );
+    for p in &peers {
+        assert!(
+            laser_broadcasts(p).is_empty(),
+            "a refused viewer laser reached {}: {:?}",
+            p.label,
+            p.received_dcs
+        );
+    }
+
+    // The presenter grants annotation: the same laser now relays, stamped
+    // with the viewer's SFU-derived id, to every peer (sender included).
+    assert!(
+        peers[0].send_dc("or-rel", &encode_annotation_control(true)),
+        "the presenter could not grant annotation"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter()
+                .all(|p| ann_controls(p).iter().any(|allow| *allow))
+        }),
+        "the grant did not broadcast"
+    );
+    let relayed_before = handle.stats().canvas_laser_relayed;
+    assert!(
+        peers[1].send_dc("or-rt", &encode_laser_move(ann_scope(1), 33, 44)),
+        "the viewer could not write its allowed laser"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter().all(|p| {
+                laser_broadcasts(p).iter().any(|(scope, sender, x, y)| {
+                    *scope == ann_scope(1) && *sender == v_id && *x == 33 && *y == 44
+                })
+            })
+        }),
+        "the allowed viewer laser did not relay: p={:?} v={:?}",
+        laser_broadcasts(&peers[0]),
+        laser_broadcasts(&peers[1])
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.canvas_laser_relayed > relayed_before
+        }),
+        "the relayed annotation laser was not counted: canvas_laser_relayed={}",
+        handle.stats().canvas_laser_relayed
+    );
+
+    // The counter covers the whiteboard scope too: with a board open, a
+    // whiteboard laser relays and the same counter grows. A board cannot
+    // open while the screen share is active (the stage arbiter refuses it),
+    // so revoke the share first and wait for the stop broadcast before
+    // opening.
+    handle.set_screen_sharing("ann-p", false);
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ann_states(&ps[0])
+                .iter()
+                .any(|(active, session, ..)| !*active && *session == 0)
+        }),
+        "the share did not stop: {:?}",
+        ann_states(&peers[0])
+    );
+    assert!(
+        peers[0].send_dc("or-rel", &encode_board_control(BoardAction::Open)),
+        "the presenter could not open a board"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            count_state(&ps[1], true) >= 1
+        }),
+        "the board did not open: {:?}",
+        peers[1].received_dcs
+    );
+    let relayed_before_wb = handle.stats().canvas_laser_relayed;
+    assert!(
+        peers[1].send_dc("or-rt", &encode_laser_move(wb_scope(0), 55, 66)),
+        "the viewer could not write a whiteboard laser"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            laser_broadcasts(&ps[0])
+                .iter()
+                .any(|(scope, sender, x, y)| {
+                    *scope == wb_scope(0) && *sender == v_id && *x == 55 && *y == 66
+                })
+        }),
+        "the whiteboard laser did not relay: {:?}",
+        laser_broadcasts(&peers[0])
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.canvas_laser_relayed > relayed_before_wb
+        }),
+        "the whiteboard laser was not counted: canvas_laser_relayed={}",
+        handle.stats().canvas_laser_relayed
+    );
+    assert!(peers.iter().all(|p| p.connected));
 }

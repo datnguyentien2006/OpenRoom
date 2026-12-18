@@ -9,6 +9,7 @@
 //! boundaries of ADR-0010 are where this crate grows in Phase 2, not a
 //! rewrite.
 
+pub mod annotation;
 pub mod sfu;
 mod trace;
 pub mod whiteboard;

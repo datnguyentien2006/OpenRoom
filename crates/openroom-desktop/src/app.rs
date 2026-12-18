@@ -46,15 +46,22 @@ use crate::media;
 use crate::net;
 use crate::net_quality::NetQuality;
 use crate::probe::{Probe, Screen as ProbeScreen};
+use crate::screen_overlay_win::{
+    LaserView, LiveView, OverlayCommand, OverlayEvent, OverlayFrame, OverlayMode, PillState,
+    PointerPhase, TagView,
+};
 use crate::screens::{
     Live, Meeting, PanelTab, Prejoin, Screen, Share, meeting, prejoin, share, welcome,
 };
 use crate::settings::{HwEncodeChoice, UserSettings};
 use crate::theme;
 use crate::timer::Delay;
-use crate::whiteboard::{WbMsg, WbState, WbTextEdit, WbTool};
+use crate::whiteboard::{AnnMsg, AnnState, WbMsg, WbState, WbTextEdit, WbTool};
 use crate::{link, theme::Tokens};
-use openroom_proto::canvas::{BoardAction, CanvasMsg, CanvasScope, ClearMode, NormPoint, ObjectId};
+use openroom_client_core::canvas::{BoardState, CanvasObject, MonitorRect};
+use openroom_proto::canvas::{
+    BoardAction, CanvasMsg, CanvasObjectData, CanvasScope, ClearMode, NormPoint, ObjectId, ToolKind,
+};
 
 /// Where the client is pointed when nothing says otherwise. A dev deployment is
 /// `openroomd` on the loopback interface; `OPENROOM_SERVER` overrides it.
@@ -418,6 +425,11 @@ pub struct App {
     /// selection and pointer state (see `crate::whiteboard`). Reset with
     /// the presence on every teardown.
     pub wb: WbState,
+    /// The screen-annotation mirror: the share layer's state, the core
+    /// scene for the current share session, the presenter's Win32 overlay
+    /// and the viewer toolbar (see `crate::whiteboard`'s `AnnState`).
+    /// Reset with the presence on every teardown.
+    pub ann: AnnState,
 }
 
 impl App {
@@ -540,6 +552,7 @@ impl App {
             reaction_ticker: None,
             data_channels_ready: (false, false, false),
             wb: WbState::default(),
+            ann: AnnState::default(),
         };
 
         // The persisted settings seed the device picks the lobby and the
@@ -1260,6 +1273,9 @@ pub enum Message {
     /// One whiteboard-clock tick: prune expired live strokes/lasers and
     /// drop the whiteboard ticker when the overlay empties.
     WhiteboardTick,
+    /// A screen-annotation interaction from the viewer canvas or its
+    /// toolbar (see `crate::whiteboard::AnnMsg`).
+    Ann(AnnMsg),
     /// The chat composer's text changed.
     ChatInput(String),
     /// Send the composer's text to the room, trimming first; empty is ignored.
@@ -1385,6 +1401,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // the compliance clock, but a frame tick that lands first must
             // not leave an expired badge drawn either.
             prune_reactions(app);
+            // Keep the annotation canvas's picture aspect current as Stage
+            // frames arrive; a no-op outside an active annotation layer.
+            if app.ann.active {
+                refresh_ann_aspect(app);
+            }
         }
         Message::Presented(at) => {
             if let Some(probe) = &app.probe {
@@ -1504,6 +1525,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ReactionTick => prune_reactions(app),
         Message::Whiteboard(msg) => return on_whiteboard_msg(app, msg),
         Message::WhiteboardTick => whiteboard_tick(app),
+        Message::Ann(msg) => return on_ann_msg(app, msg),
         Message::ChatInput(value) => app.chat_input = value,
         Message::ChatSubmit => submit_chat(app),
         Message::ToggleShare => return toggle_share(app),
@@ -2113,9 +2135,15 @@ fn request_wb_resync(app: &mut App, now_ms: u64) {
 /// snapshot (the reaction ticker's gating: started on first activity,
 /// dropped at zero, so an idle board costs no tick at all).
 fn start_wb_ticker(app: &mut App) {
-    if app.wb.wb_ticker.is_none() && crate::whiteboard::wb_ticker_needed(&app.wb, reaction_now_ms())
-    {
-        tracing::debug!("whiteboard ticker started");
+    let now = reaction_now_ms();
+    let wb_needed = crate::whiteboard::wb_ticker_needed(&app.wb, now);
+    let ann_needed = crate::whiteboard::ann_ticker_needed(&app.ann, now);
+    if app.wb.wb_ticker.is_none() && (wb_needed || ann_needed) {
+        if wb_needed {
+            tracing::debug!("whiteboard ticker started");
+        } else {
+            tracing::debug!("annotation ticker started");
+        }
         app.wb.wb_ticker = Some(crate::grid::Ticker::start(LIVE_FPS));
     }
 }
@@ -2152,7 +2180,11 @@ fn whiteboard_tick_at(app: &mut App, now: u64) {
     if pruned {
         app.wb.invalidate_live();
     }
-    if !crate::whiteboard::wb_ticker_needed(&app.wb, now) && app.wb.wb_ticker.take().is_some() {
+    ann_tick_at(app, now);
+    if !crate::whiteboard::wb_ticker_needed(&app.wb, now)
+        && !crate::whiteboard::ann_ticker_needed(&app.ann, now)
+        && app.wb.wb_ticker.take().is_some()
+    {
         tracing::debug!("whiteboard ticker stopped");
     }
 }
@@ -2468,7 +2500,15 @@ fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
 /// resync before the gap is folded in.
 fn handle_canvas_msg(app: &mut App, msg: CanvasMsg) {
     ensure_wb_author(app);
+    ensure_ann_author(app);
     let now = reaction_now_ms();
+    // The presenter overlay reports on a channel, so drain it on every canvas
+    // message as well as on the tick: a pill press lands even if the ticker
+    // has not started yet.
+    poll_ann_overlay_events(app);
+    if handle_ann_canvas_msg(app, &msg, now) {
+        return;
+    }
     match msg {
         CanvasMsg::BoardStateBroadcast {
             open,
@@ -2680,6 +2720,12 @@ fn handle_canvas_msg(app: &mut App, msg: CanvasMsg) {
                 }
             }
         }
+        // The annotation layer's messages are folded by
+        // `handle_ann_canvas_msg` before this match; the arm exists for
+        // exhaustiveness (a no-op if one ever reaches here).
+        CanvasMsg::AnnotationControl { .. } | CanvasMsg::AnnotationStateBroadcast { .. } => {
+            tracing::debug!("annotation message reached the whiteboard fold; ignored");
+        }
         // The client-to-SFU verbs (and a stray resync request): this client
         // only ever receives their broadcast forms, so anything else is not
         // state to fold in.
@@ -2693,6 +2739,904 @@ fn handle_canvas_msg(app: &mut App, msg: CanvasMsg) {
             tracing::debug!("whiteboard client verb received; ignored");
         }
     }
+}
+
+// ---- screen annotation (viewer canvas + presenter overlay) ------------------
+
+/// Record this participant's FNV sender id as the annotation layer's local
+/// author. Called from every annotation entry point, so a reseat or a first
+/// broadcast before any toolbar press still attributes local commits right.
+fn ensure_ann_author(app: &mut App) {
+    if let Some(me) = app.me() {
+        let author = sender_id_for_participant(me);
+        if app.ann.local_author != author {
+            app.ann.set_local_author(author);
+        }
+    }
+}
+
+/// The display name a "who is drawing" tag shows for `author`: the roster's
+/// name, then the subscriber layout's, then this client's own meeting name,
+/// and the whiteboard's short-hex form when the id names nobody known.
+pub(crate) fn ann_author_name(app: &App, author: u64) -> String {
+    if let Some(entry) = app
+        .roster
+        .iter()
+        .find(|entry| sender_id_for_participant(&entry.participant_id) == author)
+    {
+        let name = entry.name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    if let Some(live) = app
+        .meeting
+        .as_ref()
+        .and_then(|meeting| meeting.live.as_ref())
+    {
+        if let Some(id) = live
+            .layout
+            .publishers
+            .iter()
+            .find(|id| sender_id_for_participant(id.as_str()) == author)
+            && let Some(name) = live.layout.name_for(id)
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_string();
+        }
+        if sender_id_for_participant(&live.me) == author
+            && let Some(meeting) = &app.meeting
+            && !meeting.name.trim().is_empty()
+        {
+            return meeting.name.trim().to_string();
+        }
+    }
+    format!("{:04x}", author & 0xFFFF)
+}
+
+/// The salient point of a committed object, for its author tag: the stroke
+/// head, the arrow's end, the rect's far corner, the text's origin.
+fn object_anchor(data: &CanvasObjectData) -> Option<NormPoint> {
+    match data {
+        CanvasObjectData::Freehand { points, .. } => points.last().copied(),
+        CanvasObjectData::Arrow { end, .. } => Some(*end),
+        CanvasObjectData::Rect { max, .. } => Some(*max),
+        CanvasObjectData::Text { pos, .. } => Some(*pos),
+    }
+}
+
+/// A packed `0xRRGGBBAA` colour as the `[r, g, b, a]` the overlay's frame and
+/// pill state carry.
+fn rgba_bytes(rgba: u32) -> [u8; 4] {
+    [
+        (rgba >> 24) as u8,
+        (rgba >> 16) as u8,
+        (rgba >> 8) as u8,
+        rgba as u8,
+    ]
+}
+
+/// The inverse of [`rgba_bytes`].
+fn rgba_packed(rgba: [u8; 4]) -> u32 {
+    u32::from_be_bytes(rgba)
+}
+
+/// The pill's state as the app wants it shown: the toolbar selection, the
+/// overlay mode and the broadcast allow-viewers flag.
+fn ann_pill_state(app: &App) -> PillState {
+    PillState {
+        mode: app.ann.mode,
+        tool: app.ann.tool.to_tool_kind().unwrap_or(ToolKind::Pen),
+        color_rgba: rgba_bytes(app.ann.color_rgba),
+        width_bp: app.ann.width_bp,
+        allow_viewers: app.ann.allow_viewers,
+    }
+}
+
+/// Push the current pill state to a running overlay (a no-op without one).
+fn send_ann_pill(app: &App) {
+    if let Some(overlay) = &app.ann.overlay {
+        overlay.send(OverlayCommand::PillState(ann_pill_state(app)));
+    }
+}
+
+/// Set the annotation mode (mouse passthrough vs annotate), telling a running
+/// overlay and refreshing its pill. The overlay itself already switched when
+/// the press came from its pill; `set_mode` is idempotent there.
+fn set_ann_mode(app: &mut App, mode: OverlayMode) {
+    app.ann.mode = mode;
+    if let Some(overlay) = &app.ann.overlay {
+        overlay.send(OverlayCommand::SetMode(mode));
+    }
+    send_ann_pill(app);
+}
+
+/// Rebuild the presenter overlay's drawing frame from the annotation scene's
+/// overlay projection and push it. A no-op for a viewer (no overlay).
+///
+/// Tag names resolve through the roster ([`ann_author_name`]); the frame
+/// animates while any live stroke, laser trail or author tag is active, which
+/// is exactly what keeps the overlay's own 16 ms timer alive.
+fn sync_presenter_overlay(app: &App) {
+    let Some(overlay) = &app.ann.overlay else {
+        return;
+    };
+    overlay.send(OverlayCommand::Frame(presenter_overlay_frame(app)));
+}
+
+/// The overlay frame the annotation scene projects right now: committed
+/// objects in z-order, live strokes, laser trails, author tags (named through
+/// the roster), and whether anything still animates. Pure over the model, so a
+/// test can pin the projection without a window.
+fn presenter_overlay_frame(app: &App) -> OverlayFrame {
+    let now = reaction_now_ms();
+    let projection = app.ann.scene.overlay_objects(now);
+    OverlayFrame {
+        objects: projection.objects,
+        live: projection
+            .live_strokes
+            .into_iter()
+            .map(|stroke| LiveView {
+                tool: stroke.tool,
+                color_rgba: rgba_bytes(stroke.style.color_rgba),
+                width_bp: stroke.style.width_bp,
+                points: stroke.points,
+            })
+            .collect(),
+        lasers: projection
+            .lasers
+            .into_iter()
+            .map(|trail| LaserView {
+                points: trail.points,
+            })
+            .collect(),
+        tags: projection
+            .author_tags
+            .into_iter()
+            .map(|(author, at)| TagView {
+                name: ann_author_name(app, author),
+                at,
+            })
+            .collect(),
+        animate: app.ann.scene.has_live_strokes(now)
+            || app.ann.scene.has_active_lasers(now)
+            || app.ann.scene.has_active_author_tags(now),
+    }
+}
+
+/// Start the presenter overlay on the monitor the current share target
+/// covers. Called for a fresh share session of this client's own share only;
+/// a failed start is logged and the in-window views still mirror the layer.
+fn start_ann_overlay(app: &mut App) {
+    // Only a live meeting can carry a share: without one there is nothing to
+    // annotate, so no overlay is created. (This also keeps unit tests, which
+    // build the model with no media thread, from opening real windows.)
+    if app
+        .meeting
+        .as_ref()
+        .and_then(|meeting| meeting.live.as_ref())
+        .is_none()
+    {
+        return;
+    }
+    let rect = annotation_monitor_rect(&app.share_target);
+    let (tx, rx) = std::sync::mpsc::channel();
+    match crate::screen_overlay_win::start(rect, tx) {
+        Some(handle) => {
+            app.ann.overlay = Some(handle);
+            app.ann.overlay_events = rx;
+            app.ann.mode = OverlayMode::Mouse;
+            tracing::info!(monitor = ?rect, "presenter annotation overlay started");
+        }
+        None => {
+            app.ann.overlay_events = rx;
+            tracing::warn!(
+                monitor = ?rect,
+                "presenter annotation overlay unavailable; the in-window view still mirrors the layer"
+            );
+        }
+    }
+}
+
+/// Drain every overlay event queued so far. The receiver is disconnected when
+/// no overlay ever ran, so this is a cheap no-op for viewers.
+fn poll_ann_overlay_events(app: &mut App) {
+    while let Ok(event) = app.ann.overlay_events.try_recv() {
+        on_ann_overlay_event(app, event);
+    }
+}
+
+/// One event from the Win32 presenter overlay: pointer/stroke input, text
+/// commits, and the pill's own controls (which answer with a pill-state push
+/// and, where the room must learn, a canvas message).
+fn on_ann_overlay_event(app: &mut App, event: OverlayEvent) {
+    match event {
+        OverlayEvent::Pointer { phase, norm } => match phase {
+            PointerPhase::Down => {
+                ensure_ann_author(app);
+                if !app.ann.can_draw() {
+                    return;
+                }
+                app.ann.pointer_down = true;
+                let now = reaction_now_ms();
+                let out = crate::whiteboard::ann_pointer_pressed(&mut app.ann, norm, now);
+                send_canvas_msgs(app, &out);
+            }
+            PointerPhase::Move => {
+                let down = app.ann.pointer_down;
+                let now = reaction_now_ms();
+                let out = crate::whiteboard::ann_pointer_moved(&mut app.ann, norm, down, now);
+                send_canvas_msgs(app, &out);
+            }
+            PointerPhase::Up => {
+                app.ann.pointer_down = false;
+                let out = crate::whiteboard::ann_pointer_released(&mut app.ann, norm);
+                send_canvas_msgs(app, &out);
+            }
+        },
+        OverlayEvent::LaserAt(norm) => {
+            let now = reaction_now_ms();
+            let out = crate::whiteboard::ann_laser_at(&mut app.ann, norm, now);
+            send_canvas_msgs(app, &out);
+        }
+        OverlayEvent::TextCommit { at, text } => {
+            if let Some(msg) = crate::whiteboard::ann_commit_text(&mut app.ann, at, &text) {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        OverlayEvent::ToolSelected(kind) => {
+            app.ann.tool = WbTool::from_tool_kind(kind);
+            app.ann.text_edit = None;
+            app.ann.cancel_stroke();
+            send_ann_pill(app);
+        }
+        OverlayEvent::LaserSelected => {
+            app.ann.tool = WbTool::Laser;
+            app.ann.cancel_stroke();
+            send_ann_pill(app);
+        }
+        OverlayEvent::EraserSelected => {
+            app.ann.tool = WbTool::Eraser;
+            app.ann.cancel_stroke();
+            send_ann_pill(app);
+        }
+        OverlayEvent::ColorSelected(color) => {
+            app.ann.color_rgba = rgba_packed(color);
+            send_ann_pill(app);
+        }
+        OverlayEvent::WidthSelected(width) => {
+            app.ann.width_bp = width.clamp(15, 400);
+            send_ann_pill(app);
+        }
+        OverlayEvent::ModeToggle(mode) => {
+            // Leaving annotation mid-stroke: the release will never arrive on
+            // a click-through surface, so the preview is dropped rather than
+            // left to expire.
+            if mode == OverlayMode::Mouse && app.ann.stroke_in_progress {
+                app.ann.cancel_stroke();
+            }
+            set_ann_mode(app, mode);
+        }
+        OverlayEvent::UndoPressed => {
+            if let Some(msg) = crate::whiteboard::ann_undo(&mut app.ann) {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        OverlayEvent::RedoPressed => {
+            if let Some(msg) = crate::whiteboard::ann_redo(&mut app.ann) {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        OverlayEvent::ClearPressed(mode) => {
+            if let Some(msg) = crate::whiteboard::ann_clear(&mut app.ann, mode) {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        OverlayEvent::AllowViewersToggled(allow) => {
+            // The pill flips optimistically (the overlay already redrew it);
+            // the app's allow flag and every scene change follow the SFU's
+            // broadcast echo, exactly like the whiteboard's allow-draw.
+            send_canvas_msg(
+                app,
+                &CanvasMsg::AnnotationControl {
+                    allow_viewers_annotate: allow,
+                },
+            );
+        }
+    }
+    start_wb_ticker(app);
+    sync_presenter_overlay(app);
+}
+
+/// A viewer-canvas or viewer-toolbar interaction (see `AnnMsg`).
+fn on_ann_msg(app: &mut App, msg: AnnMsg) -> Task<Message> {
+    ensure_ann_author(app);
+    match msg {
+        AnnMsg::PointerPressed(p) => {
+            if !app.ann.can_draw() {
+                return Task::none();
+            }
+            if app.ann.tool == WbTool::Text {
+                // The inline editor opens at the click and takes focus at
+                // once, exactly like the whiteboard's text tool.
+                app.ann.text_edit = Some(crate::whiteboard::AnnTextEdit {
+                    pos: p,
+                    value: String::new(),
+                });
+                return operation::focus(meeting::ann_text_input_id());
+            }
+            let now = reaction_now_ms();
+            let out = crate::whiteboard::ann_pointer_pressed(&mut app.ann, p, now);
+            send_canvas_msgs(app, &out);
+        }
+        AnnMsg::PointerMoved(p, down) => {
+            let now = reaction_now_ms();
+            let out = crate::whiteboard::ann_pointer_moved(&mut app.ann, p, down, now);
+            send_canvas_msgs(app, &out);
+        }
+        AnnMsg::PointerReleased(p) => {
+            let out = crate::whiteboard::ann_pointer_released(&mut app.ann, p);
+            send_canvas_msgs(app, &out);
+        }
+        AnnMsg::Tool(tool) => {
+            app.ann.tool = tool;
+            if tool != WbTool::Text {
+                app.ann.text_edit = None;
+            }
+            app.ann.cancel_stroke();
+        }
+        AnnMsg::Color(rgba) => app.ann.color_rgba = rgba,
+        AnnMsg::Width(bp) => app.ann.width_bp = bp.clamp(15, 400),
+        AnnMsg::Undo => {
+            if let Some(msg) = crate::whiteboard::ann_undo(&mut app.ann) {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        AnnMsg::Redo => {
+            if let Some(msg) = crate::whiteboard::ann_redo(&mut app.ann) {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        AnnMsg::ClearMine => {
+            if let Some(msg) = crate::whiteboard::ann_clear(&mut app.ann, ClearMode::ClearMine) {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        AnnMsg::TextInput(value) => {
+            if let Some(edit) = &mut app.ann.text_edit {
+                edit.value = value;
+            }
+        }
+        AnnMsg::TextSubmit => {
+            if let Some(edit) = app.ann.text_edit.take()
+                && let Some(msg) =
+                    crate::whiteboard::ann_commit_text(&mut app.ann, edit.pos, &edit.value)
+            {
+                send_canvas_msg(app, &msg);
+            }
+        }
+        AnnMsg::TextCancel => app.ann.text_edit = None,
+    }
+    start_wb_ticker(app);
+    sync_presenter_overlay(app);
+    Task::none()
+}
+
+/// Where one annotation broadcast belongs: this session's scene, a stale
+/// annotation session (swallowed), or the whiteboard (left to its fold).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnScopeRoute {
+    Mine,
+    Stale,
+    Whiteboard,
+}
+
+fn ann_scope_route(app: &App, scope: CanvasScope) -> AnnScopeRoute {
+    match scope {
+        CanvasScope::ScreenAnnotation { share_session } => {
+            if share_session == app.ann.session {
+                AnnScopeRoute::Mine
+            } else {
+                AnnScopeRoute::Stale
+            }
+        }
+        CanvasScope::Whiteboard { .. } => AnnScopeRoute::Whiteboard,
+    }
+}
+
+/// Fold one canvas message into the annotation mirror. Returns true when the
+/// message belonged to the annotation domain (including a stale annotation
+/// session, deliberately swallowed), false when the whiteboard's fold should
+/// handle it.
+///
+/// Snapshot routing: `BoardSnapshotChunk` carries no scope, so it goes to the
+/// annotation assembler whenever the annotation layer is live (or an
+/// annotation assembly is in flight) and to the whiteboard's otherwise. That
+/// is unambiguous in a real room because a screen share and a whiteboard
+/// never coexist (the SFU's stage arbiter), and it is documented here rather
+/// than guessed per chunk. The annotation stream's first frame is an
+/// `AnnotationStateBroadcast` (`0x2D`), the whiteboard's a
+/// `BoardStateBroadcast` (`0x25`); `apply_ann_snapshot_payload` refuses any
+/// other frame, so a misrouted stream is dropped and resynced, never applied
+/// half-way.
+fn handle_ann_canvas_msg(app: &mut App, msg: &CanvasMsg, now: u64) -> bool {
+    match msg {
+        CanvasMsg::AnnotationStateBroadcast {
+            active,
+            share_session,
+            presenter_id,
+            allow_viewers_annotate,
+            revision,
+        } => {
+            apply_ann_state(
+                app,
+                *active,
+                *share_session,
+                *presenter_id,
+                *allow_viewers_annotate,
+                *revision,
+                now,
+            );
+        }
+        CanvasMsg::AnnotationControl {
+            allow_viewers_annotate,
+        } => {
+            apply_ann_control(app, *allow_viewers_annotate);
+        }
+        CanvasMsg::BoardSnapshotChunk {
+            snapshot_id,
+            revision,
+            chunk_idx,
+            total_chunks,
+            payload,
+        } => {
+            if !app.ann.active && app.ann.snapshot_started_ms.is_none() {
+                return false;
+            }
+            handle_ann_snapshot_chunk(
+                app,
+                *snapshot_id,
+                *revision,
+                *chunk_idx,
+                *total_chunks,
+                payload,
+                now,
+            );
+        }
+        CanvasMsg::LaserBroadcast {
+            scope,
+            sender_id,
+            seq,
+            x,
+            y,
+        } => match ann_scope_route(app, *scope) {
+            AnnScopeRoute::Mine => {
+                let at = NormPoint { x: *x, y: *y };
+                app.ann.scene.feed_laser(*sender_id, *seq, at, now);
+                app.ann.scene.note_remote_author(*sender_id, at, now);
+                sync_presenter_overlay(app);
+                start_wb_ticker(app);
+            }
+            AnnScopeRoute::Stale => {}
+            AnnScopeRoute::Whiteboard => return false,
+        },
+        CanvasMsg::StrokeDeltaBroadcast {
+            scope,
+            author,
+            local_seq,
+            tool,
+            style,
+            is_start,
+            points,
+        } => match ann_scope_route(app, *scope) {
+            AnnScopeRoute::Mine => {
+                app.ann
+                    .scene
+                    .feed_live_stroke(*author, *local_seq, *tool, *style, points, *is_start, now);
+                if let Some(head) = points.last() {
+                    app.ann.scene.note_remote_author(*author, *head, now);
+                }
+                sync_presenter_overlay(app);
+                start_wb_ticker(app);
+            }
+            AnnScopeRoute::Stale => {}
+            AnnScopeRoute::Whiteboard => return false,
+        },
+        CanvasMsg::ObjectCommitBroadcast {
+            scope,
+            author,
+            local_seq,
+            z_order,
+            revision,
+            data,
+        } => match ann_scope_route(app, *scope) {
+            AnnScopeRoute::Mine => {
+                let id = ObjectId {
+                    author: *author,
+                    local_seq: *local_seq,
+                };
+                if crate::whiteboard::revision_gap(app.ann.last_seen_revision, *revision) {
+                    request_ann_resync(app, now);
+                }
+                app.ann.confirm_pending_commit(id);
+                app.ann
+                    .scene
+                    .apply_commit_broadcast(id, *z_order, *revision, data.clone());
+                if let Some(anchor) = object_anchor(data) {
+                    app.ann.scene.note_remote_author(*author, anchor, now);
+                }
+                if *author == app.ann.local_author {
+                    app.ann.scene.note_local_commit(id, data.clone());
+                }
+                if *revision > app.ann.last_seen_revision {
+                    app.ann.last_seen_revision = *revision;
+                }
+                sync_presenter_overlay(app);
+            }
+            AnnScopeRoute::Stale => {}
+            AnnScopeRoute::Whiteboard => return false,
+        },
+        CanvasMsg::ObjectEraseBroadcast {
+            scope,
+            target_author,
+            target_seq,
+            revision,
+        } => match ann_scope_route(app, *scope) {
+            AnnScopeRoute::Mine => {
+                let target = ObjectId {
+                    author: *target_author,
+                    local_seq: *target_seq,
+                };
+                app.ann.confirm_pending_commit(target);
+                app.ann
+                    .scene
+                    .apply_erase_broadcast_with_revision(target, *revision);
+                if *revision > app.ann.last_seen_revision {
+                    app.ann.last_seen_revision = *revision;
+                }
+                sync_presenter_overlay(app);
+            }
+            AnnScopeRoute::Stale => {}
+            AnnScopeRoute::Whiteboard => return false,
+        },
+        CanvasMsg::BoardClearBroadcast {
+            scope,
+            clear_mode,
+            actor_id,
+            revision,
+        } => match ann_scope_route(app, *scope) {
+            AnnScopeRoute::Mine => {
+                app.ann
+                    .scene
+                    .apply_clear_with_revision(*clear_mode, *actor_id, *revision);
+                if *revision > app.ann.last_seen_revision {
+                    app.ann.last_seen_revision = *revision;
+                }
+                sync_presenter_overlay(app);
+            }
+            AnnScopeRoute::Stale => {}
+            AnnScopeRoute::Whiteboard => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Apply an `AnnotationStateBroadcast` (standalone, or the snapshot stream's
+/// first frame): the authoritative active/session/presenter/allow state.
+///
+/// An inactive broadcast forgets everything (scene, tags, overlay, canvas
+/// state). A new session starts a fresh scene in that session's scope and
+/// restarts the presenter overlay so its monitor geometry is re-resolved
+/// against the current share target. A presenter starts (or keeps) the Win32
+/// overlay; a viewer never has one. A revoke that lands mid-stroke cancels the
+/// local live stroke and says so in the viewer toolbar.
+fn apply_ann_state(
+    app: &mut App,
+    active: bool,
+    share_session: u32,
+    presenter_id: u64,
+    allow_viewers_annotate: bool,
+    revision: u64,
+    _now: u64,
+) {
+    ensure_ann_author(app);
+    if !active {
+        if app.ann.active || app.ann.overlay.is_some() || app.ann.session != 0 {
+            app.ann.reset_all();
+            tracing::debug!("screen annotation layer inactive; state reset");
+        }
+        return;
+    }
+    if app.ann.session != share_session {
+        // A new share is a new layer: nothing from the old session may leak
+        // into it, and the overlay is restarted below so its monitor rect is
+        // re-resolved for the target now being shared.
+        if let Some(overlay) = app.ann.overlay.take() {
+            overlay.send(OverlayCommand::Shutdown);
+            drop(overlay);
+        }
+        app.ann.begin_session(share_session);
+        tracing::debug!(share_session, "screen annotation session started");
+    }
+    app.ann.active = true;
+    app.ann.presenter_id = presenter_id;
+    app.ann.allow_viewers = allow_viewers_annotate;
+    app.ann
+        .scene
+        .apply_board_state(true, 0, 1, presenter_id, allow_viewers_annotate, revision);
+    if revision > app.ann.last_seen_revision {
+        app.ann.last_seen_revision = revision;
+    }
+    if !allow_viewers_annotate && !app.ann.is_presenter() {
+        if app.ann.stroke_in_progress {
+            app.ann.cancel_stroke();
+            app.ann.status = Some(K::AnnDrawingDisabled);
+            tracing::debug!("annotation drawing revoked mid-stroke; local stroke cancelled");
+        }
+        // Same reason as in `apply_ann_control`: an invisible editor must
+        // not keep the keyboard suppressed.
+        app.ann.text_edit = None;
+    }
+    if app.ann.is_presenter() {
+        refresh_ann_aspect(app);
+        if app.ann.overlay.is_none() {
+            start_ann_overlay(app);
+        }
+        send_ann_pill(app);
+    } else {
+        if app.ann.overlay.take().is_some() {
+            tracing::debug!("annotation overlay released (this client is not the presenter)");
+        }
+        app.ann.mode = OverlayMode::Mouse;
+    }
+    sync_presenter_overlay(app);
+    start_wb_ticker(app);
+}
+
+/// Apply an `AnnotationControl` broadcast: the presenter's allow-viewers flag.
+/// The flag is never set optimistically from the pill press; this broadcast is
+/// the one authority both ends agree on.
+fn apply_ann_control(app: &mut App, allow_viewers_annotate: bool) {
+    app.ann.allow_viewers = allow_viewers_annotate;
+    if !allow_viewers_annotate && !app.ann.is_presenter() {
+        if app.ann.stroke_in_progress {
+            app.ann.cancel_stroke();
+            app.ann.status = Some(K::AnnDrawingDisabled);
+        }
+        // The inline text field is no longer rendered once drawing is
+        // revoked; leaving it set would keep every keyboard shortcut
+        // suppressed behind an invisible editor.
+        app.ann.text_edit = None;
+    }
+    send_ann_pill(app);
+    sync_presenter_overlay(app);
+}
+
+/// Ask the SFU for the annotation layer's state and snapshot, rate-limited to
+/// one per [`crate::whiteboard::RESYNC_RATE_LIMIT_MS`] window.
+fn request_ann_resync(app: &mut App, now_ms: u64) {
+    if !crate::whiteboard::resync_allowed(app.ann.last_resync_ms, now_ms) {
+        return;
+    }
+    app.ann.last_resync_ms = Some(now_ms);
+    send_canvas_msg(
+        app,
+        &CanvasMsg::ResyncRequest {
+            domain: openroom_proto::canvas::RESYNC_DOMAIN_SCREEN_ANNOTATION,
+        },
+    );
+}
+
+/// One chunk of an annotation snapshot: reassemble into the ann assembler (the
+/// whiteboard's is untouched), then apply the whole stream on completion. The
+/// ticker is the deadline's clock, exactly as for the whiteboard.
+fn handle_ann_snapshot_chunk(
+    app: &mut App,
+    snapshot_id: u32,
+    revision: u64,
+    chunk_idx: u16,
+    total_chunks: u16,
+    payload: &[u8],
+    now: u64,
+) {
+    if app.ann.snapshot_started_ms.is_none() {
+        app.ann.snapshot_started_ms = Some(now);
+        start_wb_ticker(app);
+    }
+    let accepted = app
+        .ann
+        .snapshot
+        .begin(snapshot_id, revision, total_chunks)
+        .and_then(|()| app.ann.snapshot.chunk(chunk_idx, payload));
+    if let Err(error) = accepted {
+        tracing::debug!(?error, "annotation snapshot dropped; resync requested");
+        app.ann.snapshot.reset();
+        app.ann.snapshot_started_ms = None;
+        request_ann_resync(app, now);
+        return;
+    }
+    if app.ann.snapshot.is_complete()
+        && let Some(bytes) = app.ann.snapshot.assemble()
+    {
+        app.ann.snapshot_started_ms = None;
+        match apply_ann_snapshot_payload(app, &bytes, now) {
+            Ok(()) => {
+                app.ann.snapshot.reset();
+                tracing::debug!("annotation snapshot applied");
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "annotation snapshot parse failed; resync requested");
+                request_ann_resync(app, now);
+            }
+        }
+    }
+}
+
+/// Apply one assembled annotation snapshot stream: the first frame is the
+/// annotation state broadcast, every later frame an object-commit broadcast
+/// in z-order (the SFU's `AnnotationRoomState::build_snapshot_stream`). Any
+/// other frame refuses the whole stream.
+fn apply_ann_snapshot_payload(app: &mut App, payload: &[u8], now: u64) -> Result<(), String> {
+    let msgs = crate::whiteboard::parse_snapshot_stream(payload)?;
+    let mut state: Option<(bool, u32, u64, bool, u64)> = None;
+    let mut commits: Vec<(ObjectId, u64, u64, CanvasObjectData)> = Vec::new();
+    for msg in msgs {
+        match msg {
+            CanvasMsg::AnnotationStateBroadcast {
+                active,
+                share_session,
+                presenter_id,
+                allow_viewers_annotate,
+                revision,
+            } => {
+                state = Some((
+                    active,
+                    share_session,
+                    presenter_id,
+                    allow_viewers_annotate,
+                    revision,
+                ));
+            }
+            CanvasMsg::ObjectCommitBroadcast {
+                scope: CanvasScope::ScreenAnnotation { .. },
+                author,
+                local_seq,
+                z_order,
+                revision,
+                data,
+            } => commits.push((ObjectId { author, local_seq }, z_order, revision, data)),
+            other => {
+                return Err(format!(
+                    "unexpected message in annotation snapshot stream: {other:?}"
+                ));
+            }
+        }
+    }
+    let Some((active, session, presenter_id, allow, revision)) = state else {
+        return Err("annotation snapshot stream has no state frame".to_string());
+    };
+    apply_ann_state(app, active, session, presenter_id, allow, revision, now);
+    if !active {
+        // The layer is gone; its state frame already reset everything and
+        // there is nothing to install.
+        return Ok(());
+    }
+    // The stream is the whole layer, not a delta: replace the scene
+    // atomically (objects, undo/redo, live strokes, lasers and author tags),
+    // exactly as the whiteboard's snapshot does. Replaying the commits
+    // additively would keep objects cleared while this viewer was away as
+    // permanent ghosts.
+    let mut newest = revision;
+    let mut objects = Vec::with_capacity(commits.len());
+    for (id, z_order, commit_revision, data) in commits {
+        newest = newest.max(commit_revision);
+        objects.push(CanvasObject {
+            id,
+            z_order,
+            revision: commit_revision,
+            data,
+        });
+    }
+    let board = BoardState {
+        revision,
+        active_page: 0,
+        pages: vec![objects],
+    };
+    if !app.ann.scene.apply_board_snapshot(board.clone()) {
+        // A local optimistic commit pushed the scene past the snapshot's
+        // revision; a resync is authoritative anyway, so start the layer's
+        // scene fresh and install the snapshot there.
+        app.ann.begin_session(session);
+        app.ann
+            .scene
+            .apply_board_state(true, 0, 1, presenter_id, allow, revision);
+        let _ = app.ann.scene.apply_board_snapshot(board);
+    }
+    // The core replacement cleared the scene's ephemera; the optimistic
+    // commit bookkeeping is this layer's to clear.
+    app.ann.pending_commits.clear();
+    if newest > app.ann.last_seen_revision {
+        app.ann.last_seen_revision = newest;
+    }
+    sync_presenter_overlay(app);
+    Ok(())
+}
+
+/// One tick of the annotation clock: expire an incomplete snapshot and
+/// unconfirmed optimistic commits (resyncing), prune ephemera, refresh the
+/// picture aspect, and drain the overlay's event channel.
+fn ann_tick_at(app: &mut App, now: u64) {
+    if app.ann.take_expired_snapshot(now) {
+        app.ann.snapshot.reset();
+        request_ann_resync(app, now);
+        tracing::debug!("annotation snapshot incomplete past its deadline; resync requested");
+    }
+    let expired = app.ann.expired_pending_commits(now);
+    let had_expired = !expired.is_empty();
+    if had_expired {
+        for id in expired {
+            app.ann.scene.apply_erase_broadcast(id);
+            tracing::debug!(
+                author = id.author,
+                seq = id.local_seq,
+                "optimistic annotation commit unconfirmed; rolled back"
+            );
+        }
+        request_ann_resync(app, now);
+    }
+    let pruned = app.ann.scene.prune_ephemeral(now);
+    if app.ann.active {
+        refresh_ann_aspect(app);
+    }
+    poll_ann_overlay_events(app);
+    if pruned || had_expired {
+        sync_presenter_overlay(app);
+    }
+}
+
+/// Record the shared picture's aspect from the newest Stage frame, so the
+/// annotation canvas maps through the same rectangle the picture is drawn in.
+/// A no-op until a picture exists.
+fn refresh_ann_aspect(app: &mut App) {
+    let source = app.meeting.as_ref().and_then(|meeting| {
+        meeting
+            .stage_tile()
+            .or_else(|| meeting.local_stage())
+            .map(|tile| tile.source())
+    });
+    if let Some((width, height)) = source
+        && width > 0
+        && height > 0
+    {
+        app.ann.screen_aspect = width as f32 / height as f32;
+    }
+}
+
+/// Whether the annotation canvas is mounted over the Stage: the layer is live
+/// and the Stage shows the whole picture (`Contain`), so normalised annotation
+/// coordinates match the picture's rectangle. In any other fit the canvas
+/// would be drawn over a cropped or panned picture and a click would land on
+/// the wrong content, so it is not mounted at all.
+pub(crate) fn annotation_mounted(app: &App) -> bool {
+    app.ann.active
+        && app
+            .meeting
+            .as_ref()
+            .and_then(|meeting| meeting.live.as_ref())
+            .is_some_and(|live| live.fit == crate::tile::Fit::Contain)
+}
+
+/// The monitor rect of the current share target, in physical pixels, for the
+/// presenter overlay.
+///
+/// The Windows query lives in
+/// [`crate::screen_overlay_win::resolve_monitor_rect`], which justifies every
+/// unsafe call there; this wrapper keeps the app's default rect for platforms
+/// without monitor enumeration or a failed query.
+fn annotation_monitor_rect(target: &CaptureTarget) -> MonitorRect {
+    crate::screen_overlay_win::resolve_monitor_rect(target)
+        .unwrap_or_else(|| MonitorRect::new(0, 0, 1920, 1080, 1.0))
 }
 
 /// The participant whose reaction a broadcast names: the roster entry whose
@@ -2743,6 +3687,9 @@ fn clear_presence(app: &mut App) {
     app.reactions_picker_open = false;
     app.data_channels_ready = (false, false, false);
     app.wb = WbState::default();
+    // Drops a presenter overlay (its handle's Drop shuts the thread down) and
+    // forgets the annotation layer with the room it belonged to.
+    app.ann = AnnState::default();
 }
 
 /// Close the share picker and forget any tab scan still in flight for it:
@@ -3632,6 +4579,8 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             }
             app.wb
                 .set_local_author(sender_id_for_participant(&participant_id));
+            app.ann
+                .set_local_author(sender_id_for_participant(&participant_id));
         }
         media::Event::ReactionReceived {
             sender_id,
@@ -3782,6 +4731,9 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             {
                 live.layout = layout;
             }
+            if app.ann.active {
+                refresh_ann_aspect(app);
+            }
             // The Stage depends on the publisher list, not just on the presenter
             // id. Keeping the window mode consistent with it costs nothing here
             // and rules out a fullscreen grid with no toggle.
@@ -3810,6 +4762,9 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 && let Some(live) = &mut meeting.live
             {
                 live.share = share;
+            }
+            if app.ann.active {
+                refresh_ann_aspect(app);
             }
             let still_presenting = app
                 .meeting
@@ -4002,16 +4957,30 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
             operation::focus_next()
         };
     }
-    // While the whiteboard's inline text field is up it owns the keyboard:
-    // Esc cancels the edit and every other key is text (IME included),
-    // never a canvas/reaction shortcut — undo, redo, digits, F and Space
-    // all stand down until the field submits or cancels. (A focused field
-    // also consumes most keys before this subscription sees them; the
+    // While a whiteboard or annotation inline text field is up it owns the
+    // keyboard: Esc cancels the edit and every other key is text (IME
+    // included), never a canvas/reaction shortcut — undo, redo, digits, F and
+    // Space all stand down until the field submits or cancels. (A focused
+    // field also consumes most keys before this subscription sees them; the
     // guard states the intent regardless of the route.)
-    if crate::whiteboard::shortcuts_suppressed(app.wb.text_edit.is_some()) {
+    if crate::whiteboard::shortcuts_suppressed(
+        app.wb.text_edit.is_some() || app.ann.text_edit.is_some(),
+    ) {
         if key == Key::Named(Named::Escape) {
             app.wb.text_edit = None;
+            app.ann.text_edit = None;
         }
+        return Task::none();
+    }
+    // The presenter's annotation overlay owns Esc first while it is
+    // annotating: it leaves annotation mode (and tells the overlay), the same
+    // act as the pill's mode toggle. The overlay's own global Esc hotkey
+    // covers the unfocused case; this covers the focused window.
+    if key == Key::Named(Named::Escape)
+        && app.ann.overlay.is_some()
+        && app.ann.mode == OverlayMode::Annotate
+    {
+        set_ann_mode(app, OverlayMode::Mouse);
         return Task::none();
     }
     if key == Key::Named(Named::Escape) {
@@ -4712,6 +5681,7 @@ fn invitation_arg() -> Option<(String, String)> {
 pub(crate) fn test_model(screen: Screen) -> App {
     App {
         wb: crate::whiteboard::WbState::default(),
+        ann: crate::whiteboard::AnnState::default(),
         lang: Lang::Vi,
         dark: false,
         server: DEFAULT_SERVER.to_string(),
@@ -4876,6 +5846,7 @@ mod tests {
             reaction_ticker: None,
             data_channels_ready: (false, false, false),
             wb: WbState::default(),
+            ann: AnnState::default(),
         }
     }
 
@@ -9577,6 +10548,413 @@ mod tests {
         assert!(
             app.wb.last_resync_ms.is_some(),
             "the tick did not request a resync"
+        );
+    }
+
+    // ---- screen annotation --------------------------------------------------
+
+    fn ann_state_msg(
+        active: bool,
+        session: u32,
+        presenter: u64,
+        allow: bool,
+        revision: u64,
+    ) -> CanvasMsg {
+        CanvasMsg::AnnotationStateBroadcast {
+            active,
+            share_session: session,
+            presenter_id: presenter,
+            allow_viewers_annotate: allow,
+            revision,
+        }
+    }
+
+    fn ann_rect() -> CanvasObjectData {
+        CanvasObjectData::Rect {
+            style: openroom_proto::canvas::StrokeStyle {
+                color_rgba: 0xff00_00ff,
+                width_bp: 100,
+            },
+            min: NormPoint { x: 100, y: 100 },
+            max: NormPoint { x: 200, y: 200 },
+        }
+    }
+
+    fn ann_commit_msg(session: u32, author: u64, seq: u32, z: u64, revision: u64) -> CanvasMsg {
+        CanvasMsg::ObjectCommitBroadcast {
+            scope: CanvasScope::ScreenAnnotation {
+                share_session: session,
+            },
+            author,
+            local_seq: seq,
+            z_order: z,
+            revision,
+            data: ann_rect(),
+        }
+    }
+
+    #[test]
+    fn annotation_state_broadcast_activates_and_resets_on_session_change() {
+        let mut app = app_for_tests();
+        app.ann.set_local_author(11);
+        handle_canvas_msg(&mut app, ann_state_msg(true, 5, 99, false, 1));
+        assert!(app.ann.active);
+        assert_eq!(app.ann.session, 5);
+        assert_eq!(
+            app.ann.scene.scope,
+            CanvasScope::ScreenAnnotation { share_session: 5 }
+        );
+        assert!(!app.ann.allow_viewers);
+        assert!(
+            app.ann.overlay.is_none(),
+            "a viewer never runs the presenter overlay"
+        );
+
+        handle_canvas_msg(&mut app, ann_commit_msg(5, 99, 1, 1, 2));
+        let id = ObjectId {
+            author: 99,
+            local_seq: 1,
+        };
+        assert!(
+            app.ann.scene.object(id).is_some(),
+            "the annotation commit did not land"
+        );
+
+        // A new session is a fresh layer: the old session's object is gone.
+        handle_canvas_msg(&mut app, ann_state_msg(true, 6, 99, true, 3));
+        assert_eq!(app.ann.session, 6);
+        assert!(app.ann.scene.object(id).is_none());
+        assert!(app.ann.allow_viewers);
+
+        // Inactive forgets everything.
+        handle_canvas_msg(&mut app, ann_state_msg(false, 0, 0, false, 4));
+        assert!(!app.ann.active);
+        assert_eq!(app.ann.session, 0);
+        assert!(app.ann.scene.objects_in_z_order().is_empty());
+    }
+
+    #[test]
+    fn annotation_snapshot_stream_routes_to_the_ann_assembler() {
+        let mut app = app_for_tests();
+        app.ann.set_local_author(11);
+        handle_canvas_msg(&mut app, ann_state_msg(true, 12, 99, false, 1));
+        // Frame the SFU's annotation stream by hand: the state broadcast
+        // first, then one commit broadcast, each u16-LE length-prefixed.
+        let mut stream = Vec::new();
+        let frame = |stream: &mut Vec<u8>, bytes: &[u8]| {
+            stream.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            stream.extend_from_slice(bytes);
+        };
+        frame(
+            &mut stream,
+            &openroom_proto::canvas::encode_annotation_state_broadcast(true, 12, 99, false, 2),
+        );
+        frame(
+            &mut stream,
+            &openroom_proto::canvas::encode_object_commit_broadcast(
+                CanvasScope::ScreenAnnotation { share_session: 12 },
+                99,
+                5,
+                3,
+                3,
+                &ann_rect(),
+            ),
+        );
+        let split = stream.len() / 2;
+        for (chunk_idx, chunk) in [(0u16, &stream[..split]), (1u16, &stream[split..])] {
+            handle_canvas_msg(
+                &mut app,
+                CanvasMsg::BoardSnapshotChunk {
+                    snapshot_id: 1,
+                    revision: 3,
+                    chunk_idx,
+                    total_chunks: 2,
+                    payload: chunk.to_vec(),
+                },
+            );
+        }
+        assert!(
+            app.ann
+                .scene
+                .object(ObjectId {
+                    author: 99,
+                    local_seq: 5,
+                })
+                .is_some(),
+            "the annotation snapshot's commit did not land"
+        );
+        assert_eq!(
+            app.wb.snapshot.snapshot_id(),
+            None,
+            "the whiteboard assembler was touched by an annotation snapshot"
+        );
+        assert_eq!(app.ann.snapshot_started_ms, None);
+    }
+
+    #[test]
+    fn annotation_snapshot_replaces_the_scene_instead_of_adding_to_it() {
+        let mut app = app_for_tests();
+        app.ann.set_local_author(11);
+        handle_canvas_msg(&mut app, ann_state_msg(true, 12, 99, false, 1));
+        // An object that exists locally but not in the snapshot (cleared
+        // while this viewer was away): it must not survive the resync.
+        let stale = ObjectId {
+            author: 99,
+            local_seq: 1,
+        };
+        handle_canvas_msg(&mut app, ann_commit_msg(12, 99, 1, 1, 2));
+        assert!(app.ann.scene.object(stale).is_some());
+        // The snapshot: state at revision 3 plus one different object.
+        let mut stream = Vec::new();
+        let frame = |stream: &mut Vec<u8>, bytes: &[u8]| {
+            stream.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            stream.extend_from_slice(bytes);
+        };
+        frame(
+            &mut stream,
+            &openroom_proto::canvas::encode_annotation_state_broadcast(true, 12, 99, false, 3),
+        );
+        frame(
+            &mut stream,
+            &openroom_proto::canvas::encode_object_commit_broadcast(
+                CanvasScope::ScreenAnnotation { share_session: 12 },
+                99,
+                7,
+                2,
+                3,
+                &ann_rect(),
+            ),
+        );
+        apply_ann_snapshot_payload(&mut app, &stream, 100).expect("the snapshot applies");
+        assert!(
+            app.ann.scene.object(stale).is_none(),
+            "an object absent from the snapshot survived as a ghost"
+        );
+        assert!(
+            app.ann
+                .scene
+                .object(ObjectId {
+                    author: 99,
+                    local_seq: 7,
+                })
+                .is_some(),
+            "the snapshot's own object did not land"
+        );
+    }
+
+    #[test]
+    fn annotation_snapshot_replaces_a_scene_that_is_ahead_of_its_revision() {
+        let mut app = app_for_tests();
+        app.ann.set_local_author(11);
+        handle_canvas_msg(&mut app, ann_state_msg(true, 12, 99, false, 1));
+        // A local optimistic commit pushes the scene revision past the
+        // snapshot's revision (50 vs 3).
+        handle_canvas_msg(&mut app, ann_commit_msg(12, 11, 2, 2, 50));
+        let local = ObjectId {
+            author: 11,
+            local_seq: 2,
+        };
+        app.ann.pending_commits.insert(local, 0);
+        assert!(app.ann.scene.object(local).is_some());
+        assert!(app.ann.scene.revision() > 3);
+        // The resync is authoritative even though its revision is lower.
+        let mut stream = Vec::new();
+        let frame = |stream: &mut Vec<u8>, bytes: &[u8]| {
+            stream.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            stream.extend_from_slice(bytes);
+        };
+        frame(
+            &mut stream,
+            &openroom_proto::canvas::encode_annotation_state_broadcast(true, 12, 99, false, 3),
+        );
+        frame(
+            &mut stream,
+            &openroom_proto::canvas::encode_object_commit_broadcast(
+                CanvasScope::ScreenAnnotation { share_session: 12 },
+                99,
+                7,
+                2,
+                3,
+                &ann_rect(),
+            ),
+        );
+        apply_ann_snapshot_payload(&mut app, &stream, 100).expect("the snapshot applies");
+        assert!(
+            app.ann.scene.object(local).is_none(),
+            "an object the snapshot does not have survived the resync"
+        );
+        assert!(
+            app.ann
+                .scene
+                .object(ObjectId {
+                    author: 99,
+                    local_seq: 7,
+                })
+                .is_some(),
+            "the snapshot's own object did not land"
+        );
+        assert!(
+            app.ann.pending_commits.is_empty(),
+            "the replacement must clear optimistic commit bookkeeping"
+        );
+    }
+
+    #[test]
+    fn annotation_clear_viewers_broadcast_preserves_presenter_objects() {
+        let mut app = app_for_tests();
+        app.ann.set_local_author(11);
+        handle_canvas_msg(&mut app, ann_state_msg(true, 7, 99, true, 1));
+        handle_canvas_msg(&mut app, ann_commit_msg(7, 99, 1, 1, 2));
+        handle_canvas_msg(&mut app, ann_commit_msg(7, 11, 2, 2, 3));
+        let presenter_id = ObjectId {
+            author: 99,
+            local_seq: 1,
+        };
+        let viewer_id = ObjectId {
+            author: 11,
+            local_seq: 2,
+        };
+        assert!(app.ann.scene.object(presenter_id).is_some());
+        assert!(app.ann.scene.object(viewer_id).is_some());
+
+        handle_canvas_msg(
+            &mut app,
+            CanvasMsg::BoardClearBroadcast {
+                scope: CanvasScope::ScreenAnnotation { share_session: 7 },
+                clear_mode: ClearMode::ClearViewers,
+                actor_id: 99,
+                revision: 4,
+            },
+        );
+        assert!(
+            app.ann.scene.object(presenter_id).is_some(),
+            "clear-viewers removed the presenter's own object"
+        );
+        assert!(
+            app.ann.scene.object(viewer_id).is_none(),
+            "clear-viewers kept a viewer's object"
+        );
+    }
+
+    #[test]
+    fn annotation_overlay_frame_projects_remote_objects_strokes_and_tags() {
+        let mut app = app_for_tests();
+        app.ann.set_local_author(11);
+        handle_canvas_msg(&mut app, ann_state_msg(true, 8, 11, true, 1));
+        handle_canvas_msg(&mut app, ann_commit_msg(8, 99, 3, 1, 2));
+        handle_canvas_msg(
+            &mut app,
+            CanvasMsg::StrokeDeltaBroadcast {
+                scope: CanvasScope::ScreenAnnotation { share_session: 8 },
+                author: 99,
+                local_seq: 4,
+                tool: ToolKind::Pen,
+                style: openroom_proto::canvas::StrokeStyle {
+                    color_rgba: 0x1122_33ff,
+                    width_bp: 100,
+                },
+                is_start: true,
+                points: vec![NormPoint { x: 1000, y: 2000 }],
+            },
+        );
+        let frame = presenter_overlay_frame(&app);
+        assert_eq!(
+            frame.objects.len(),
+            1,
+            "the remote commit is missing from the overlay frame"
+        );
+        assert_eq!(
+            frame.live.len(),
+            1,
+            "the remote live stroke is missing from the overlay frame"
+        );
+        assert_eq!(
+            frame.tags.len(),
+            1,
+            "the remote author tag is missing from the overlay frame"
+        );
+        assert_eq!(
+            frame.tags[0].name,
+            format!("{:04x}", 99 & 0xFFFF),
+            "an author the roster does not know falls back to short hex"
+        );
+        assert!(frame.animate, "live content must keep the overlay timer on");
+    }
+
+    #[test]
+    fn annotation_revoke_cancels_the_local_viewer_stroke() {
+        let mut app = app_for_tests();
+        app.ann.set_local_author(11);
+        handle_canvas_msg(&mut app, ann_state_msg(true, 9, 99, true, 1));
+        let now = reaction_now_ms();
+        let out = crate::whiteboard::ann_pointer_pressed(
+            &mut app.ann,
+            NormPoint::from_f32(0.2, 0.2),
+            now,
+        );
+        assert!(!out.is_empty(), "the start delta did not go out");
+        assert!(app.ann.stroke_in_progress);
+        assert!(!app.ann.scene.live_strokes.is_empty());
+
+        handle_canvas_msg(
+            &mut app,
+            CanvasMsg::AnnotationControl {
+                allow_viewers_annotate: false,
+            },
+        );
+        assert!(!app.ann.allow_viewers);
+        assert!(
+            !app.ann.stroke_in_progress,
+            "the revoked stroke stayed in progress"
+        );
+        assert!(
+            app.ann.scene.live_strokes.is_empty(),
+            "the live preview survived the revoke"
+        );
+        assert!(
+            app.ann.status.is_some(),
+            "the viewer toolbar was not told why"
+        );
+    }
+
+    #[test]
+    fn annotation_control_revoke_clears_the_inline_text_edit() {
+        let mut app = app_for_tests();
+        app.ann.set_local_author(11);
+        handle_canvas_msg(&mut app, ann_state_msg(true, 9, 99, true, 1));
+        app.ann.tool = WbTool::Text;
+        let _ = on_ann_msg(
+            &mut app,
+            AnnMsg::PointerPressed(NormPoint::from_f32(0.3, 0.3)),
+        );
+        assert!(app.ann.text_edit.is_some(), "the text editor did not open");
+        handle_canvas_msg(
+            &mut app,
+            CanvasMsg::AnnotationControl {
+                allow_viewers_annotate: false,
+            },
+        );
+        assert!(
+            app.ann.text_edit.is_none(),
+            "an invisible editor still suppresses every shortcut"
+        );
+    }
+
+    #[test]
+    fn annotation_state_revoke_clears_the_inline_text_edit() {
+        let mut app = app_for_tests();
+        app.ann.set_local_author(11);
+        handle_canvas_msg(&mut app, ann_state_msg(true, 9, 99, true, 1));
+        app.ann.tool = WbTool::Text;
+        let _ = on_ann_msg(
+            &mut app,
+            AnnMsg::PointerPressed(NormPoint::from_f32(0.3, 0.3)),
+        );
+        assert!(app.ann.text_edit.is_some(), "the text editor did not open");
+        handle_canvas_msg(&mut app, ann_state_msg(true, 9, 99, false, 2));
+        assert!(
+            app.ann.text_edit.is_none(),
+            "the state broadcast's revoke left the editor behind"
         );
     }
 }

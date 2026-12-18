@@ -1504,3 +1504,137 @@
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
+
+/* -- screen annotation (Phase 3B) ------------------------------------------- */
+
+/* The layer rides inside the screen tile: a transparent canvas over the
+   letterboxed picture (its rect is derived in room.ts) plus a compact toolbar.
+   The canvas only takes the pointer when the viewer may actually draw, so the
+   stage's own interactions are never shadowed by an idle overlay. */
+.ann-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+  touch-action: none;
+}
+
+.ann-canvas.active-input {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+
+.ann-bar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  max-width: calc(100% - 20px);
+  padding: 6px 10px;
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius-sm);
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(8px);
+  color: #e4e4e7;
+  flex-wrap: wrap;
+}
+
+.ann-bar[hidden] {
+  display: none;
+}
+
+.ann-viewer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+}
+
+.ann-viewer[hidden],
+.ann-presenter[hidden],
+.ann-viewonly[hidden] {
+  display: none;
+}
+
+.ann-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.ann-bar .btn {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 var(--sp-2);
+  border-color: var(--border-dark);
+  background: transparent;
+  color: #e4e4e7;
+  font-size: 0.78rem;
+}
+
+.ann-bar .btn:hover:not(:disabled) {
+  background: #27272a;
+}
+
+.ann-bar .ann-tool[aria-pressed="true"],
+.ann-bar .ann-width[aria-pressed="true"] {
+  background: var(--border-strong);
+  color: #ffffff;
+}
+
+.ann-swatches {
+  gap: var(--sp-1);
+}
+
+.ann-swatch {
+  width: 20px;
+  height: 20px;
+  border-width: 2px;
+}
+
+.ann-viewonly {
+  padding: 3px 10px;
+  border: 1px solid var(--border-dark);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #d4d4d8;
+  font-size: 0.76rem;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ann-presenter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.ann-presenter .btn[aria-pressed="true"] {
+  border-color: var(--border-strong);
+  background: #27272a;
+}
+
+/* The inline text entry mirrors the whiteboard's: positioned in the picture
+   rect, Enter commits, blur cancels. */
+.ann-text-input {
+  position: absolute;
+  z-index: 4;
+  width: 240px;
+  max-width: calc(100% - 16px);
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: #ffffff;
+  color: #111827;
+  font-size: 0.95rem;
+}

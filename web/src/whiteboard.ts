@@ -4,7 +4,7 @@
 // Envelope: [version=1, opcode, body], every multi-byte integer
 // little-endian. Channel pairing is exact and checked before any body
 // byte is trusted: 0x20-0x23 (laser move/broadcast, stroke
-// delta/broadcast) ride `or-rt`; the 0x01 canvas resync form, 0x24-0x2B
+// delta/broadcast) ride `or-rt`; the 0x01 canvas resync form, 0x24-0x2D
 // and 0x2E ride `or-rel`. Decoders validate length, version, opcode,
 // channel, ranges and UTF-8 and NEVER throw on malformed input: they
 // return { ok: false, error } (or null via tryDecodeCanvasMessage).
@@ -61,10 +61,14 @@ export const OP_OBJECT_ERASE = 0x28;
 export const OP_OBJECT_ERASE_BROADCAST = 0x29;
 export const OP_BOARD_CLEAR = 0x2a;
 export const OP_BOARD_CLEAR_BROADCAST = 0x2b;
+export const OP_ANNOTATION_CONTROL = 0x2c;
+export const OP_ANNOTATION_STATE_BROADCAST = 0x2d;
 export const OP_BOARD_SNAPSHOT_CHUNK = 0x2e;
 
 /** The whiteboard domain byte of the canvas resync request. */
 export const RESYNC_DOMAIN_WHITEBOARD = 1;
+/** The screen-annotation domain byte of the canvas resync request. */
+export const RESYNC_DOMAIN_SCREEN_ANNOTATION = 2;
 
 export type CanvasChannel = "or-rt" | "or-rel";
 
@@ -85,6 +89,8 @@ export function channelForOpcode(opcode: number): CanvasChannel | null {
     case OP_OBJECT_ERASE_BROADCAST:
     case OP_BOARD_CLEAR:
     case OP_BOARD_CLEAR_BROADCAST:
+    case OP_ANNOTATION_CONTROL:
+    case OP_ANNOTATION_STATE_BROADCAST:
     case OP_BOARD_SNAPSHOT_CHUNK:
       return "or-rel";
     default:
@@ -139,10 +145,25 @@ export type BoardAction =
   | { kind: "selectPage"; page: number }
   | { kind: "setAllowParticipantsDraw"; allow: boolean };
 
-/** 1 = clear mine, 2 = clear the whole page. */
-export type ClearMode = 1 | 2;
+/** 1 = clear mine, 2 = clear the whole page, 3 = clear viewers (annotation). */
+export type ClearMode = 1 | 2 | 3;
 export const CLEAR_MINE: ClearMode = 1;
 export const CLEAR_PAGE: ClearMode = 2;
+export const CLEAR_VIEWERS: ClearMode = 3;
+
+/** The annotation-layer control (`0x2C`): may viewers annotate the share. */
+export interface AnnControl {
+  allowViewersAnnotate: boolean;
+}
+
+/** The presenter's annotation state (`0x2D`) for one share session. */
+export interface AnnState {
+  active: boolean;
+  shareSession: number;
+  presenterId: bigint;
+  allowViewersAnnotate: boolean;
+  revision: bigint;
+}
 
 export type CanvasMsg =
   | { type: "laserMove"; scope: CanvasScope; x: number; y: number }
@@ -203,6 +224,8 @@ export type CanvasMsg =
       actorId: bigint;
       revision: bigint;
     }
+  | ({ type: "annotationControl" } & AnnControl)
+  | ({ type: "annotationStateBroadcast" } & AnnState)
   | {
       type: "boardSnapshotChunk";
       snapshotId: number;
@@ -736,6 +759,7 @@ function readClearMode(r: Reader): ClearMode {
   const v = r.byte();
   if (v === CLEAR_MINE) return CLEAR_MINE;
   if (v === CLEAR_PAGE) return CLEAR_PAGE;
+  if (v === CLEAR_VIEWERS) return CLEAR_VIEWERS;
   return fail("BadFlag");
 }
 
@@ -802,7 +826,9 @@ export function decodeCanvasMessage(channel: CanvasChannel, data: Uint8Array | A
       }
       case OP_RESYNC_REQUEST: {
         const domain = r.byte();
-        if (domain !== RESYNC_DOMAIN_WHITEBOARD) fail("BadFlag");
+        // Domain 2 is the screen-annotation layer; the whiteboard (domain 1)
+        // is the only other domain decode accepts.
+        if (domain !== RESYNC_DOMAIN_WHITEBOARD && domain !== RESYNC_DOMAIN_SCREEN_ANNOTATION) fail("BadFlag");
         r.finish();
         return { ok: true, msg: { type: "resyncRequest", domain } };
       }
@@ -908,6 +934,25 @@ export function decodeCanvasMessage(channel: CanvasChannel, data: Uint8Array | A
         return {
           ok: true,
           msg: { type: "boardSnapshotChunk", snapshotId, revision, chunkIdx, totalChunks, payload },
+        };
+      }
+      case OP_ANNOTATION_CONTROL: {
+        const allowViewersAnnotate = readFlag(r);
+        r.finish();
+        return { ok: true, msg: { type: "annotationControl", allowViewersAnnotate } };
+      }
+      case OP_ANNOTATION_STATE_BROADCAST: {
+        const active = readFlag(r);
+        const shareSession = r.u32le();
+        const presenterId = r.u64le();
+        const allowViewersAnnotate = readFlag(r);
+        const revision = r.u64le();
+        // An active annotation layer must name the share it belongs to.
+        if (active && shareSession === 0) fail("BadFlag");
+        r.finish();
+        return {
+          ok: true,
+          msg: { type: "annotationStateBroadcast", active, shareSession, presenterId, allowViewersAnnotate, revision },
         };
       }
       default:
@@ -1156,6 +1201,23 @@ export function encodeCanvasMessage(msg: CanvasMsg): Uint8Array {
       pushScope(w, msg.scope);
       w.byte(msg.clearMode);
       w.u64le(msg.actorId);
+      w.u64le(msg.revision);
+      break;
+    case "annotationControl":
+      begin(w, OP_ANNOTATION_CONTROL);
+      w.byte(msg.allowViewersAnnotate ? 1 : 0);
+      break;
+    case "annotationStateBroadcast":
+      // An active layer must name its share: the decoder refuses the same
+      // shape, so a caller-built message can never be un-decodable.
+      if (msg.active && msg.shareSession === 0) {
+        throw new RangeError("annotation state active without a share session");
+      }
+      begin(w, OP_ANNOTATION_STATE_BROADCAST);
+      w.byte(msg.active ? 1 : 0);
+      w.u32le(msg.shareSession);
+      w.u64le(msg.presenterId);
+      w.byte(msg.allowViewersAnnotate ? 1 : 0);
       w.u64le(msg.revision);
       break;
     case "boardSnapshotChunk": {

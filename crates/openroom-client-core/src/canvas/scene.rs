@@ -48,9 +48,11 @@
 //! Live strokes and laser trails are ephemeral overlay state keyed by
 //! author, fed by the realtime deltas and expired by wall-clock age
 //! against the caller's `now_ms` ([`LIVE_STROKE_TTL_MS`],
-//! [`LASER_TTL_MS`]). The scene owns no clock.
+//! [`LASER_TTL_MS`]). Author tags ("who is drawing where") are the same
+//! kind of ephemeral state, expiring after [`AUTHOR_TAG_TTL_MS`]. The
+//! scene owns no clock.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use openroom_proto::canvas::{
     CanvasObjectData, CanvasScope, ClearMode, MAX_OBJECTS_PER_PAGE, MAX_STROKE_POINTS,
@@ -64,6 +66,9 @@ use super::hit_test::hit as object_hit;
 pub const LIVE_STROKE_TTL_MS: u64 = 5_000;
 /// How long a laser trail survives without a move, in ms.
 pub const LASER_TTL_MS: u64 = 700;
+/// How long an author tag survives without a refresh, in ms. An age
+/// equal to this is expired.
+pub const AUTHOR_TAG_TTL_MS: u64 = 1_500;
 /// Points kept per laser trail; older points fall off the back.
 pub const MAX_LASER_POINTS: usize = 16;
 /// Hard cap on points accumulated into one live stroke preview.
@@ -108,6 +113,70 @@ pub struct LaserTrail {
     pub points: Vec<NormPoint>,
     pub updated_ms: u64,
     pub last_seq: u32,
+}
+
+/// Ephemeral "who is drawing" tags for remote authors: one
+/// `(author, anchor)` pair per author, expiring [`AUTHOR_TAG_TTL_MS`]
+/// after the last note against the caller's `now_ms`. Expiry is
+/// exclusive: a tag is active while `now_ms < noted_ms + TTL`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthorTagState {
+    /// `(author, anchor, expiry_ms)`, one entry per author.
+    tags: Vec<(u64, NormPoint, u64)>,
+}
+
+impl AuthorTagState {
+    /// Note that `author` is at `anchor` at `now_ms`: inserts or
+    /// refreshes the author's tag, expiring at `now_ms + TTL`.
+    pub fn note(&mut self, author: u64, anchor: NormPoint, now_ms: u64) {
+        let expires = now_ms.saturating_add(AUTHOR_TAG_TTL_MS);
+        match self.tags.iter_mut().find(|tag| tag.0 == author) {
+            Some(tag) => {
+                tag.1 = anchor;
+                tag.2 = expires;
+            }
+            None => self.tags.push((author, anchor, expires)),
+        }
+    }
+
+    /// Whether any tag is unexpired at `now_ms`. Pure query.
+    pub fn has_active(&self, now_ms: u64) -> bool {
+        self.tags.iter().any(|tag| now_ms < tag.2)
+    }
+
+    /// Drop every tag expired at `now_ms`. Returns whether anything was
+    /// removed.
+    pub fn prune(&mut self, now_ms: u64) -> bool {
+        let before = self.tags.len();
+        self.tags.retain(|tag| now_ms < tag.2);
+        self.tags.len() != before
+    }
+
+    /// The unexpired `(author, anchor)` tags at `now_ms`, in the order
+    /// they were first noted. Pure query.
+    pub fn active_tags(&self, now_ms: u64) -> Vec<(u64, NormPoint)> {
+        self.tags
+            .iter()
+            .filter(|tag| now_ms < tag.2)
+            .map(|tag| (tag.0, tag.1))
+            .collect()
+    }
+
+    /// Drop every tag.
+    pub fn clear(&mut self) {
+        self.tags.clear();
+    }
+}
+
+/// A read-only snapshot of the overlay at one instant: the active page's
+/// committed objects in z-order (every author, unfiltered), the
+/// unexpired live strokes and laser trails, and the active author tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayProjection {
+    pub objects: Vec<CanvasObjectData>,
+    pub live_strokes: Vec<LiveStroke>,
+    pub lasers: Vec<LaserTrail>,
+    pub author_tags: Vec<(u64, NormPoint)>,
 }
 
 /// A full board replacement decoded from a reassembled snapshot:
@@ -214,6 +283,9 @@ pub struct CanvasScene {
     pub live_strokes: HashMap<(u64, u32), LiveStroke>,
     /// Laser trails by sender id; last [`MAX_LASER_POINTS`] points each.
     pub lasers: HashMap<u64, LaserTrail>,
+    /// Remote-author tags ("who is drawing where"), expiring after
+    /// [`AUTHOR_TAG_TTL_MS`].
+    pub author_tags: AuthorTagState,
     pages: Vec<Page>,
     active: u8,
     board_revision: u64,
@@ -243,6 +315,7 @@ impl CanvasScene {
             scope,
             live_strokes: HashMap::new(),
             lasers: HashMap::new(),
+            author_tags: AuthorTagState::default(),
             pages,
             active,
             board_revision: 0,
@@ -425,8 +498,8 @@ impl CanvasScene {
     /// Replace all committed state with a decoded snapshot. A snapshot
     /// older than the current revision is refused (`false`, nothing
     /// changes). On success the objects are replaced (caps enforced),
-    /// undo/redo history and both ephemeral overlays are cleared, and
-    /// the revision and (clamped) active page are adopted.
+    /// undo/redo history, both ephemeral overlays and the author tags are
+    /// cleared, and the revision and (clamped) active page are adopted.
     pub fn apply_board_snapshot(&mut self, state: BoardState) -> bool {
         if state.revision < self.board_revision {
             return false;
@@ -455,6 +528,7 @@ impl CanvasScene {
         self.redo_stacks = vec![VecDeque::new(); self.pages.len()];
         self.live_strokes.clear();
         self.lasers.clear();
+        self.author_tags.clear();
         self.board_revision = state.revision;
         let max_idx = (self.pages.len() - 1) as u8;
         self.active = state.active_page.min(max_idx);
@@ -586,13 +660,59 @@ impl CanvasScene {
                 }
                 any
             }
+            ClearMode::ClearViewers => self.clear_viewers_on_page(page_idx, actor),
         }
     }
 
+    /// Screen-annotation "clear viewers": remove every object on the
+    /// active page not authored by `presenter_id`, keeping the page index
+    /// consistent (each removal updates it) and dropping the removed
+    /// objects' undo entries. Returns whether anything was removed.
+    ///
+    /// A whiteboard scope behaves the same way (`presenter_id` is treated
+    /// as the presenter); the SFU never broadcasts
+    /// [`ClearMode::ClearViewers`] there, so this only matters for a
+    /// malformed peer.
+    pub fn clear_viewers(&mut self, presenter_id: u64) -> bool {
+        let idx = usize::from(self.active);
+        self.clear_viewers_on_page(idx, presenter_id)
+    }
+
+    fn clear_viewers_on_page(&mut self, page_idx: usize, presenter_id: u64) -> bool {
+        let Some(page) = self.pages.get(page_idx) else {
+            return false;
+        };
+        let removed: Vec<ObjectId> = page
+            .objects_in_z_order()
+            .iter()
+            .filter(|o| o.id.author != presenter_id)
+            .map(|o| o.id)
+            .collect();
+        if removed.is_empty() {
+            return false;
+        }
+        let page = &mut self.pages[page_idx];
+        for id in &removed {
+            page.remove(*id);
+        }
+        // History entries for objects that no longer exist would be
+        // skipped lazily by undo; here the clear is authoritative, so
+        // drop them outright. Redo is left alone (an explicit redo may
+        // re-add a viewer's object under a fresh id).
+        let removed: HashSet<ObjectId> = removed.into_iter().collect();
+        if let Some(stack) = self.undo_stacks.get_mut(page_idx) {
+            stack.retain(|entry| !removed.contains(&entry.id));
+        }
+        true
+    }
+
     /// Apply a board clear on the **active** page: `ClearPage` removes
-    /// every object there, `ClearMine` only `actor`'s. History stacks
-    /// are not purged; stale entries are skipped lazily by undo.
-    /// Returns whether anything was removed.
+    /// every object there, `ClearMine` only `actor`'s, `ClearViewers`
+    /// every object not `actor`'s (the presenter; see
+    /// [`CanvasScene::clear_viewers`], which also purges the removed
+    /// objects' undo entries). Other history entries are not purged;
+    /// stale entries are skipped lazily by undo. Returns whether
+    /// anything was removed.
     pub fn apply_clear(&mut self, clear_mode: ClearMode, actor: u64) -> bool {
         let idx = usize::from(self.active);
         if idx >= self.pages.len() {
@@ -808,16 +928,19 @@ impl CanvasScene {
         !trail.points.is_empty() && now_ms.saturating_sub(trail.updated_ms) < LASER_TTL_MS
     }
 
-    /// Expire every live stroke aged at least [`LIVE_STROKE_TTL_MS`] and
+    /// Expire every live stroke aged at least [`LIVE_STROKE_TTL_MS`],
     /// every laser trail aged at least [`LASER_TTL_MS`] (empty previews
-    /// count as expired). Returns whether anything was removed. A
+    /// count as expired), and every author tag aged at least
+    /// [`AUTHOR_TAG_TTL_MS`]. Returns whether anything was removed. A
     /// `now_ms` earlier than an entry's timestamp ages it by zero.
     pub fn prune_ephemeral(&mut self, now_ms: u64) -> bool {
         let before = self.live_strokes.len() + self.lasers.len();
         self.live_strokes
             .retain(|_, s| Self::stroke_is_fresh(s, now_ms));
         self.lasers.retain(|_, t| Self::trail_is_fresh(t, now_ms));
-        self.live_strokes.len() + self.lasers.len() != before
+        let overlay_changed = self.live_strokes.len() + self.lasers.len() != before;
+        let tags_changed = self.author_tags.prune(now_ms);
+        overlay_changed || tags_changed
     }
 
     /// Whether any live stroke is unexpired at `now_ms`. Pure query:
@@ -840,6 +963,51 @@ impl CanvasScene {
     /// any live stroke or any active laser.
     pub fn has_live_strokes_or_lasers(&self, now_ms: u64) -> bool {
         self.has_live_strokes(now_ms) || self.has_active_lasers(now_ms)
+    }
+
+    /// Note that a remote author is drawing at `anchor` now: refreshes
+    /// their tag for [`AUTHOR_TAG_TTL_MS`].
+    pub fn note_remote_author(&mut self, author: u64, anchor: NormPoint, now_ms: u64) {
+        self.author_tags.note(author, anchor, now_ms);
+    }
+
+    /// Whether any author tag is unexpired at `now_ms`. Pure query:
+    /// does not prune.
+    pub fn has_active_author_tags(&self, now_ms: u64) -> bool {
+        self.author_tags.has_active(now_ms)
+    }
+
+    /// A pure snapshot of the overlay at `now_ms`: the active page's
+    /// committed objects in z-order (every author, unfiltered), the
+    /// unexpired live strokes (by the orphan-expiry rule) and laser
+    /// trails, and the active author tags. Never mutates the scene.
+    pub fn overlay_objects(&self, now_ms: u64) -> OverlayProjection {
+        let objects: Vec<CanvasObjectData> = self
+            .objects_in_z_order()
+            .into_iter()
+            .map(|o| o.data.clone())
+            .collect();
+        let mut live_strokes: Vec<LiveStroke> = self
+            .live_strokes
+            .values()
+            .filter(|s| Self::stroke_is_fresh(s, now_ms))
+            .cloned()
+            .collect();
+        // HashMap iteration order is unspecified; sort for a stable frame.
+        live_strokes.sort_by_key(|s| (s.id.author, s.id.local_seq));
+        let mut lasers: Vec<LaserTrail> = self
+            .lasers
+            .values()
+            .filter(|t| Self::trail_is_fresh(t, now_ms))
+            .cloned()
+            .collect();
+        lasers.sort_by_key(|t| (t.updated_ms, t.last_seq));
+        OverlayProjection {
+            objects,
+            live_strokes,
+            lasers,
+            author_tags: self.author_tags.active_tags(now_ms),
+        }
     }
 
     /// Topmost object hit at a normalised point on the active page:
@@ -1298,6 +1466,7 @@ mod tests {
         let mut scene = new_scene();
         add(&mut scene, ME, 1, 1, 3, line(0.3));
         scene.feed_laser(OTHER, 1, pt(0.5, 0.5), 1000);
+        scene.note_remote_author(OTHER, pt(0.5, 0.5), 1000);
 
         let stale = BoardState {
             revision: 2,
@@ -1311,6 +1480,10 @@ mod tests {
         assert!(
             scene.object(id(ME, 1)).is_some(),
             "stale snapshot changed nothing"
+        );
+        assert!(
+            scene.has_active_author_tags(1000),
+            "stale snapshot keeps author tags"
         );
 
         let snap_obj = CanvasObject {
@@ -1337,5 +1510,136 @@ mod tests {
         assert!(scene.object_on_page(1, id(OTHER, 6)).is_some());
         assert_eq!(scene.undo(), None, "history reset by the snapshot");
         assert!(!scene.has_active_lasers(1000), "ephemeral overlay cleared");
+        assert!(
+            !scene.has_active_author_tags(1000),
+            "author tags cleared by the snapshot"
+        );
+    }
+
+    #[test]
+    fn clear_viewers_keeps_presenter_and_prunes_undo() {
+        let mut scene = new_scene();
+        add(&mut scene, ME, 1, 1, 1, line(0.3));
+        add(&mut scene, OTHER, 1, 2, 2, line(0.5));
+        add(&mut scene, ME, 2, 3, 3, line(0.7));
+        assert_eq!(scene.page(0).expect("page 0").len(), 3);
+
+        assert!(scene.clear_viewers(ME));
+        assert!(scene.object(id(ME, 1)).is_some());
+        assert!(scene.object(id(ME, 2)).is_some());
+        assert!(scene.object(id(OTHER, 1)).is_none());
+        assert_eq!(scene.page(0).expect("page 0").len(), 2);
+
+        // The viewer's undo entry is pruned; the presenter's remain.
+        let req = scene.undo().expect("undo presenter commit 2");
+        assert_eq!(req.target, id(ME, 2));
+        let req = scene.undo().expect("undo presenter commit 1");
+        assert_eq!(req.target, id(ME, 1));
+        assert_eq!(scene.undo(), None, "the pruned viewer entry is gone");
+        // Nothing left to clear.
+        assert!(!scene.clear_viewers(ME));
+    }
+
+    #[test]
+    fn clear_viewers_prunes_the_removed_authors_undo_entries() {
+        let mut scene = new_scene(); // local author ME
+        add(&mut scene, ME, 1, 1, 1, line(0.3));
+        add(&mut scene, OTHER, 1, 2, 2, line(0.5));
+        add(&mut scene, ME, 2, 3, 3, line(0.7));
+        // The presenter is OTHER: every local commit belongs to a viewer.
+        assert!(scene.clear_viewers(OTHER));
+        assert!(scene.object(id(ME, 1)).is_none());
+        assert!(scene.object(id(ME, 2)).is_none());
+        assert!(scene.object(id(OTHER, 1)).is_some());
+        assert_eq!(scene.undo(), None, "removed objects' entries were pruned");
+    }
+
+    #[test]
+    fn apply_clear_viewers_delegates_with_actor_as_presenter() {
+        let mut scene = new_scene();
+        add(&mut scene, HOST, 1, 1, 1, line(0.3));
+        add(&mut scene, OTHER, 1, 2, 2, line(0.5));
+        assert!(scene.apply_clear(ClearMode::ClearViewers, HOST));
+        assert!(scene.object(id(HOST, 1)).is_some());
+        assert!(scene.object(id(OTHER, 1)).is_none());
+
+        // The named-page form acts on that page, not the active one.
+        assert!(scene.apply_commit_broadcast_on_page(2, id(OTHER, 2), 3, 3, line(0.6)));
+        assert!(scene.apply_commit_broadcast_on_page(2, id(HOST, 2), 4, 4, line(0.8)));
+        assert!(scene.apply_clear_on_page(2, ClearMode::ClearViewers, OTHER));
+        assert!(scene.object(id(OTHER, 2)).is_some());
+        assert!(scene.object(id(HOST, 2)).is_none());
+    }
+
+    #[test]
+    fn author_tag_expires_at_exactly_1500_ms() {
+        let mut tags = AuthorTagState::default();
+        assert!(!tags.has_active(0));
+        tags.note(OTHER, pt(0.25, 0.5), 1000);
+        assert!(tags.has_active(1000));
+        assert!(tags.has_active(2499), "age 1499 is still active");
+        assert!(!tags.has_active(2500), "age == TTL is expired");
+        assert_eq!(tags.active_tags(2499), vec![(OTHER, pt(0.25, 0.5))]);
+        assert!(tags.active_tags(2500).is_empty());
+        assert!(!tags.prune(2499));
+        assert!(tags.prune(2500));
+        assert!(!tags.prune(2500), "second prune removes nothing");
+        // A refresh moves the expiry; one tag per author.
+        tags.note(OTHER, pt(0.5, 0.5), 3000);
+        tags.note(OTHER, pt(0.75, 0.75), 3000);
+        assert_eq!(tags.active_tags(4499), vec![(OTHER, pt(0.75, 0.75))]);
+        assert!(!tags.has_active(4500));
+        tags.note(ME, pt(0.1, 0.1), 5000);
+        assert_eq!(tags.active_tags(5000).len(), 1);
+        tags.clear();
+        assert!(!tags.has_active(5000));
+        assert!(tags.active_tags(5000).is_empty());
+    }
+
+    #[test]
+    fn prune_ephemeral_also_prunes_author_tags() {
+        let mut scene = new_scene();
+        scene.note_remote_author(OTHER, pt(0.5, 0.5), 1000);
+        assert!(scene.has_active_author_tags(2499));
+        assert!(!scene.has_active_author_tags(2500));
+        assert!(!scene.prune_ephemeral(2499));
+        assert!(scene.prune_ephemeral(2500));
+        assert!(!scene.has_active_author_tags(2500));
+    }
+
+    #[test]
+    fn overlay_projection_includes_remote_objects_and_fresh_ephemera_only() {
+        let mut scene = new_scene();
+        add(&mut scene, OTHER, 1, 10, 10, line(0.5));
+        add(&mut scene, ME, 1, 20, 20, line(0.6));
+        scene.feed_live_stroke(
+            OTHER,
+            7,
+            ToolKind::Pen,
+            style(20),
+            &[pt(0.2, 0.2)],
+            true,
+            1000,
+        );
+        scene.feed_laser(OTHER, 1, pt(0.5, 0.5), 1000);
+        scene.note_remote_author(OTHER, pt(0.3, 0.3), 1000);
+
+        let overlay = scene.overlay_objects(1000);
+        // Every author's objects, in z-order, unfiltered.
+        assert_eq!(overlay.objects, vec![line(0.5), line(0.6)]);
+        assert_eq!(overlay.live_strokes.len(), 1);
+        assert_eq!(overlay.live_strokes[0].id, id(OTHER, 7));
+        assert_eq!(overlay.lasers.len(), 1);
+        assert_eq!(overlay.author_tags, vec![(OTHER, pt(0.3, 0.3))]);
+        // Pure snapshot: the scene still holds everything.
+        assert_eq!(scene.page(0).expect("page 0").len(), 2);
+
+        // Past every TTL (stroke 5000, laser 700, tag 1500) only the
+        // committed objects remain.
+        let overlay = scene.overlay_objects(6000);
+        assert_eq!(overlay.objects.len(), 2);
+        assert!(overlay.live_strokes.is_empty());
+        assert!(overlay.lasers.is_empty());
+        assert!(overlay.author_tags.is_empty());
     }
 }
