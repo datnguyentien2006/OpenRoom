@@ -18,8 +18,10 @@
 //! The one shared opcode is `0x01`. The datachannel module owns its
 //! two-byte form `[version, 0x01]` and accepts it on every channel. The
 //! canvas form is three bytes, `[version, 0x01, domain]` with
-//! `domain = 1` naming the whiteboard and `domain = 2` the screen
-//! annotation layer, and it rides the reliable channel.
+//! `domain = 1` naming the whiteboard, `domain = 2` the screen
+//! annotation layer and `domain = 3` the file-transfer channel
+//! ([`RESYNC_DOMAIN_FILES`], owned by [`crate::files`]), and it rides the
+//! reliable channel.
 //! `datachannel::decode` rejects the three-byte canvas form as
 //! `BadLength { expected: 2 }`, and [`decode`] here rejects the two-byte
 //! form, so a caller must try opcode `0x01` in this module as well as in
@@ -45,6 +47,7 @@
 //! end, which is the strict place to refuse it.
 
 use crate::datachannel::{DataChannelKind, PROTOCOL_VERSION};
+use crate::files::RESYNC_DOMAIN_FILES;
 
 /// Most whiteboard pages a board may hold. Whiteboard pages are numbered
 /// `0..MAX_WHITEBOARD_PAGES`; page 10 is never valid.
@@ -103,7 +106,8 @@ pub const OP_RESYNC_REQUEST: u8 = 0x01;
 /// Domain byte naming the whiteboard in a canvas resync request.
 pub const RESYNC_DOMAIN_WHITEBOARD: u8 = 1;
 /// Domain byte naming the screen-annotation layer in a canvas resync
-/// request. Domains other than these two are refused.
+/// request. The file-transfer domain ([`RESYNC_DOMAIN_FILES`]) is owned by
+/// [`crate::files`]; every other domain is refused.
 pub const RESYNC_DOMAIN_SCREEN_ANNOTATION: u8 = 2;
 
 const MIN_STYLE_WIDTH_BP: u16 = 15;
@@ -336,9 +340,9 @@ pub enum CanvasMsg {
         points: Vec<NormPoint>,
     },
     /// `0x01`, `or-rel`: canvas-form resync request (`[ver, 0x01,
-    /// domain]`), `domain` 1 = whiteboard, 2 = screen annotation. See the
-    /// module docs for how this coexists with the datachannel two-byte
-    /// form.
+    /// domain]`), `domain` 1 = whiteboard, 2 = screen annotation, 3 = files
+    /// ([`RESYNC_DOMAIN_FILES`]). See the module docs for how this coexists
+    /// with the datachannel two-byte form.
     ResyncRequest { domain: u8 },
     /// `0x24`, `or-rel`: room-level board control (no scope).
     BoardControl { action: BoardAction },
@@ -763,7 +767,13 @@ pub fn decode(channel: DataChannelKind, payload: &[u8]) -> Result<CanvasMsg, Can
         }
         OP_RESYNC_REQUEST => {
             let domain = reader.byte()?;
-            if domain != RESYNC_DOMAIN_WHITEBOARD && domain != RESYNC_DOMAIN_SCREEN_ANNOTATION {
+            // Three domains are legal: whiteboard (1) and screen annotation
+            // (2) here, plus the file-transfer domain (3) owned by
+            // `crate::files`.
+            if domain != RESYNC_DOMAIN_WHITEBOARD
+                && domain != RESYNC_DOMAIN_SCREEN_ANNOTATION
+                && domain != RESYNC_DOMAIN_FILES
+            {
                 return Err(CanvasDecodeError::BadFlag);
             }
             reader.finish()?;
@@ -1702,11 +1712,23 @@ mod tests {
     }
 
     #[test]
-    fn resync_accepts_both_domains() {
-        for domain in [RESYNC_DOMAIN_WHITEBOARD, RESYNC_DOMAIN_SCREEN_ANNOTATION] {
+    fn resync_accepts_whiteboard_annotation_and_files_domains() {
+        for domain in [
+            RESYNC_DOMAIN_WHITEBOARD,
+            RESYNC_DOMAIN_SCREEN_ANNOTATION,
+            RESYNC_DOMAIN_FILES,
+        ] {
             assert_eq!(
                 decode(DataChannelKind::Reliable, &encode_resync_request(domain)),
                 Ok(CanvasMsg::ResyncRequest { domain })
+            );
+        }
+        // The accepted set is exactly 1, 2, 3: nothing else.
+        for domain in [0u8, 4, 255] {
+            assert_eq!(
+                decode(DataChannelKind::Reliable, &encode_resync_request(domain)),
+                Err(CanvasDecodeError::BadFlag),
+                "domain {domain} was accepted"
             );
         }
     }
@@ -2231,8 +2253,9 @@ mod tests {
             decode(DataChannelKind::Reliable, &bad_clear),
             Err(CanvasDecodeError::BadFlag)
         );
-        // Resync domains other than whiteboard (1) and screen annotation (2).
-        for domain in [0u8, 3, 255] {
+        // Resync domains other than whiteboard (1), screen annotation (2)
+        // and files (3).
+        for domain in [0u8, 4, 255] {
             assert_eq!(
                 decode(DataChannelKind::Reliable, &encode_resync_request(domain)),
                 Err(CanvasDecodeError::BadFlag)

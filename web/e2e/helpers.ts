@@ -109,6 +109,28 @@ export type Ann = {
   toggleLayerVisible: (visible: boolean) => void;
   canvasRect: () => AnnRect | null;
 };
+
+/** One file offer as the catalog reports it (Phase 4C). */
+export type FileOffer = {
+  fileId: string;
+  name: string;
+  size: number;
+  senderId: string;
+  status: string;
+  transferId: string | null;
+  progress: number;
+};
+
+/** The file-transfer driver surface (`window.__or.files`). */
+export type Files = {
+  offerFile: (name: string, bytes: number[] | string[]) => string;
+  listOffers: () => FileOffer[];
+  download: (fileId: string) => Promise<string>;
+  cancel: (transferId: string) => void;
+  sha256Hex: (bytes: number[]) => string;
+  chunkCount: (fileId: string) => number;
+  observedChunks: () => number;
+};
 export type Wb = {
   open: () => void;
   close: () => void;
@@ -145,6 +167,7 @@ export type Zr = {
   reactions: () => Array<{ kind: number; senderId: string; seq: number; at: number }>;
   wb: Wb;
   ann: Ann;
+  files: Files;
   screenSend: () => ScreenSend | null;
   screenTier: () => TierInfo;
   screenTierSample: (sample: TierSample) => ScreenTierName;
@@ -436,6 +459,50 @@ export async function annSnapshot(
 }
 
 export const annObjectId = (o: AnnObject): string => o.author + ":" + o.seq;
+
+/* -- file transfer --------------------------------------------------------------------- */
+
+/** The room's file offers with their transfer status. */
+export async function filesOffers(page: Page): Promise<FileOffer[]> {
+  return page.evaluate(() => window.__or.files.listOffers());
+}
+
+/** Offer in-memory bytes; returns the SHA-256 hex ("" when refused). */
+export async function filesOffer(page: Page, name: string, bytes: number[]): Promise<string> {
+  return page.evaluate(({ name, bytes }) => window.__or.files.offerFile(name, bytes), { name, bytes });
+}
+
+/** Start a download and wait for it: resolves with the verified SHA-256 ("" on
+ *  cancel/failure). */
+export async function filesDownload(page: Page, fileId: string): Promise<string> {
+  return page.evaluate((id) => window.__or.files.download(id), fileId);
+}
+
+/** Start a download without waiting for it (the cancel path). */
+export async function filesStartDownload(page: Page, fileId: string): Promise<void> {
+  await page.evaluate((id) => {
+    void window.__or.files.download(id);
+  }, fileId);
+}
+
+export async function filesCancel(page: Page, transferId: string): Promise<void> {
+  await page.evaluate((id) => window.__or.files.cancel(id), transferId);
+}
+
+/** SHA-256 of bytes, computed by the page's own pure-TS implementation. */
+export async function filesSha256Hex(page: Page, bytes: number[]): Promise<string> {
+  return page.evaluate((b) => window.__or.files.sha256Hex(b), bytes);
+}
+
+/** Chunks an offered file needs, from the catalog's size. */
+export async function filesChunkCount(page: Page, fileId: string): Promise<number> {
+  return page.evaluate((id) => window.__or.files.chunkCount(id), fileId);
+}
+
+/** Chunk frames this page received on or-files (a broadcast would raise it). */
+export async function filesObservedChunks(page: Page): Promise<number> {
+  return page.evaluate(() => window.__or.files.observedChunks());
+}
 
 /** The picture rect the page's annotation canvas derived, CSS px. */
 export async function annRect(page: Page): Promise<AnnRect | null> {

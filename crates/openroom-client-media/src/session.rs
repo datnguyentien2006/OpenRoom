@@ -39,6 +39,7 @@ use openroom_proto::canvas::CanvasMsg;
 use openroom_proto::datachannel::{
     DataChannelKind, DataChannelMsg, DecodeError, ReactionKind, decode,
 };
+use openroom_proto::files::FileMsg;
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, Reliability};
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid};
@@ -124,6 +125,12 @@ pub enum ChannelEvent {
     /// heap payload for stroke/text/snapshot messages, which is why this
     /// enum no longer derives `Copy`.
     Canvas(CanvasMsg),
+    /// A file-transfer message arrived: a decoded
+    /// [`openroom_proto::files::FileMsg`] from the reliable channel (offer,
+    /// withdraw, pull start, ack, abort, complete) or the files channel (a
+    /// chunk), channel-checked by the files decoder. Like `Canvas`, it can
+    /// carry a heap payload (a chunk's data), so the enum stays non-`Copy`.
+    Files(FileMsg),
 }
 
 /// Validate and translate one inbound payload: the size cap for its kind is
@@ -133,15 +140,18 @@ pub enum ChannelEvent {
 /// every drop; there is no error to report for a peer's malformed bytes.
 ///
 /// Dispatch order (publisher only — the subscriber offers no channels):
-/// `datachannel::decode` first, and only on
-/// [`DecodeError::UnknownOpcode`] is the payload handed to
-/// `canvas::decode(kind, payload)` and forwarded as
-/// [`ChannelEvent::Canvas`]. The one shared opcode `0x01` is the exception
-/// the canvas module documents: its three-byte canvas form is refused by
-/// the datachannel decoder as a length error, not an unknown opcode, so
-/// that exact shape (opcode `0x01`, three bytes) also falls through to the
-/// canvas decoder. Every other datachannel refusal stays a drop, and a
-/// canvas refusal (wrong channel included) is a drop too.
+/// `datachannel::decode` first; on [`DecodeError::UnknownOpcode`] the
+/// payload is handed to `canvas::decode(kind, payload)`, and if the canvas
+/// decoder refuses too it goes to `files::decode(kind, payload)` (opcodes
+/// `0x40..=0x4F`), forwarded as [`ChannelEvent::Files`]. The one shared
+/// opcode `0x01` is the exception the canvas module documents: its
+/// three-byte canvas form is refused by the datachannel decoder as a length
+/// error, not an unknown opcode, so that exact shape (opcode `0x01`, three
+/// bytes) also falls through to the canvas decoder. Every other datachannel
+/// refusal stays a drop, and a canvas or files refusal (wrong channel
+/// included) is a drop too. Canvas is tried before files on purpose: the
+/// canvas decoder is the older contract and its accepted bytes must keep
+/// meaning what they meant.
 pub(crate) fn channel_event_for(kind: DataChannelKind, payload: &[u8]) -> Option<ChannelEvent> {
     if payload.len() > kind.max_inbound_payload() {
         return None;
@@ -157,7 +167,9 @@ pub(crate) fn channel_event_for(kind: DataChannelKind, payload: &[u8]) -> Option
             seq,
         }),
         Ok(_) => None,
-        Err(DecodeError::UnknownOpcode(_)) => canvas_event_for(kind, payload),
+        Err(DecodeError::UnknownOpcode(_)) => {
+            canvas_event_for(kind, payload).or_else(|| files_event_for(kind, payload))
+        }
         Err(DecodeError::BadLength { .. })
             if payload.get(1) == Some(&openroom_proto::canvas::OP_RESYNC_REQUEST)
                 && payload.len() == 3 =>
@@ -175,6 +187,17 @@ fn canvas_event_for(kind: DataChannelKind, payload: &[u8]) -> Option<ChannelEven
     openroom_proto::canvas::decode(kind, payload)
         .ok()
         .map(ChannelEvent::Canvas)
+}
+
+/// The files half of [`channel_event_for`]'s dispatch, reached only after
+/// both the datachannel and canvas decoders refused the payload: decode on
+/// `kind` (the files decoder itself checks the opcode's channel pairing,
+/// `0x40..=0x47` on `or-rel` and `0x48` on `or-files`) and wrap a hit as
+/// [`ChannelEvent::Files`]; any refusal is a drop.
+fn files_event_for(kind: DataChannelKind, payload: &[u8]) -> Option<ChannelEvent> {
+    openroom_proto::files::decode(kind, payload)
+        .ok()
+        .map(ChannelEvent::Files)
 }
 
 /// How often one track may ask for a keyframe because of loss. The SFU throttles
@@ -1116,6 +1139,57 @@ mod tests {
             channel_event_for(DataChannelKind::Reliable, &resync),
             Some(ChannelEvent::Canvas(CanvasMsg::ResyncRequest { domain: 1 }))
         );
+    }
+
+    #[test]
+    fn file_payloads_decode_after_canvas_and_only_on_their_channel() {
+        use openroom_proto::files::{
+            FILE_CHUNK_SIZE, encode_file_chunk, encode_file_offer_broadcast,
+        };
+        // An SFU-relayed offer on or-rel surfaces whole, after both the
+        // datachannel and canvas decoders refuse its opcode.
+        let offer = encode_file_offer_broadcast(
+            9,
+            42,
+            1024,
+            FILE_CHUNK_SIZE,
+            [0x22; 32],
+            "photo.png",
+            "image/png",
+        );
+        assert_eq!(
+            channel_event_for(DataChannelKind::Reliable, &offer),
+            Some(ChannelEvent::Files(FileMsg::FileOfferBroadcast {
+                file_id: 9,
+                sender_id: 42,
+                size_bytes: 1024,
+                chunk_size: FILE_CHUNK_SIZE,
+                sha256: [0x22; 32],
+                name: String::from("photo.png"),
+                mime: String::from("image/png"),
+            }))
+        );
+        // A chunk carries its file data on or-files.
+        let chunk = encode_file_chunk(10, 42, 3, true, &[1, 2, 3, 4]);
+        assert_eq!(
+            channel_event_for(DataChannelKind::Files, &chunk),
+            Some(ChannelEvent::Files(FileMsg::FileChunk {
+                transfer_id: 10,
+                dest_peer_id: 42,
+                chunk_idx: 3,
+                is_final: true,
+                data: vec![1, 2, 3, 4],
+            }))
+        );
+        // The same bytes on the wrong channel are a files wrong-channel
+        // refusal, hence a drop - never a misrouted event.
+        assert_eq!(channel_event_for(DataChannelKind::Realtime, &offer), None);
+        assert_eq!(channel_event_for(DataChannelKind::Reliable, &chunk), None);
+        // Malformed (data_len disagrees with the bytes carried) drops
+        // silently: the low byte of the u16 sits at offset 23.
+        let mut short = encode_file_chunk(10, 42, 0, false, &[1, 2, 3]);
+        short[23] = 4;
+        assert_eq!(channel_event_for(DataChannelKind::Files, &short), None);
     }
 
     #[test]

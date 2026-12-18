@@ -31,8 +31,10 @@ use openroom_proto::datachannel::{
     DataChannelKind, DataChannelMsg, DecodeError, ReactionRateLimiter, encode_reaction_broadcast,
     sender_id_for_participant,
 };
+use openroom_proto::files::{FileAbortReason, FileMsg, RESYNC_DOMAIN_FILES};
 
 use crate::annotation::{AnnReject, AnnotationRoomState};
+use crate::files::{FileRoomCatalog, FtReject, OfferRateLimiter};
 use crate::whiteboard::{WbOutcome, WbPeerLimiters, WbReject, WhiteboardRoomState};
 use serde::Serialize;
 use str0m::bwe::{Bitrate, BweKind};
@@ -624,6 +626,20 @@ fn over_high_water(kind: DataChannelKind, buffered: usize) -> bool {
     buffered > sfu_high_water(kind)
 }
 
+/// Whether the buffered amount queued on `client`'s channel of `kind` is
+/// past its high-water mark, without writing anything. The chunk relay
+/// checks this before a write so a backpressured receiver produces an
+/// explicit abort for both ends instead of a silently dropped chunk.
+fn channel_over_high_water(client: &mut Client, kind: DataChannelKind) -> bool {
+    let Some(channel_id) = client.channels.get(kind) else {
+        return false;
+    };
+    let Some(mut channel) = client.rtc.channel(channel_id) else {
+        return false;
+    };
+    over_high_water(kind, channel.buffered_amount())
+}
+
 pub struct Client {
     pub id: u64,
     pub label: String,
@@ -933,8 +949,10 @@ pub struct Stats {
     /// past the buffered-amount high-water mark, across all kinds.
     pub dc_dropped_backpressure: u64,
     /// The same drops split by the kind of channel they were headed for
-    /// (see [`sfu_high_water`]). Only the reliable tier moves today,
-    /// because reaction fan-out is the only writer.
+    /// (see [`sfu_high_water`]). The reliable tier moves for reaction,
+    /// whiteboard and file-control fan-out, and the files tier for a file
+    /// chunk relayed to a receiver's `or-files` leg; the realtime tier has
+    /// no writer yet.
     pub dc_rt_dropped_backpressure: u64,
     pub dc_rel_dropped_backpressure: u64,
     pub dc_files_dropped_backpressure: u64,
@@ -949,8 +967,8 @@ pub struct Stats {
     /// Whiteboard realtime ops (laser/stroke delta) dropped by the
     /// per-sender realtime limiter.
     pub wb_rt_dropped_ratelimit: u64,
-    /// Whiteboard reliable ops dropped by the per-sender reliable
-    /// limiter (resync requests share this tier).
+    /// Reliable-tier ops dropped by the per-sender reliable limiter:
+    /// whiteboard ops (resync requests share this tier) and file offers.
     pub wb_rel_dropped_ratelimit: u64,
     /// Whiteboard ops refused for permission (draw disabled, or a
     /// control action reserved to the board owner).
@@ -978,6 +996,22 @@ pub struct Stats {
     /// Laser moves relayed by the SFU, whiteboard and screen-annotation
     /// scopes together (the count the sampled per-peer DEBUG line names).
     pub canvas_laser_relayed: u64,
+    /// File offers accepted and broadcast since start.
+    pub ft_offers: u64,
+    /// Accepted withdrawals (a sender took its own offer back).
+    pub ft_withdraws: u64,
+    /// Pull starts accepted and forwarded to the offering sender.
+    pub ft_pulls: u64,
+    /// File chunks relayed sender -> receiver on `or-files`.
+    pub ft_chunks_relayed: u64,
+    /// File payload bytes relayed (chunk data only; headers excluded).
+    pub ft_bytes_relayed: u64,
+    /// Transfers the SFU itself aborted because a receiver's files channel
+    /// was past its high-water mark.
+    pub ft_aborts_backpressure: u64,
+    /// Chunks dropped because they did not match a registered transfer
+    /// triple (wrong sender, wrong destination, or no such transfer).
+    pub ft_unauthorized_chunks_dropped: u64,
     pub policy_ticks: u64,
     pub switches_total: u64,
     pub degrade_transitions: u64,
@@ -1217,9 +1251,10 @@ pub struct Sfu {
     /// kinds (see [`sfu_high_water`]).
     dc_dropped_backpressure: u64,
     /// The same drops split by the kind of channel they would have been
-    /// written to. Today only `or-rel` fan-out writes, so only
-    /// `dc_rel_dropped_backpressure` can move; the tiers exist so a future
-    /// writer on another kind is measured on its own, not folded in.
+    /// written to. The reliable tier moves for reaction, whiteboard and
+    /// file-control fan-out, and the files tier for a file chunk relayed to
+    /// a receiver's `or-files` leg; the realtime tier has no writer yet, and
+    /// the tiers exist so each writer is measured on its own, not folded in.
     dc_rt_dropped_backpressure: u64,
     dc_rel_dropped_backpressure: u64,
     dc_files_dropped_backpressure: u64,
@@ -1257,6 +1292,22 @@ pub struct Sfu {
     ann_stale_session_dropped: u64,
     ann_permission_denied: u64,
     canvas_laser_relayed: u64,
+    /// Per-room authoritative file-transfer catalog, keyed by room id
+    /// exactly like `boards` and retained with it (an empty room keeps no
+    /// catalog). Bounded by the proto's offer caps per room, never by peer
+    /// input rate.
+    file_catalogs: HashMap<String, FileRoomCatalog>,
+    /// Per-participant file-offer limiters (5 offers per 10 s, burst 5),
+    /// keyed by label like `wb_limiters` and evicted on the same reap, so
+    /// memory is flat over a long run.
+    file_offer_limiters: HashMap<String, OfferRateLimiter>,
+    ft_offers: u64,
+    ft_withdraws: u64,
+    ft_pulls: u64,
+    ft_chunks_relayed: u64,
+    ft_bytes_relayed: u64,
+    ft_aborts_backpressure: u64,
+    ft_unauthorized_chunks_dropped: u64,
 }
 
 impl Sfu {
@@ -1340,6 +1391,15 @@ impl Sfu {
             ann_stale_session_dropped: 0,
             ann_permission_denied: 0,
             canvas_laser_relayed: 0,
+            file_catalogs: HashMap::new(),
+            file_offer_limiters: HashMap::new(),
+            ft_offers: 0,
+            ft_withdraws: 0,
+            ft_pulls: 0,
+            ft_chunks_relayed: 0,
+            ft_bytes_relayed: 0,
+            ft_aborts_backpressure: 0,
+            ft_unauthorized_chunks_dropped: 0,
         }
     }
 
@@ -1646,6 +1706,10 @@ impl Sfu {
         // (viewers are told at once) rather than waiting for the reap; the
         // stale screen-gate entry is cleaned by reap.
         self.ann_stop_share_for(label);
+        // Same for file state: offers are withdrawn and transfers aborted
+        // now. `drop_role` deliberately does not do this (a transport
+        // reconnect keeps the seat).
+        self.file_settle_label(label);
     }
 
     /// Disconnect only the sessions of one `role` carrying `label`: a
@@ -2640,6 +2704,10 @@ impl Sfu {
             if allowed {
                 self.wb_send_snapshot(&room, &label);
                 self.ann_send_snapshot(&room, &label);
+                // The offer list is tiny and replayed under the same one
+                // charge: a join's bucket bounds the work it can trigger, not
+                // a message count (see `file_send_offers`).
+                self.file_send_offers(&room, &label);
             } else {
                 tracing::debug!(
                     participant = %label,
@@ -2801,8 +2869,15 @@ impl Sfu {
                     );
                 }
             },
-            Err(DecodeError::UnknownOpcode(_)) => {
-                self.handle_canvas_msg(sender_client, label, room, kind, data, now_ms);
+            Err(DecodeError::UnknownOpcode(opcode)) => {
+                // File opcodes (0x40..=0x4F) are unknown to the datachannel
+                // decoder by design; the rest fall through to the canvas
+                // decoder, which owns the canvas opcode range.
+                if (0x40..=0x4F).contains(&opcode) {
+                    self.handle_files_msg(sender_client, label, room, kind, data, now_ms);
+                } else {
+                    self.handle_canvas_msg(sender_client, label, room, kind, data, now_ms);
+                }
             }
             Err(DecodeError::BadLength { expected: 2 })
                 if data.len() == 3 && data[1] == openroom_proto::canvas::OP_RESYNC_REQUEST =>
@@ -2968,10 +3043,13 @@ impl Sfu {
                 for c in self.clients.iter_mut().filter(|c| c.label == label) {
                     c.needs_resync = false;
                 }
-                // Domain 2 is the screen-annotation layer; the whiteboard
-                // (domain 1) is the only other domain decode accepts.
+                // Domain 2 is the screen-annotation layer, domain 3 the file
+                // offers; the whiteboard (domain 1) is the only other domain
+                // decode accepts.
                 if domain == RESYNC_DOMAIN_SCREEN_ANNOTATION {
                     self.ann_send_snapshot(room, label);
+                } else if domain == RESYNC_DOMAIN_FILES {
+                    self.file_send_offers(room, label);
                 } else {
                     self.wb_send_snapshot(room, label);
                 }
@@ -3187,6 +3265,274 @@ impl Sfu {
                     participant = %label,
                     channel_kind = ?kind,
                     "inbound canvas broadcast from a client ignored (the SFU is the only broadcaster)"
+                );
+            }
+        }
+    }
+
+    /// Handle one decoded file-transfer payload from `label` in `room`.
+    /// Reached from `handle_data_channel` when the datachannel decoder
+    /// refuses the opcode as unknown and it lies in the file range
+    /// `0x40..=0x4F`.
+    ///
+    /// Identity is always stamped here from the authenticated label
+    /// (`sender_id_for_participant`): the catalog overwrites a payload's
+    /// `peer_id` with the authoritative actor, and a broadcast variant
+    /// arriving from a client is a spoof attempt -- dropped and counted,
+    /// never relayed, never a disconnect. Offers and withdrawals fan out
+    /// room-wide on `or-rel`; pulls, acks, aborts and completions are
+    /// unicast to the counterpart's publisher leg; chunks relay sender ->
+    /// receiver on `or-files` only after the catalog matches the transfer
+    /// triple.
+    fn handle_files_msg(
+        &mut self,
+        sender_client: u64,
+        label: &str,
+        room: &str,
+        kind: DataChannelKind,
+        data: &[u8],
+        now_ms: u64,
+    ) {
+        let now = self
+            .started
+            .checked_add(Duration::from_millis(now_ms))
+            .unwrap_or(self.started);
+        let msg = match openroom_proto::files::decode(kind, data) {
+            Ok(m) => m,
+            Err(e) => {
+                self.wb_rejected_invalid += 1;
+                tracing::debug!(
+                    client = sender_client,
+                    participant = %label,
+                    channel_kind = ?kind,
+                    bytes = data.len(),
+                    error = ?e,
+                    "file decode failed, dropping"
+                );
+                return;
+            }
+        };
+        let actor_id = sender_id_for_participant(label);
+        match msg {
+            FileMsg::FileOfferSend {
+                size_bytes,
+                chunk_size,
+                sha256,
+                name,
+                mime,
+                ..
+            } => {
+                let allowed = self
+                    .file_offer_limiters
+                    .entry(label.to_string())
+                    .or_default()
+                    .allow(now);
+                if !allowed {
+                    // The file offer shares the reliable tier's drop counter
+                    // with the canvas: it is the same per-sender budget story.
+                    self.wb_rel_dropped_ratelimit += 1;
+                    tracing::debug!(
+                        client = sender_client,
+                        participant = %label,
+                        "file offer rate limited, dropping"
+                    );
+                    return;
+                }
+                let outcome = self
+                    .file_catalogs
+                    .entry(room.to_string())
+                    .or_default()
+                    .offer(
+                        label, actor_id, size_bytes, chunk_size, sha256, &name, &mime,
+                    );
+                match outcome {
+                    Ok(bytes) => {
+                        self.ft_offers += 1;
+                        self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                    }
+                    Err(r) => self.ft_note_reject(r, sender_client, label, room, "file_offer"),
+                }
+            }
+            FileMsg::FileWithdraw { file_id } => {
+                let outcome = self
+                    .file_catalogs
+                    .entry(room.to_string())
+                    .or_default()
+                    .withdraw(label, actor_id, file_id);
+                match outcome {
+                    Ok((broadcast, aborts)) => {
+                        self.ft_withdraws += 1;
+                        self.wb_fanout(room, DataChannelKind::Reliable, &broadcast);
+                        for (target, bytes) in aborts {
+                            self.file_unicast(&target, DataChannelKind::Reliable, &bytes);
+                        }
+                    }
+                    Err(r) => self.ft_note_reject(r, sender_client, label, room, "file_withdraw"),
+                }
+            }
+            FileMsg::FilePullStart {
+                file_id,
+                transfer_id,
+                initial_credits,
+                ..
+            } => {
+                // The payload's peer_id is ignored: the receiver is the
+                // authenticated sender of this message, and the catalog
+                // stamps that id into the forwarded frame.
+                let outcome = self
+                    .file_catalogs
+                    .entry(room.to_string())
+                    .or_default()
+                    .pull(label, actor_id, file_id, transfer_id, initial_credits);
+                match outcome {
+                    Ok((sender_label, bytes)) => {
+                        self.ft_pulls += 1;
+                        self.file_unicast(&sender_label, DataChannelKind::Reliable, &bytes);
+                    }
+                    Err(r) => self.ft_note_reject(r, sender_client, label, room, "file_pull"),
+                }
+            }
+            FileMsg::FileAck {
+                transfer_id,
+                next_expected_chunk,
+                grant_credits,
+                ..
+            } => {
+                let outcome = self.file_catalogs.entry(room.to_string()).or_default().ack(
+                    label,
+                    actor_id,
+                    transfer_id,
+                    next_expected_chunk,
+                    grant_credits,
+                );
+                match outcome {
+                    Ok((target, bytes)) => {
+                        self.file_unicast(&target, DataChannelKind::Reliable, &bytes);
+                    }
+                    Err(r) => self.ft_note_reject(r, sender_client, label, room, "file_ack"),
+                }
+            }
+            FileMsg::FileAbort {
+                transfer_id,
+                reason,
+                ..
+            } => {
+                let outcome = self
+                    .file_catalogs
+                    .entry(room.to_string())
+                    .or_default()
+                    .abort(label, actor_id, transfer_id, reason);
+                match outcome {
+                    Ok((target, bytes)) => {
+                        self.file_unicast(&target, DataChannelKind::Reliable, &bytes);
+                    }
+                    Err(r) => self.ft_note_reject(r, sender_client, label, room, "file_abort"),
+                }
+            }
+            FileMsg::FileComplete {
+                transfer_id,
+                verified_sha256,
+                ..
+            } => {
+                let outcome = self
+                    .file_catalogs
+                    .entry(room.to_string())
+                    .or_default()
+                    .complete(label, actor_id, transfer_id, verified_sha256);
+                match outcome {
+                    Ok((target, bytes)) => {
+                        self.file_unicast(&target, DataChannelKind::Reliable, &bytes);
+                    }
+                    Err(r) => self.ft_note_reject(r, sender_client, label, room, "file_complete"),
+                }
+            }
+            FileMsg::FileChunk {
+                transfer_id,
+                dest_peer_id,
+                chunk_idx,
+                data: chunk_data,
+                ..
+            } => {
+                let outcome = self
+                    .file_catalogs
+                    .entry(room.to_string())
+                    .or_default()
+                    .chunk(
+                        actor_id,
+                        dest_peer_id,
+                        transfer_id,
+                        chunk_idx,
+                        chunk_data.len(),
+                    );
+                let receiver_label = match outcome {
+                    Ok(Some(receiver)) => receiver,
+                    Ok(None) => return,
+                    Err(r) => {
+                        self.ft_unauthorized_chunks_dropped += 1;
+                        tracing::debug!(
+                            client = sender_client,
+                            participant = %label,
+                            room = %room,
+                            transfer_id,
+                            dest_peer_id,
+                            chunk_idx,
+                            reject = ?r,
+                            "file chunk did not match a registered transfer, dropping"
+                        );
+                        return;
+                    }
+                };
+                let legs = self
+                    .clients
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.label == receiver_label)
+                    .map(|(i, c)| (i, c.role, c.channels.files.is_some()));
+                let Some(idx) = pub_leg(legs) else {
+                    tracing::debug!(
+                        participant = %receiver_label,
+                        transfer_id,
+                        "file chunk has no receiver files channel, dropping"
+                    );
+                    return;
+                };
+                // The high-water check runs before the write, so a receiver
+                // that is not draining produces an explicit abort for both
+                // ends instead of a silently dropped chunk.
+                let over = channel_over_high_water(&mut self.clients[idx], DataChannelKind::Files);
+                let write = if over {
+                    WriteOutcome::DroppedBackpressure
+                } else {
+                    try_write_channel(&mut self.clients[idx], DataChannelKind::Files, data)
+                };
+                match write {
+                    WriteOutcome::Written => {
+                        self.clients[idx].dirty = true;
+                        self.ft_chunks_relayed += 1;
+                        self.ft_bytes_relayed += chunk_data.len() as u64;
+                    }
+                    WriteOutcome::DroppedBackpressure => {
+                        self.note_dc_backpressure(DataChannelKind::Files);
+                        self.ft_aborts_backpressure += 1;
+                        let aborts = self
+                            .file_catalogs
+                            .get_mut(room)
+                            .map(|c| c.abort_transfer(transfer_id, FileAbortReason::Backpressure))
+                            .unwrap_or_default();
+                        for (target, bytes) in aborts {
+                            self.file_unicast(&target, DataChannelKind::Reliable, &bytes);
+                        }
+                    }
+                    WriteOutcome::NoChannel => {}
+                }
+            }
+            FileMsg::FileOfferBroadcast { .. } | FileMsg::FileWithdrawBroadcast { .. } => {
+                self.wb_rejected_spoof += 1;
+                tracing::debug!(
+                    client = sender_client,
+                    participant = %label,
+                    channel_kind = ?kind,
+                    "inbound file broadcast from a client ignored (the SFU is the only broadcaster)"
                 );
             }
         }
@@ -3640,6 +3986,130 @@ impl Sfu {
             op = %op,
             reject = ?reject,
             "screen annotation op rejected"
+        );
+    }
+
+    // --- file transfer -----------------------------------------------------
+
+    /// Unicast one encoded file payload to `label`'s first publisher leg with
+    /// `kind` open -- the same targeting rule as `wb_fanout` /
+    /// `wb_send_snapshot`: a subscriber leg is never written. Returns whether
+    /// the payload was queued.
+    fn file_unicast(&mut self, label: &str, kind: DataChannelKind, bytes: &[u8]) -> bool {
+        let legs = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.label == label)
+            .map(|(i, c)| (i, c.role, c.channels.get(kind).is_some()));
+        let Some(idx) = pub_leg(legs) else {
+            return false;
+        };
+        self.wb_write_one(idx, kind, bytes)
+    }
+
+    /// Unicast every outstanding file offer in `room` to `label`, in file-id
+    /// order, on `or-rel` -- what a late joiner (or a domain-3 resync) needs
+    /// to rebuild the offer list. A room with no offers sends nothing.
+    ///
+    /// The join path calls this under the shared `allow_snapshot` charge: the
+    /// frames are tiny (at most the offer cap, tens of KB) and the one charge
+    /// already bounds the work a join can trigger, so a second bucket would
+    /// only make a join's automatic replay compete with its own resync. An
+    /// explicit resync is charged to its own domain-3 bucket before this.
+    fn file_send_offers(&mut self, room: &str, label: &str) {
+        let frames = match self.file_catalogs.get(room) {
+            Some(catalog) => catalog.offer_broadcasts_for_late_joiner(),
+            None => return,
+        };
+        if frames.is_empty() {
+            return;
+        }
+        let legs = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.label == label)
+            .map(|(i, c)| (i, c.role, c.channels.rel.is_some()));
+        let Some(idx) = pub_leg(legs) else {
+            return;
+        };
+        for bytes in frames {
+            if !self.wb_write_one(idx, DataChannelKind::Reliable, &bytes) {
+                break;
+            }
+        }
+    }
+
+    /// Settle `label`'s file state when the participant leaves for good (a
+    /// room-level departure, or ICE death of its last leg): every offer it
+    /// still holds is withdrawn as `SenderLeft`, and every transfer it is
+    /// either end of is aborted, with the withdraw broadcasts fanned out to
+    /// the room and the abort frames unicast to the surviving legs.
+    ///
+    /// `drop_role` deliberately never calls this: a publisher transport
+    /// reconnect keeps the seat, and the new leg rejoins under the same
+    /// label. Only `drop_label` and the reap tear file state down.
+    fn file_settle_label(&mut self, label: &str) {
+        let mut rooms: Vec<String> = Vec::new();
+        for c in &self.clients {
+            if c.label == label && !rooms.contains(&c.room) {
+                rooms.push(c.room.clone());
+            }
+        }
+        // The reap runs after the dead clients were removed, so the rooms
+        // with state for the label come from the catalogs themselves.
+        for (room, catalog) in &self.file_catalogs {
+            if catalog.has_peer(label) && !rooms.contains(room) {
+                rooms.push(room.clone());
+            }
+        }
+        let mut withdrawals: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
+        let mut aborts: Vec<(String, Vec<u8>)> = Vec::new();
+        for room in rooms {
+            let Some(catalog) = self.file_catalogs.get_mut(&room) else {
+                continue;
+            };
+            let (broadcasts, mut sender_aborts) = catalog.sender_left(label);
+            let receiver_aborts = catalog.receiver_left(label);
+            if !broadcasts.is_empty() {
+                withdrawals.push((room.clone(), broadcasts));
+            }
+            aborts.append(&mut sender_aborts);
+            aborts.extend(receiver_aborts);
+        }
+        for (room, broadcasts) in withdrawals {
+            tracing::debug!(
+                room = %room,
+                participant = %label,
+                "file offers withdrawn (sender left)"
+            );
+            for bytes in broadcasts {
+                self.wb_fanout(&room, DataChannelKind::Reliable, &bytes);
+            }
+        }
+        for (target, bytes) in aborts {
+            self.file_unicast(&target, DataChannelKind::Reliable, &bytes);
+        }
+    }
+
+    /// Charge one refused file op to its counter and DEBUG-log it. A refusal
+    /// never disconnects the peer. File refusals share the canvas reject
+    /// counters (the same plane, the same peer-visible outcome: nothing
+    /// sent), exactly as annotation refusals do.
+    fn ft_note_reject(&mut self, reject: FtReject, client: u64, label: &str, room: &str, op: &str) {
+        match reject {
+            FtReject::PermissionDenied => self.wb_rejected_permission += 1,
+            FtReject::NotFound | FtReject::Invalid => self.wb_rejected_invalid += 1,
+            FtReject::Busy | FtReject::Cap => self.wb_rejected_cap += 1,
+        }
+        tracing::debug!(
+            client = client,
+            participant = %label,
+            room = %room,
+            op = %op,
+            reject = ?reject,
+            "file op rejected"
         );
     }
 
@@ -4187,6 +4657,7 @@ impl Sfu {
             if !self.clients.iter().any(|c| c.label == label) {
                 self.reaction_limiters.remove(&label);
                 self.wb_limiters.remove(&label);
+                self.file_offer_limiters.remove(&label);
                 // A departed presenter's screen gate and annotation share
                 // must not outlive its last leg. `drop_role` deliberately
                 // does not revoke (a transport reconnect keeps the seat), and
@@ -4208,6 +4679,9 @@ impl Sfu {
                         ownerless_rooms.push(room.clone());
                     }
                 }
+                // File state dies with the label's last leg too: offers are
+                // withdrawn and transfers aborted to the surviving peers.
+                self.file_settle_label(&label);
             }
         }
         for (room, bytes) in ann_stops {
@@ -4234,6 +4708,8 @@ impl Sfu {
             self.clients.iter().map(|c| c.room.clone()).collect();
         self.boards.retain(|room, _| live_rooms.contains(room));
         self.annotations.retain(|room, _| live_rooms.contains(room));
+        self.file_catalogs
+            .retain(|room, _| live_rooms.contains(room));
         self.dirty_map = true;
     }
 
@@ -4288,6 +4764,13 @@ impl Sfu {
             ann_stale_session_dropped: self.ann_stale_session_dropped,
             ann_permission_denied: self.ann_permission_denied,
             canvas_laser_relayed: self.canvas_laser_relayed,
+            ft_offers: self.ft_offers,
+            ft_withdraws: self.ft_withdraws,
+            ft_pulls: self.ft_pulls,
+            ft_chunks_relayed: self.ft_chunks_relayed,
+            ft_bytes_relayed: self.ft_bytes_relayed,
+            ft_aborts_backpressure: self.ft_aborts_backpressure,
+            ft_unauthorized_chunks_dropped: self.ft_unauthorized_chunks_dropped,
             budget_kbps: self.cfg.budget_bps / 1000,
             screen_kbps: self.cfg.screen_bps / 1000,
             loop_iters: self.loop_iters,
@@ -5929,5 +6412,63 @@ mod tests {
         );
         // A room that never had an annotation entry still has nothing to send.
         assert_eq!(sfu.ann_state_target("never-had-a-share", "p1"), None);
+    }
+
+    // --- file transfer wiring ----------------------------------------------
+
+    /// An offer from a client reaches the room catalog and is counted. No
+    /// channel is open in this harness, so nothing is written to the wire;
+    /// the catalog side is what this pins.
+    #[test]
+    fn a_file_offer_is_catalogued_and_counted() {
+        let mut sfu = new_sfu();
+        let id = accept_pub(&mut sfu, "p1");
+        let bytes = openroom_proto::files::encode_file_offer_send(
+            0,
+            1024,
+            openroom_proto::files::FILE_CHUNK_SIZE,
+            [7; 32],
+            "a.txt",
+            "text/plain",
+        );
+        sfu.handle_data_channel(id, "p1", "", DataChannelKind::Reliable, &bytes, 0);
+        assert_eq!(sfu.ft_offers, 1);
+        assert_eq!(
+            sfu.file_catalogs.get("").map(FileRoomCatalog::offer_count),
+            Some(1)
+        );
+    }
+
+    /// The broadcast variants are server-only: a client sending one is a
+    /// spoof attempt, counted and dropped, exactly like a canvas broadcast.
+    #[test]
+    fn a_client_file_broadcast_is_a_spoof() {
+        let mut sfu = new_sfu();
+        let id = accept_pub(&mut sfu, "p1");
+        let bytes = openroom_proto::files::encode_file_offer_broadcast(
+            1,
+            2,
+            1024,
+            openroom_proto::files::FILE_CHUNK_SIZE,
+            [0; 32],
+            "a.txt",
+            "",
+        );
+        sfu.handle_data_channel(id, "p1", "", DataChannelKind::Reliable, &bytes, 0);
+        assert_eq!(sfu.wb_rejected_spoof, 1);
+        assert_eq!(sfu.ft_offers, 0);
+    }
+
+    /// A chunk whose triple matches no registered transfer is dropped and
+    /// counted -- never relayed -- even when its sender is a real peer.
+    #[test]
+    fn a_chunk_for_an_unregistered_transfer_is_dropped_never_relayed() {
+        let mut sfu = new_sfu();
+        let id = accept_pub(&mut sfu, "p1");
+        let bytes = openroom_proto::files::encode_file_chunk(50, 9, 0, false, &[1, 2, 3]);
+        sfu.handle_data_channel(id, "p1", "", DataChannelKind::Files, &bytes, 0);
+        assert_eq!(sfu.ft_unauthorized_chunks_dropped, 1);
+        assert_eq!(sfu.ft_chunks_relayed, 0);
+        assert_eq!(sfu.ft_bytes_relayed, 0);
     }
 }

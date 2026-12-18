@@ -693,6 +693,100 @@
   padding: 0 var(--sp-3);
 }
 
+/* Files (Phase 4C): offer cards above the chat composer. */
+.files-area {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+}
+
+.file-tools {
+  display: flex;
+  gap: var(--sp-2);
+}
+
+.file-attach {
+  min-height: 34px;
+  padding: 0 var(--sp-3);
+  font-size: 0.8rem;
+}
+
+.files-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.file-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.file-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.86rem;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-danger {
+  flex: 0 0 auto;
+}
+
+.file-meta {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.file-status {
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.file-status.muted {
+  color: var(--text-muted);
+}
+
+.file-status.saved {
+  color: var(--ok);
+}
+
+.file-status.failed {
+  color: var(--danger);
+}
+
+.file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.file-action {
+  min-height: 30px;
+  padding: 0 var(--sp-2);
+  font-size: 0.78rem;
+}
+
 .stage-empty {
   display: grid;
   place-content: center;

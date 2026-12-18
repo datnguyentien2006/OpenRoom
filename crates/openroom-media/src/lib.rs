@@ -10,6 +10,7 @@
 //! rewrite.
 
 pub mod annotation;
+pub mod files;
 pub mod sfu;
 mod trace;
 pub mod whiteboard;

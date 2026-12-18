@@ -19,12 +19,14 @@
 //! | [`join`] | the join/leave state machine and the errors it can end in |
 //! | [`http`] | the typed REST calls, over an injected transport |
 //! | [`reactions`] | the on-screen reaction overlay: lifetimes and caps, no rendering |
+//! | [`files`] | file-name safety, transfer credit/ack state machines, and the offer catalog |
 //!
 //! The token never touches the disk. That is not a comment on a struct, it is
 //! the shape of the type: [`secret::Secret`] implements no `Display`, no
 //! `Serialize`, and a redacting `Debug`.
 
 pub mod canvas;
+pub mod files;
 pub mod http;
 pub mod join;
 pub mod reactions;

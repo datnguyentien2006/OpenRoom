@@ -27,6 +27,7 @@
 //! the measured CPU and the decoders, both of which live here. The screen sets a
 //! tile's priority and reads the policy's decision back out of the snapshot.
 
+use std::collections::VecDeque;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -64,6 +65,7 @@ use openroom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 use openroom_proto::api::{JoinRoom, VideoKind};
 use openroom_proto::canvas::CanvasMsg;
 use openroom_proto::datachannel::{DataChannelKind, ReactionKind};
+use openroom_proto::files::FileMsg;
 use openroom_proto::ws::{ChatLine, RosterEntry};
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
@@ -127,6 +129,9 @@ fn forward_channel_events(
             }
             ChannelEvent::Canvas(msg) => {
                 let _ = events.unbounded_send(Event::Canvas(msg));
+            }
+            ChannelEvent::Files(msg) => {
+                let _ = events.unbounded_send(Event::Files(msg));
             }
             ChannelEvent::Open { kind } => {
                 if let Some((rt, rel, files)) = note_channel_ready(ready, kind, true) {
@@ -1385,6 +1390,43 @@ enum SendCmd {
         kind: DataChannelKind,
         bytes: Vec<u8>,
     },
+    /// Write one already-encoded file control message (offer, withdraw,
+    /// pull start, ack, abort, complete) on the reliable data channel. These
+    /// are small and rare, so they are written at once - only the bulk chunk
+    /// stream needs the pacer.
+    FileControl(Vec<u8>),
+    /// Queue one already-encoded file chunk for the `or-files` channel. The
+    /// send thread's pacer ([`drain_file_queue`]) writes it a few at a time,
+    /// staying under [`FILE_CHUNK_BUFFERED_LIMIT`], so a full file queue can
+    /// never head-of-line block the audio the same thread carries.
+    FileChunk(Vec<u8>),
+}
+
+/// Most file chunks one send pass writes. The pass also carries the microphone
+/// at a 1 ms cadence, so the file stream is deliberately given a small slice:
+/// four 32 KiB chunks is 128 KiB per millisecond at the tick rate - far faster
+/// than a real link drains - while keeping any one pass short.
+const FILE_CHUNKS_PER_PASS: usize = 4;
+
+/// The `or-files` buffered amount at which the pacer stops writing. Half the
+/// channel's own high-water ceiling (`FILES_HIGH_WATER_BYTES`, 512 KiB): the
+/// pacer stops well before `Sender::write_data` would start refusing, so a
+/// chunk is never dropped for backpressure it could have avoided.
+const FILE_CHUNK_BUFFERED_LIMIT: usize = 256 * 1024;
+
+/// How many file chunks one pass may write, from the channel's buffered amount
+/// and the chunks queued: none once the channel is at
+/// [`FILE_CHUNK_BUFFERED_LIMIT`], else at most [`FILE_CHUNKS_PER_PASS`].
+///
+/// `buffered` is `None` when this session did not offer the files channel (or
+/// it is gone). That is not "backed up": an attempt is allowed and
+/// `write_data` itself refuses if the channel really is closed - refusing
+/// here too would stall a queue that a reopened channel could drain.
+fn chunks_to_drain(buffered: Option<usize>, queued: usize) -> usize {
+    match buffered {
+        Some(buffered) if buffered >= FILE_CHUNK_BUFFERED_LIMIT => 0,
+        _ => queued.min(FILE_CHUNKS_PER_PASS),
+    }
 }
 
 /// The far-end reference the loop hands the send thread: a block the speaker
@@ -1598,6 +1640,22 @@ impl AudioSend {
         }
     }
 
+    /// Ask the send thread to write one encoded file control message on the
+    /// reliable channel (offer, withdraw, pull start, ack, abort, complete).
+    fn send_file_control(&self, bytes: Vec<u8>) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(SendCmd::FileControl(bytes));
+        }
+    }
+
+    /// Ask the send thread to queue one encoded file chunk for the paced
+    /// `or-files` stream (see [`SendCmd::FileChunk`]).
+    fn send_file_chunk(&self, bytes: Vec<u8>) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(SendCmd::FileChunk(bytes));
+        }
+    }
+
     /// Whether the worker is still running. It ends itself when the RTP session
     /// does, so a `false` is the loop's cue to forget the handle: nothing more
     /// is being sent, and the dock must not keep offering a microphone.
@@ -1676,6 +1734,12 @@ struct SendState {
     /// the media loop only emits the snapshot (the subscriber leg has no data
     /// channels).
     channel_ready: ChannelReadyState,
+    /// Encoded file chunks waiting for the `or-files` channel, drained by the
+    /// pacer a few per pass ([`drain_file_queue`]). Bounded in practice by the
+    /// receiver's credit window (at most a handful of 32 KiB chunks), so no
+    /// cap of its own is needed - the sender never queues more than the
+    /// receiver has granted.
+    file_queue: VecDeque<Vec<u8>>,
 }
 
 impl SendState {
@@ -1694,6 +1758,7 @@ impl SendState {
             loopback_stop_since: None,
             aec_enabled: Arc::new(AtomicBool::new(true)),
             channel_ready: Arc::new(Mutex::new([false; 3])),
+            file_queue: VecDeque::new(),
         }
     }
 }
@@ -1728,6 +1793,23 @@ trait SendSession: PacketSink {
     fn send_canvas(&mut self, _kind: DataChannelKind, _bytes: &[u8]) -> bool {
         false
     }
+    /// Write one encoded file control message on the reliable data channel.
+    /// Test sinks have no session and refuse (the default); the publisher
+    /// writes.
+    fn send_file_control(&mut self, _bytes: &[u8]) -> bool {
+        false
+    }
+    /// Write one encoded file chunk on the files data channel. Test sinks
+    /// have no session and refuse (the default); the publisher writes.
+    fn send_file_chunk(&mut self, _bytes: &[u8]) -> bool {
+        false
+    }
+    /// Bytes queued on the files channel and not yet on the wire, or `None`
+    /// when this session did not offer it. The pacer reads this before every
+    /// chunk (test sinks report nothing to pace).
+    fn buffered_files(&mut self) -> Option<usize> {
+        None
+    }
     /// Data-channel happenings since the last drain. Empty for test sinks.
     fn drain_channel_events(&mut self) -> Vec<ChannelEvent> {
         Vec::new()
@@ -1758,9 +1840,52 @@ impl SendSession for AudioSender {
         AudioSender::send_canvas(self, kind, bytes)
     }
 
+    fn send_file_control(&mut self, bytes: &[u8]) -> bool {
+        self.write_data(DataChannelKind::Reliable, bytes)
+    }
+
+    fn send_file_chunk(&mut self, bytes: &[u8]) -> bool {
+        self.write_data(DataChannelKind::Files, bytes)
+    }
+
+    fn buffered_files(&mut self) -> Option<usize> {
+        self.buffered_amount(DataChannelKind::Files)
+    }
+
     fn drain_channel_events(&mut self) -> Vec<ChannelEvent> {
         self.take_channel_events()
     }
+}
+
+/// The anti-head-of-line pacer: write queued file chunks while the files
+/// channel has room, at most [`FILE_CHUNKS_PER_PASS`] per pass and never past
+/// [`FILE_CHUNK_BUFFERED_LIMIT`]. Returns how many chunks were written.
+///
+/// The buffered amount is re-read before every chunk, because writing is what
+/// fills it: a burst that starts under the limit can reach it mid-pass and the
+/// next chunk must then wait for the wire to drain. A refused write puts the
+/// chunk back at the front and ends the pass - the channel is closed or over
+/// its own high-water, and retrying next pass is cheaper than dropping data.
+fn drain_file_queue<Se: SendSession + ?Sized>(
+    queue: &mut VecDeque<Vec<u8>>,
+    session: &mut Se,
+) -> usize {
+    let mut drained = 0;
+    while drained < FILE_CHUNKS_PER_PASS {
+        if chunks_to_drain(session.buffered_files(), queue.len()) == 0 {
+            break;
+        }
+        let Some(payload) = queue.pop_front() else {
+            break;
+        };
+        if session.send_file_chunk(&payload) {
+            drained += 1;
+        } else {
+            queue.push_front(payload);
+            break;
+        }
+    }
+    drained
 }
 
 /// Drain up to one pass's bound of encoded video access units from the slot
@@ -1865,6 +1990,10 @@ where
         Ok(SendCmd::Canvas { kind, bytes }) => {
             let _ = session.send_canvas(kind, &bytes);
         }
+        Ok(SendCmd::FileControl(bytes)) => {
+            let _ = session.send_file_control(&bytes);
+        }
+        Ok(SendCmd::FileChunk(bytes)) => state.file_queue.push_back(bytes),
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Err(mpsc::RecvTimeoutError::Disconnected) => return SendStep::Closed,
     }
@@ -1894,6 +2023,10 @@ where
             SendCmd::Canvas { kind, bytes } => {
                 let _ = session.send_canvas(kind, &bytes);
             }
+            SendCmd::FileControl(bytes) => {
+                let _ = session.send_file_control(&bytes);
+            }
+            SendCmd::FileChunk(bytes) => state.file_queue.push_back(bytes),
         }
     }
     // A device the backend reported gone (an unplug, or its route moved) must
@@ -2017,6 +2150,10 @@ where
     if !happenings.is_empty() {
         forward_channel_events(events, &state.channel_ready, happenings);
     }
+    // The file chunk pacer runs last: bulk file data is the least urgent
+    // traffic on this thread, and the bounded drain keeps the pass short.
+    // `serve` below is what puts the written chunks on the wire.
+    let _ = drain_file_queue(&mut state.file_queue, session);
     if !session.serve(SEND_TICK) {
         return SendStep::Session;
     }
@@ -2168,11 +2305,17 @@ fn send_worker(
     log_send(&path, &sender, &output_delay);
 }
 
-/// The only command a data-only publisher can act on: a reaction, written on
-/// the reliable channel. Everything else needs a capture path it does not
-/// have (mute, microphone switch, screen, share audio), so it is ignored -
-/// the dock offers none of those controls over a publisher with no media.
-fn handle_data_only_command(command: SendCmd, sender: &mut AudioSender) {
+/// The commands a data-only publisher can act on: a reaction and a canvas
+/// message on the reliable channel, a file control written at once, and a
+/// file chunk queued for the pacer. Everything else needs a capture path it
+/// does not have (mute, microphone switch, screen, share audio), so it is
+/// ignored - the dock offers none of those controls over a publisher with no
+/// media.
+fn handle_data_only_command(
+    command: SendCmd,
+    sender: &mut AudioSender,
+    file_queue: &mut VecDeque<Vec<u8>>,
+) {
     match command {
         SendCmd::Reaction(kind) => {
             let _ = sender.send_reaction(kind);
@@ -2180,6 +2323,10 @@ fn handle_data_only_command(command: SendCmd, sender: &mut AudioSender) {
         SendCmd::Canvas { kind, bytes } => {
             let _ = sender.send_canvas(kind, &bytes);
         }
+        SendCmd::FileControl(bytes) => {
+            let _ = sender.write_data(DataChannelKind::Reliable, &bytes);
+        }
+        SendCmd::FileChunk(bytes) => file_queue.push_back(bytes),
         _ => {}
     }
 }
@@ -2230,19 +2377,24 @@ fn data_only_worker(
     if ready.send(Ok(())).is_err() {
         return;
     }
+    let mut file_queue: VecDeque<Vec<u8>> = VecDeque::new();
     loop {
         match commands.recv_timeout(DATA_ONLY_TICK) {
-            Ok(command) => handle_data_only_command(command, &mut sender),
+            Ok(command) => handle_data_only_command(command, &mut sender, &mut file_queue),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         while let Ok(command) = commands.try_recv() {
-            handle_data_only_command(command, &mut sender);
+            handle_data_only_command(command, &mut sender, &mut file_queue);
         }
         let happenings = sender.take_channel_events();
         if !happenings.is_empty() {
             forward_channel_events(&events, &channel_ready, happenings);
         }
+        // The pacer, once per 20 ms tick here: the data-only leg has no capture
+        // cadence to protect, but the same bounded drain keeps a chunk burst
+        // from monopolising the loop.
+        let _ = drain_file_queue(&mut file_queue, &mut sender);
         if !sender.pump(DATA_ONLY_TICK).alive {
             break;
         }
@@ -2992,6 +3144,15 @@ pub enum Command {
         kind: DataChannelKind,
         bytes: Vec<u8>,
     },
+    /// Write one encoded file control message on the publisher's reliable data
+    /// channel: the proto file encoding of an offer, withdraw, pull start, ack,
+    /// abort or complete. The publisher owns the only data channels every
+    /// meeting has, so this is the one route these messages travel.
+    SendFileControl(Vec<u8>),
+    /// Queue one encoded file chunk for the publisher's paced `or-files`
+    /// stream. The send thread holds it until the channel drains (see
+    /// [`SendCmd::FileChunk`]), so the UI never blocks on bulk data.
+    SendFileChunk(Vec<u8>),
 }
 
 /// The microphone state the UI shows, read from the send path's one policy.
@@ -3147,6 +3308,12 @@ pub enum Event {
     /// whiteboard state machine in `crate::whiteboard` owns what each
     /// variant means; broadcasts are the common case.
     Canvas(CanvasMsg),
+    /// A file-transfer message arrived on a publisher data channel, already
+    /// decoded and channel-checked by the proto files decoder: an offer or a
+    /// withdraw broadcast, a pull, an ack, an abort or a complete on `or-rel`,
+    /// or one chunk of file data on `or-files`. The app's file state machine
+    /// (`crate::app`'s `FilesState`) owns what each variant means.
+    Files(FileMsg),
 }
 
 /// A cheap, shareable handle to the media thread, in the shape of
@@ -4465,6 +4632,20 @@ fn run_inner(
                     p.send_canvas(kind, bytes);
                 } else {
                     tracing::debug!("canvas dropped: no publisher");
+                }
+            }
+            Ok(Command::SendFileControl(bytes)) => {
+                if let Some(p) = &publisher {
+                    p.send_file_control(bytes);
+                } else {
+                    tracing::debug!("file control dropped: no publisher");
+                }
+            }
+            Ok(Command::SendFileChunk(bytes)) => {
+                if let Some(p) = &publisher {
+                    p.send_file_chunk(bytes);
+                } else {
+                    tracing::debug!("file chunk dropped: no publisher");
                 }
             }
             Ok(Command::SetCamEnabled(on)) => {
@@ -7691,6 +7872,191 @@ mod tests {
         fn connected(&self) -> bool {
             true
         }
+    }
+
+    /// A session with no socket that records the file chunks it was asked to
+    /// write and reports a settable buffered amount, for the pacer tests.
+    struct FilePacingSession {
+        buffered: Option<usize>,
+        /// Bytes the "wire" gains per written chunk, so a test can watch the
+        /// buffered amount cross the limit mid-pass.
+        buffered_growth: usize,
+        written: Vec<Vec<u8>>,
+    }
+
+    impl PacketSink for FilePacingSession {
+        fn write_audio(&mut self, _packet: &[u8], _rtp_ms: u64) -> bool {
+            true
+        }
+    }
+
+    impl SendSession for FilePacingSession {
+        fn serve(&mut self, _wait: Duration) -> bool {
+            true
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+
+        fn send_file_chunk(&mut self, bytes: &[u8]) -> bool {
+            self.written.push(bytes.to_vec());
+            self.buffered = self
+                .buffered
+                .map(|buffered| buffered + self.buffered_growth);
+            true
+        }
+
+        fn buffered_files(&mut self) -> Option<usize> {
+            self.buffered
+        }
+    }
+
+    #[test]
+    fn chunks_to_drain_stops_at_the_buffer_limit_and_caps_the_burst() {
+        // No channel to ask about is not "backed up": an attempt is allowed
+        // (the write itself refuses a closed channel).
+        assert_eq!(chunks_to_drain(None, 0), 0);
+        assert_eq!(chunks_to_drain(None, 10), FILE_CHUNKS_PER_PASS);
+        assert_eq!(chunks_to_drain(Some(0), 10), FILE_CHUNKS_PER_PASS);
+        // Never more than queued.
+        assert_eq!(chunks_to_drain(Some(0), 2), 2);
+        // The limit is the boundary, not a margin: one byte under still drains.
+        assert_eq!(
+            chunks_to_drain(Some(FILE_CHUNK_BUFFERED_LIMIT - 1), 10),
+            FILE_CHUNKS_PER_PASS
+        );
+        assert_eq!(chunks_to_drain(Some(FILE_CHUNK_BUFFERED_LIMIT), 10), 0);
+        assert_eq!(chunks_to_drain(Some(1024 * 1024), 10), 0);
+    }
+
+    #[test]
+    fn the_pacer_writes_at_most_four_chunks_per_pass_in_order() {
+        let mut queue: VecDeque<Vec<u8>> = (0..10u8).map(|i| vec![i]).collect();
+        let mut session = FilePacingSession {
+            buffered: Some(0),
+            buffered_growth: 0,
+            written: Vec::new(),
+        };
+        assert_eq!(
+            drain_file_queue(&mut queue, &mut session),
+            FILE_CHUNKS_PER_PASS
+        );
+        assert_eq!(session.written.len(), FILE_CHUNKS_PER_PASS);
+        assert_eq!(queue.len(), 6);
+        // The next pass continues where the last stopped, in order: the
+        // channel is ordered, so a reordered queue would corrupt the file.
+        assert_eq!(
+            drain_file_queue(&mut queue, &mut session),
+            FILE_CHUNKS_PER_PASS
+        );
+        let expected: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i]).collect();
+        assert_eq!(session.written, expected);
+    }
+
+    #[test]
+    fn the_pacer_stops_while_the_channel_is_backed_up() {
+        let mut queue: VecDeque<Vec<u8>> = (0..3u8).map(|i| vec![i]).collect();
+        let mut session = FilePacingSession {
+            buffered: Some(FILE_CHUNK_BUFFERED_LIMIT),
+            buffered_growth: 0,
+            written: Vec::new(),
+        };
+        assert_eq!(drain_file_queue(&mut queue, &mut session), 0);
+        assert!(session.written.is_empty());
+        assert_eq!(queue.len(), 3, "a backed-up channel dropped chunks");
+        // Once the wire drains, the same queue goes out.
+        session.buffered = Some(0);
+        assert_eq!(drain_file_queue(&mut queue, &mut session), 3);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn file_messages_are_forwarded_to_the_ui_beside_the_channel_readiness() {
+        // The send thread is the only leg with data channels; a file message
+        // decoded there must reach the app as its own event, and an open of the
+        // files channel must still update the merged readiness snapshot.
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let ready: ChannelReadyState = Arc::new(Mutex::new([false; 3]));
+        forward_channel_events(
+            &tx,
+            &ready,
+            vec![
+                ChannelEvent::Files(FileMsg::FileWithdraw { file_id: 9 }),
+                ChannelEvent::Open {
+                    kind: DataChannelKind::Files,
+                },
+            ],
+        );
+        let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            matches!(
+                events.first(),
+                Some(Event::Files(FileMsg::FileWithdraw { file_id: 9 }))
+            ),
+            "the file message did not reach the UI: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.get(1),
+                Some(Event::DataChannelsReady {
+                    files: true,
+                    rel: false,
+                    ..
+                })
+            ),
+            "the files channel open did not reach the readiness snapshot: {events:?}"
+        );
+    }
+
+    #[test]
+    fn the_pacer_rechecks_the_buffer_before_every_chunk() {
+        // The anti-head-of-line rule: writing is what fills the channel, so a
+        // burst that starts under the limit must stop as soon as a write takes
+        // it to the limit - not finish its four-chunk allowance first.
+        let mut queue: VecDeque<Vec<u8>> = (0..8u8).map(|i| vec![i]).collect();
+        let mut session = FilePacingSession {
+            buffered: Some(FILE_CHUNK_BUFFERED_LIMIT - 64 * 1024),
+            buffered_growth: 64 * 1024,
+            written: Vec::new(),
+        };
+        assert_eq!(
+            drain_file_queue(&mut queue, &mut session),
+            1,
+            "the pacer kept writing after the channel reached its limit"
+        );
+        assert_eq!(session.written, vec![vec![0u8]]);
+        assert_eq!(queue.len(), 7, "the unwritten chunks were dropped");
+    }
+
+    #[test]
+    fn a_refused_file_chunk_stays_at_the_front_of_the_queue() {
+        struct RefusingSession;
+
+        impl PacketSink for RefusingSession {
+            fn write_audio(&mut self, _packet: &[u8], _rtp_ms: u64) -> bool {
+                true
+            }
+        }
+
+        impl SendSession for RefusingSession {
+            fn serve(&mut self, _wait: Duration) -> bool {
+                true
+            }
+
+            fn connected(&self) -> bool {
+                true
+            }
+
+            fn send_file_chunk(&mut self, _bytes: &[u8]) -> bool {
+                false
+            }
+        }
+
+        let mut queue = VecDeque::from(vec![vec![1u8], vec![2u8]]);
+        assert_eq!(drain_file_queue(&mut queue, &mut RefusingSession), 0);
+        assert_eq!(queue.len(), 2, "a refused chunk was dropped");
+        assert_eq!(queue.front(), Some(&vec![1u8]), "the order was lost");
     }
 
     /// A capture that reports a device-layer delay the way a real backend does,

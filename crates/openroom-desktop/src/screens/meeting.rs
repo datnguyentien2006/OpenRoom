@@ -20,6 +20,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length, Task};
 
+use openroom_client_core::files::{FileOffer, OfferStatus, human_size};
 use openroom_client_core::join::Role;
 use openroom_client_core::reactions::ReactionOverlayState;
 use openroom_client_media::device_select::{
@@ -28,8 +29,9 @@ use openroom_client_media::device_select::{
 use openroom_client_media::screen_source::{CaptureTarget, TargetLabel};
 use openroom_client_media::window_tabs::BrowserTabInfo;
 use openroom_proto::api::SharePolicy;
-use openroom_proto::datachannel::ReactionKind;
+use openroom_proto::datachannel::{ReactionKind, sender_id_for_participant};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
@@ -3014,8 +3016,9 @@ fn roster_row<'a>(
         .into()
 }
 
-/// The Chat face: the transcript (scrolling) over a composer row. Empty until the
-/// first line; the placeholder says so rather than showing a blank panel.
+/// The Chat face: the transcript (scrolling) over the file cards and a composer
+/// row. Empty until the first line; the placeholder says so rather than showing
+/// a blank panel.
 fn chat_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     let mut transcript = column![].spacing(size::S2).width(Length::Fill);
     if app.chat.is_empty() {
@@ -3031,6 +3034,10 @@ fn chat_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Messag
     let list = scrollable(transcript).height(Length::Fill);
 
     let composer = row![
+        button(text(i18n::t(lang, K::RoomFileAttach)).size(12))
+            .padding([size::S1, size::S2])
+            .on_press(Message::FilePick)
+            .style(move |_, status| style::outlined(tokens, status)),
         text_input(i18n::t(lang, K::RoomChatPlaceholder), &app.chat_input)
             .on_input(Message::ChatInput)
             .on_submit(Message::ChatSubmit)
@@ -3046,11 +3053,256 @@ fn chat_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Messag
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    column![list, composer]
+    // The shared files, in file-id order, above the composer: a bounded
+    // scroll area so a long list never pushes the input off the drawer.
+    let cards: Vec<Element<'a, Message>> = app
+        .files
+        .catalog
+        .iter()
+        .map(|offer| file_card(tokens, lang, app, offer))
+        .collect();
+    let mut body = column![list]
         .spacing(size::S2)
         .height(Length::Fill)
+        .width(Length::Fill);
+    if !cards.is_empty() {
+        body = body.push(
+            container(
+                scrollable(column(cards).spacing(size::S1).width(Length::Fill))
+                    .height(Length::Shrink),
+            )
+            .max_height(160.0)
+            .width(Length::Fill),
+        );
+    } else {
+        body = body.push(
+            text(i18n::t(lang, K::RoomFileDropHint))
+                .size(10)
+                .color(color(tokens.text_muted)),
+        );
+    }
+    // A refused file action's one-line reason (e.g. a Download press before
+    // the files channel is open): the card itself stays Available.
+    if let Some(notice) = &app.files.notice {
+        body = body.push(text(one_line(notice)).size(10).color(color(tokens.danger)));
+    }
+    body.push(composer).into()
+}
+
+/// Whether an offer is this client's own: its sender id is this participant's
+/// proto id. The sender side of a file card is drawn from this, not from the
+/// catalog status (which never moves for one's own offer).
+fn offer_is_mine(app: &App, offer: &FileOffer) -> bool {
+    app.me()
+        .is_some_and(|me| sender_id_for_participant(me) == offer.sender_id)
+}
+
+/// One file card: the sanitized name, its size and sender, a red warning for a
+/// dangerous extension, and the controls of its state.
+///
+/// Receiver side: Download while available; a progress bar with its percentage
+/// and Cancel while downloading; Saved with Show in folder when completed; the
+/// reason when failed; a muted word when the sender left or withdrew. Sender
+/// side (this client's own offer): the sharing badge with the number of live
+/// uploads of it, and Withdraw.
+fn file_card<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    app: &'a App,
+    offer: &'a FileOffer,
+) -> Element<'a, Message> {
+    let mine = offer_is_mine(app, offer);
+    let mut head = row![
+        text(one_line(&offer.name)).size(12),
+        iced::widget::Space::new().width(Length::Fill),
+        text(human_size(offer.size_bytes))
+            .size(10)
+            .color(color(tokens.text_muted)),
+    ]
+    .spacing(size::S1)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+    if offer.dangerous {
+        // Remote metadata selected this badge: a file whose extension runs
+        // code when opened says so before its Download button.
+        head = head.push(
+            text(i18n::t(lang, K::RoomFileDangerous))
+                .size(10)
+                .color(color(tokens.danger)),
+        );
+    }
+    let mut body = column![
+        head,
+        text(one_line(&offer.sender_name))
+            .size(10)
+            .color(color(tokens.text_muted)),
+    ]
+    .spacing(size::S1)
+    .width(Length::Fill);
+
+    // The status area is one mapping for both sides (see [`file_card_action`]):
+    // an own offer that is still up shows the sharing badge and Withdraw, a
+    // withdrawn one shows the muted status - never Withdraw again - and a
+    // peer's offer shows the download controls.
+    let active_uploads = if mine {
+        app.files
+            .outgoing
+            .values()
+            .filter(|transfer| transfer.file_id == offer.file_id)
+            .count()
+    } else {
+        0
+    };
+    match file_card_action(offer, mine, active_uploads) {
+        FileCardAction::Sharing { active_uploads } => {
+            let mut sender_row = row![].spacing(size::S1).align_y(Alignment::Center);
+            if active_uploads > 0 {
+                sender_row = sender_row.push(
+                    text(i18n::fill(
+                        i18n::t(lang, K::RoomFileSharing),
+                        &[("n", active_uploads.to_string())],
+                    ))
+                    .size(10)
+                    .color(color(tokens.text_muted)),
+                );
+            }
+            sender_row = sender_row.push(iced::widget::Space::new().width(Length::Fill));
+            sender_row = sender_row.push(
+                button(text(i18n::t(lang, K::RoomFileWithdraw)).size(10))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::FileWithdraw(offer.file_id))
+                    .style(move |_, status| style::outlined(tokens, status)),
+            );
+            body = body.push(sender_row);
+        }
+        FileCardAction::Download => {
+            body = body.push(
+                button(text(i18n::t(lang, K::RoomFileDownload)).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::FileDownload(offer.file_id))
+                    .style(move |_, status| style::outlined(tokens, status)),
+            );
+        }
+        FileCardAction::Downloading { progress } => {
+            let percent = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+            body = body
+                .push(iced::widget::progress_bar(0.0..=1.0, progress).girth(Length::Fixed(6.0)));
+            body = body.push(
+                row![
+                    text(i18n::fill(
+                        i18n::t(lang, K::RoomFileProgress),
+                        &[("pct", percent.to_string())],
+                    ))
+                    .size(10),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button(text(i18n::t(lang, K::RoomFileCancel)).size(10))
+                        .padding([size::S1, size::S2])
+                        .on_press(Message::FileCancel(offer.file_id))
+                        .style(move |_, status| style::outlined(tokens, status)),
+                ]
+                .spacing(size::S1)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            );
+        }
+        FileCardAction::Completed { saved_path } => {
+            body = body.push(
+                row![
+                    text(i18n::t(lang, K::RoomFileSaved))
+                        .size(10)
+                        .color(color(tokens.text_muted)),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button(text(i18n::t(lang, K::RoomFileShowInFolder)).size(10))
+                        .padding([size::S1, size::S2])
+                        .on_press(Message::FileShowInFolder(saved_path))
+                        .style(move |_, status| style::outlined(tokens, status)),
+                ]
+                .spacing(size::S1)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            );
+        }
+        FileCardAction::Failed { reason } => {
+            body = body.push(
+                text(i18n::t(lang, K::RoomFileFailed))
+                    .size(10)
+                    .color(color(tokens.danger)),
+            );
+            // The label above is localised; this detail is whatever produced
+            // it - a localised sentence for every wire abort reason (all ten
+            // are mapped, and the catalog stores them resolved) or for a
+            // digest mismatch (mapped from the core enum). Only the worker's
+            // free-form I/O text stays raw English. Drawn as its own line,
+            // never concatenated into the label.
+            body = body.push(
+                text(one_line(&reason))
+                    .size(10)
+                    .color(color(tokens.text_muted)),
+            );
+        }
+        FileCardAction::Settled { status } => {
+            body = body.push(
+                text(i18n::t(lang, status))
+                    .size(10)
+                    .color(color(tokens.text_muted)),
+            );
+        }
+    }
+    container(body)
+        .padding(size::S1)
         .width(Length::Fill)
+        .style(move |_| style::inset(tokens))
         .into()
+}
+
+/// What a file card's status area shows: the offer's status with the
+/// own-offer side folded in. Pure, so every branch is testable without a
+/// window.
+#[derive(Clone, Debug, PartialEq)]
+enum FileCardAction {
+    /// This client's own offer, still up: the sharing badge (with the number
+    /// of live uploads of it) and Withdraw.
+    Sharing { active_uploads: usize },
+    /// A peer's available offer: Download.
+    Download,
+    /// A running download: the progress bar, its percentage and Cancel.
+    Downloading { progress: f32 },
+    /// A saved download: the Saved badge and Show in folder.
+    Completed { saved_path: PathBuf },
+    /// A failed transfer: the localised label plus the reason detail.
+    Failed { reason: String },
+    /// A settled offer: one muted status word.
+    Settled { status: K },
+}
+
+/// Map an offer and its side to a card action.
+///
+/// The status comes first, as the web card orders it: an own offer only shows
+/// the sharing badge and Withdraw while it is [`OfferStatus::Available`];
+/// once withdrawn (or when its sender left) it is a muted status and Withdraw
+/// is gone, so a press can never re-send a withdraw for a removed offer. The
+/// two running states cannot belong to an own offer (a pull of one's own file
+/// is refused) and are mapped as the receiver's for completeness.
+fn file_card_action(offer: &FileOffer, mine: bool, active_uploads: usize) -> FileCardAction {
+    match &offer.status {
+        OfferStatus::Available if mine => FileCardAction::Sharing { active_uploads },
+        OfferStatus::Available => FileCardAction::Download,
+        OfferStatus::Downloading { progress } => FileCardAction::Downloading {
+            progress: *progress,
+        },
+        OfferStatus::Completed { saved_path } => FileCardAction::Completed {
+            saved_path: saved_path.clone(),
+        },
+        OfferStatus::Failed { reason } => FileCardAction::Failed {
+            reason: reason.clone(),
+        },
+        OfferStatus::SenderLeft => FileCardAction::Settled {
+            status: K::RoomFileSenderLeft,
+        },
+        OfferStatus::Withdrawn => FileCardAction::Settled {
+            status: K::RoomFileWithdrawn,
+        },
+    }
 }
 
 /// One chat line: the sender's name (small, muted) over the message body. The
@@ -4475,5 +4727,58 @@ mod tests {
         assert!(!echo_warning_visible(true, false, AecChoice::default()));
         // No microphone: nothing to warn about.
         assert!(!echo_warning_visible(false, false, AecChoice::HeadsetOnly));
+    }
+
+    #[test]
+    fn a_file_card_shows_the_own_offer_status_and_gates_withdraw() {
+        // An own offer that is still up shows Sharing (with the live upload
+        // count), never Download; after Withdraw it is a muted status with no
+        // Withdraw control left to re-send.
+        let mut offer = FileOffer::new(1, 42, "Bob", "a.pdf", 10);
+        assert_eq!(file_card_action(&offer, false, 0), FileCardAction::Download);
+        assert_eq!(
+            file_card_action(&offer, true, 2),
+            FileCardAction::Sharing { active_uploads: 2 }
+        );
+        offer.status = OfferStatus::Withdrawn;
+        assert_eq!(
+            file_card_action(&offer, true, 0),
+            FileCardAction::Settled {
+                status: K::RoomFileWithdrawn
+            },
+            "a withdrawn own offer still offered Withdraw"
+        );
+        offer.status = OfferStatus::SenderLeft;
+        assert_eq!(
+            file_card_action(&offer, false, 0),
+            FileCardAction::Settled {
+                status: K::RoomFileSenderLeft
+            }
+        );
+        // A failure names its reason whether it is an own or a peer offer.
+        offer.status = OfferStatus::Failed {
+            reason: "Timed out".to_string(),
+        };
+        assert_eq!(
+            file_card_action(&offer, true, 0),
+            FileCardAction::Failed {
+                reason: "Timed out".to_string()
+            }
+        );
+        // The running states are the receiver's.
+        offer.status = OfferStatus::Downloading { progress: 0.5 };
+        assert_eq!(
+            file_card_action(&offer, false, 0),
+            FileCardAction::Downloading { progress: 0.5 }
+        );
+        offer.status = OfferStatus::Completed {
+            saved_path: PathBuf::from("saved/a.pdf"),
+        };
+        assert_eq!(
+            file_card_action(&offer, false, 0),
+            FileCardAction::Completed {
+                saved_path: PathBuf::from("saved/a.pdf")
+            }
+        );
     }
 }

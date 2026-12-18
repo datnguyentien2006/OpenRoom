@@ -56,6 +56,19 @@ export type MediaEvents = {
    * applied; malformed payloads never reach the scene.
    */
   onCanvas?: (label: string, data: ArrayBuffer) => void;
+  /**
+   * A file-transfer payload arrived on a data channel: raw bytes with the
+   * envelope still in them. The room hands them to `web/src/files.ts`, whose
+   * decoder validates before anything is applied; malformed payloads never
+   * reach the catalog.
+   */
+  onFiles?: (label: string, data: ArrayBuffer) => void;
+  /**
+   * A data channel finished opening (`or-rt`, `or-rel` or `or-files`). The
+   * room uses it to send one rate-limited resync request when its file
+   * catalog is empty (a late joiner's offers are replayed on demand).
+   */
+  onChannelOpen?: (label: string) => void;
 };
 
 /**
@@ -324,6 +337,7 @@ function wireChannel(
 ): RTCDataChannel {
   channel.binaryType = "arraybuffer";
   channel.onmessage = (event: MessageEvent) => onChannelMessage(label, event.data);
+  channel.onopen = () => events?.onChannelOpen?.(label);
   channel.onclose = () => {
     if (channels.get(label) === channel) channels.delete(label);
   };
@@ -348,6 +362,13 @@ function onChannelMessage(label: ChannelLabel, data: unknown): void {
   // owns their validation, so they are handed on as raw bytes.
   if (opcode >= 0x20 && opcode <= 0x2e) {
     events?.onCanvas?.(label, data);
+    return;
+  }
+  // File-transfer messages (0x40..=0x4F) ride both channels: the control
+  // messages on `or-rel`, chunks on `or-files`. The files codec owns their
+  // validation, so they are handed on as raw bytes.
+  if (opcode >= 0x40 && opcode <= 0x4f) {
+    events?.onFiles?.(label, data);
     return;
   }
   // Reaction verbs are reliable-channel-only in both directions.
@@ -402,6 +423,26 @@ export function sendCanvas(label: "or-rt" | "or-rel", bytes: Uint8Array): boolea
   const copy = new Uint8Array(bytes.length);
   copy.set(bytes);
   return writeChannel(label, copy);
+}
+
+/**
+ * Write one encoded file-transfer payload on `or-files` (chunks). The caller
+ * owns the bytes (`web/src/files.ts` encodes them); false when the channel is
+ * not open or is past its backpressure ceiling. The browser copies the bytes
+ * synchronously, so the caller may reuse its buffer.
+ */
+export function sendFiles(bytes: Uint8Array): boolean {
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return writeChannel("or-files", copy);
+}
+
+/** Write one encoded file-transfer control payload on `or-rel` (offer,
+ *  withdraw, pull start, ack, abort, complete, resync request). */
+export function sendControlFiles(bytes: Uint8Array): boolean {
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return writeChannel("or-rel", copy);
 }
 
 /**

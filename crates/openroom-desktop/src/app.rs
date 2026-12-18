@@ -17,6 +17,7 @@
 //!   the screen it is measuring, so `scripts/desktop-budget.ps1` measures the
 //!   real screen without a script driving the UI.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,10 @@ use iced::widget::operation;
 use iced::widget::qr_code;
 use iced::{Element, Subscription, Task};
 
+use openroom_client_core::files::{
+    FileCatalog, FileOffer, IncomingError, IncomingTransfer, OfferStatus, OutgoingTransfer,
+    chunk_count,
+};
 use openroom_client_core::http::ApiError;
 use openroom_client_core::join::{JoinFailure, JoinPhase, Role, Seated};
 use openroom_client_core::reactions::ReactionOverlayState;
@@ -38,7 +43,14 @@ use openroom_client_media::screen_source::{CaptureTarget, TargetLabel};
 use openroom_client_media::window_tabs::BrowserTabInfo;
 use openroom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, RoomIdRules};
 use openroom_proto::datachannel::{ReactionKind, sender_id_for_participant};
+use openroom_proto::files::{
+    FILE_CHUNK_SIZE, FileAbortReason, FileMsg, MAX_CONCURRENT_DOWNLOADS_PER_RECEIVER,
+    MAX_CREDITS_PER_TRANSFER, RESYNC_DOMAIN_FILES, WithdrawReason, encode_file_abort,
+    encode_file_ack, encode_file_chunk, encode_file_complete, encode_file_offer_send,
+    encode_file_pull_start, encode_file_withdraw,
+};
 
+use crate::files_worker;
 use crate::grid::Fps;
 use crate::i18n::{self, K, Lang};
 use crate::lobby;
@@ -430,6 +442,11 @@ pub struct App {
     /// and the viewer toolbar (see `crate::whiteboard`'s `AnnState`).
     /// Reset with the presence on every teardown.
     pub ann: AnnState,
+    /// The file-transfer state: the offer catalog the Chat drawer renders,
+    /// the worker thread that hashes, serves and writes file bytes, and the
+    /// credit state machines of every running upload and download (see
+    /// [`FilesState`]). Reset with the presence on every teardown.
+    pub files: FilesState,
 }
 
 impl App {
@@ -553,6 +570,7 @@ impl App {
             data_channels_ready: (false, false, false),
             wb: WbState::default(),
             ann: AnnState::default(),
+            files: FilesState::start(),
         };
 
         // The persisted settings seed the device picks the lobby and the
@@ -924,6 +942,148 @@ impl App {
     }
 }
 
+/// Most unconfirmed offers kept. An offer the SFU refuses (rate limit, caps)
+/// never comes back as a broadcast, so without a cap the list would grow for the
+/// meeting's life; the oldest unconfirmed one is dropped instead.
+const MAX_PENDING_OFFERS: usize = 16;
+
+/// One file the user picked, on its way to the room: waiting for its hash,
+/// then for its broadcast to come back with the room-wide file id.
+#[derive(Clone, Debug)]
+struct PendingOffer {
+    /// The local source the user chose.
+    path: PathBuf,
+    /// The sanitized basename that travels on the wire.
+    name: String,
+    /// The MIME type guessed from the name (`""` when unknown).
+    mime: String,
+    /// Set once the worker has hashed it: what the returning broadcast must
+    /// match to be recognised as this offer.
+    size: Option<u64>,
+    sha256: Option<[u8; 32]>,
+}
+
+/// The file-transfer half of a meeting: the catalog the UI renders, the
+/// worker thread that does every blocking file operation, and the per-transfer
+/// credit state machines from `openroom_client_core::files`.
+///
+/// The app is the only place the two ends meet: the worker holds no wire state,
+/// and the core machines hold no disk state. A received chunk is accepted by
+/// the [`IncomingTransfer`] (order, size and digest) and then handed to the
+/// worker to write; a served chunk is read by the worker and then encoded and
+/// queued for the `or-files` channel by the app.
+pub struct FilesState {
+    /// Every offer the room advertised, in file-id order (the drawer's list).
+    pub catalog: FileCatalog,
+    /// The `zr-files` worker thread.
+    pub worker: files_worker::Handle,
+    /// Running uploads, keyed by the receiver's transfer id.
+    pub outgoing: HashMap<u64, OutgoingTransfer>,
+    /// Running downloads, keyed by this client's transfer id.
+    pub incoming: HashMap<u64, IncomingTransfer>,
+    /// Running uploads (the SFU's 3-per-sender cap is what this count is for).
+    pub uploads_active: usize,
+    /// Running downloads (the SFU's 3-per-receiver cap).
+    pub downloads_active: usize,
+    /// The next per-peer offer sequence.
+    pub offer_seq: u32,
+    /// Next transfer id to hand out; zero is skipped so it is never valid.
+    next_transfer_id: u64,
+    /// Offers picked and sent but not yet echoed as a broadcast.
+    pending_offers: Vec<PendingOffer>,
+    /// The local source behind each of this client's offers, keyed by file
+    /// id: what an upload serves from.
+    upload_paths: HashMap<u64, PathBuf>,
+    /// When each running transfer opened, for the completion log's elapsed.
+    started_ms: HashMap<u64, u64>,
+    /// Last files-domain resync, for the shared 2 s rate limit.
+    last_resync_ms: Option<u64>,
+    /// The one-line reason a file action was refused or an offer settled
+    /// oddly (a Download press before the files channel is open, say), shown
+    /// in the drawer until the next action clears it. Localised when set.
+    pub notice: Option<String>,
+}
+
+impl FilesState {
+    /// The state a meeting starts with: an empty catalog and a running worker.
+    fn start() -> Self {
+        Self::with_worker(files_worker::Handle::start())
+    }
+
+    /// A test model's state: no worker thread, so nothing touches the disk.
+    #[cfg(test)]
+    fn for_tests() -> Self {
+        Self::with_worker(files_worker::Handle::detached())
+    }
+
+    fn with_worker(worker: files_worker::Handle) -> Self {
+        Self {
+            catalog: FileCatalog::new(),
+            worker,
+            outgoing: HashMap::new(),
+            incoming: HashMap::new(),
+            uploads_active: 0,
+            downloads_active: 0,
+            offer_seq: 0,
+            next_transfer_id: 0,
+            pending_offers: Vec::new(),
+            upload_paths: HashMap::new(),
+            started_ms: HashMap::new(),
+            last_resync_ms: None,
+            notice: None,
+        }
+    }
+
+    /// The next transfer id, skipping zero (the wire's "no transfer" value).
+    fn next_transfer_id(&mut self) -> u64 {
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1);
+        if self.next_transfer_id == 0 {
+            self.next_transfer_id = 1;
+        }
+        self.next_transfer_id
+    }
+
+    /// Re-derive the two active counts from the maps, so the drawer's numbers
+    /// and the cap checks can never disagree with what is actually running.
+    fn sync_counts(&mut self) {
+        self.uploads_active = self.outgoing.len();
+        self.downloads_active = self.incoming.len();
+    }
+
+    /// End the meeting's file state: cancel every running transfer in the
+    /// worker, forget the catalog and the pending offers. The worker itself
+    /// survives for the next meeting.
+    fn reset(&mut self) {
+        for transfer_id in self.outgoing.keys().copied().collect::<Vec<_>>() {
+            self.worker
+                .send(files_worker::Command::CancelUpload { transfer_id });
+        }
+        for transfer_id in self.incoming.keys().copied().collect::<Vec<_>>() {
+            self.worker
+                .send(files_worker::Command::CancelDownload { transfer_id });
+        }
+        self.catalog = FileCatalog::new();
+        self.outgoing.clear();
+        self.incoming.clear();
+        self.pending_offers.clear();
+        self.upload_paths.clear();
+        self.started_ms.clear();
+        self.last_resync_ms = None;
+        self.notice = None;
+        self.sync_counts();
+    }
+}
+
+impl Drop for FilesState {
+    fn drop(&mut self) {
+        // The worker thread outlives every meeting, so the app's file state
+        // dropping (at process exit, or a test model) is what ends it: the
+        // shutdown command lets it delete any running download's part file
+        // before it exits, rather than relying on the thread's own teardown.
+        self.worker.send(files_worker::Command::Shutdown);
+    }
+}
+
 /// The device selection a stored settings id names: a present, non-empty
 /// id is that device; anything else (no pick saved, or a blank one) follows
 /// the OS default. The folder of the app's device fields, so the settings
@@ -1101,6 +1261,9 @@ pub enum Message {
     Net(net::Event),
     /// An event from the meeting's media thread.
     Media(media::Event),
+    /// An event from the file-transfer worker thread: a hash finished, a
+    /// chunk was read, a download progressed or ended.
+    FilesWorker(files_worker::Event),
     /// An event from the pre-join lobby's local-only preview thread.
     Lobby(lobby::Event),
     /// One frame-clock tick from the grid's ticker.
@@ -1280,6 +1443,19 @@ pub enum Message {
     ChatInput(String),
     /// Send the composer's text to the room, trimming first; empty is ignored.
     ChatSubmit,
+    /// The Attach control in the chat composer: open the native picker and
+    /// offer the file it returns.
+    FilePick,
+    /// A file dragged onto the window: offer it.
+    FilesDropped(PathBuf),
+    /// The Download control on an offered file.
+    FileDownload(u64),
+    /// The Cancel control on a running download.
+    FileCancel(u64),
+    /// The Withdraw control on this client's own offer.
+    FileWithdraw(u64),
+    /// Reveal a completed download in the OS file manager (never run it).
+    FileShowInFolder(PathBuf),
     /// The window asked to close. Handled here (rather than by iced's default
     /// immediate exit) so leaving — and the bounded camera shutdown on the way
     /// out — runs first; see `main.rs` and F8.
@@ -1339,6 +1515,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Net(event) => on_net(app, event),
         Message::Media(event) => return on_media(app, event),
+        Message::FilesWorker(event) => return on_files_worker(app, event),
         Message::Lobby(event) => on_lobby(app, event),
         Message::Tick => {
             // The dock's meter is a display, not a signal: sample the capture
@@ -1406,6 +1583,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.ann.active {
                 refresh_ann_aspect(app);
             }
+            // The file transfers' stall check rides the same ticker: 15 s of
+            // silence mid-transfer, 120 s once fully transferred (waiting for
+            // the completion handshake or the worker's fsync+rename). Past its
+            // deadline a transfer is aborted and its part file cancelled,
+            // rather than left running forever.
+            files_tick(app, reaction_now_ms());
         }
         Message::Presented(at) => {
             if let Some(probe) = &app.probe {
@@ -1528,6 +1711,29 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Ann(msg) => return on_ann_msg(app, msg),
         Message::ChatInput(value) => app.chat_input = value,
         Message::ChatSubmit => submit_chat(app),
+        Message::FilePick => {
+            // No live meeting, no channel to offer on: do not even open the
+            // modal picker (the drawer is only drawn in a live meeting, so
+            // this is the defensive case).
+            if media_handle(app).is_some()
+                && let Some(path) = crate::file_dialog_win::pick_file(app.lang)
+            {
+                offer_file(app, path);
+            }
+        }
+        Message::FilesDropped(path) => offer_file(app, path),
+        Message::FileDownload(file_id) => file_download(app, file_id),
+        Message::FileCancel(file_id) => file_cancel(app, file_id),
+        Message::FileWithdraw(file_id) => file_withdraw(app, file_id),
+        Message::FileShowInFolder(path) => {
+            if let Err(error) = crate::file_dialog_win::reveal_in_folder(&path) {
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %error,
+                    "cannot reveal a saved file in the file manager"
+                );
+            }
+        }
         Message::ToggleShare => return toggle_share(app),
         Message::SetShareAudio(on) => app.share_audio_enabled = on,
         Message::ToggleShareAudio => return toggle_share_audio(app),
@@ -1808,6 +2014,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if let Some(live) = app.meeting.as_ref().and_then(|m| m.live.as_ref()) {
         subs.push(media::subscription(&live.handle).map(Message::Media));
     }
+    // The file worker runs for the whole process: its answers (a hash, a served
+    // chunk, a download's progress) arrive as their own messages.
+    subs.push(files_worker::subscription(&app.files.worker).map(Message::FilesWorker));
     if let Some(lobby) = &app.lobby {
         subs.push(lobby::subscription(lobby).map(Message::Lobby));
     }
@@ -1844,6 +2053,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         iced::window::events().filter_map(|(_id, event)| match event {
             iced::window::Event::Focused => Some(Message::WindowFocused(true)),
             iced::window::Event::Unfocused => Some(Message::WindowFocused(false)),
+            // A file dragged onto the window: offered exactly as the Attach
+            // picker would offer it. iced emits one event per dropped file.
+            iced::window::Event::FileDropped(path) => Some(Message::FilesDropped(path)),
             _ => None,
         }),
     );
@@ -3669,6 +3881,908 @@ fn submit_chat(app: &mut App) {
     app.chat_input.clear();
 }
 
+// ---- files (the in-meeting file transfer) -----------------------------------
+
+/// This client's FNV sender id, the id every file frame names it by, or
+/// `None` on a synthetic grid with no seat.
+fn my_file_sender_id(app: &App) -> Option<u64> {
+    app.me().map(sender_id_for_participant)
+}
+
+/// The first four digest bytes as hex, for log lines that name a transfer
+/// without printing the whole digest.
+fn sha_prefix(sha256: &[u8; 32]) -> String {
+    sha256
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Write one encoded file control message through the publisher's reliable
+/// channel. A meeting with no live thread has no channel, so it is dropped
+/// (the same rule reactions and canvas messages follow).
+fn send_file_control(app: &App, bytes: Vec<u8>) {
+    if let Some(handle) = media_handle(app) {
+        handle.send(media::Command::SendFileControl(bytes));
+    }
+}
+
+/// Queue one encoded file chunk for the publisher's paced `or-files` stream.
+fn send_file_chunk(app: &App, bytes: Vec<u8>) {
+    if let Some(handle) = media_handle(app) {
+        handle.send(media::Command::SendFileChunk(bytes));
+    }
+}
+
+/// Ask the SFU to replay the room's file offers (resync domain 3), rate-limited
+/// to one per [`crate::whiteboard::RESYNC_RATE_LIMIT_MS`] window exactly like
+/// the whiteboard and annotation resyncs.
+fn request_files_resync(app: &mut App) {
+    let now = reaction_now_ms();
+    if !crate::whiteboard::resync_allowed(app.files.last_resync_ms, now) {
+        return;
+    }
+    app.files.last_resync_ms = Some(now);
+    send_canvas_msg(
+        app,
+        &CanvasMsg::ResyncRequest {
+            domain: RESYNC_DOMAIN_FILES,
+        },
+    );
+    tracing::debug!("file offers resync requested");
+}
+
+/// Offer one local file to the room. The worker hashes it first (a 50 MiB file
+/// must not stall the UI thread), and its answer sends the actual offer.
+fn offer_file(app: &mut App, path: PathBuf) {
+    if media_handle(app).is_none() {
+        tracing::debug!(path = %path.display(), "file offer ignored: no live meeting");
+        return;
+    }
+    let raw_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = openroom_client_core::files::sanitize_filename(&raw_name);
+    let mime = files_worker::mime_for_name(&name).to_string();
+    tracing::debug!(path = %path.display(), name = %name, "file picked; hashing");
+    if app.files.pending_offers.len() >= MAX_PENDING_OFFERS {
+        let dropped = app.files.pending_offers.remove(0);
+        tracing::debug!(
+            path = %dropped.path.display(),
+            "oldest unconfirmed file offer forgotten"
+        );
+    }
+    app.files.pending_offers.push(PendingOffer {
+        path: path.clone(),
+        name,
+        mime,
+        size: None,
+        sha256: None,
+    });
+    app.files
+        .worker
+        .send(files_worker::Command::OfferFile { path });
+}
+
+/// The display name a file offer's sender is shown under: the roster's name for
+/// that id, then this meeting's own name, then a short hex id for a sender who
+/// already left.
+fn file_sender_name(app: &App, sender_id: u64) -> String {
+    if let Some(participant) = reaction_sender(app, sender_id) {
+        if let Some(entry) = app
+            .roster
+            .iter()
+            .find(|entry| entry.participant_id == participant)
+        {
+            let name = entry.name.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+        if let Some(meeting) = &app.meeting {
+            let name = meeting.name.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    format!("{:04x}", sender_id & 0xFFFF)
+}
+
+/// Hand every chunk the transfer's credits allow to the worker. One credit is
+/// spent per chunk taken, so the receiver's window is what paces this.
+fn serve_file_chunks(app: &mut App, transfer_id: u64) {
+    let now = reaction_now_ms();
+    loop {
+        let chunk_idx = {
+            let Some(transfer) = app.files.outgoing.get_mut(&transfer_id) else {
+                break;
+            };
+            let Some(chunk_idx) = transfer.take_chunk_slot() else {
+                break;
+            };
+            transfer.note_activity(now);
+            chunk_idx
+        };
+        app.files.worker.send(files_worker::Command::ServeChunk {
+            transfer_id,
+            chunk_idx,
+        });
+    }
+}
+
+/// A localised sentence for an abort reason, stored in the catalog's failed
+/// status (the catalog holds plain strings, so it is resolved once, here).
+///
+/// Every wire reason is mapped: the enum's ten variants each have a sentence.
+/// The trailing arm exists only for a variant added later, and is unreachable
+/// today (the decoder is strict, so an unknown reason byte never reaches the
+/// app); it keeps a future variant's Debug name as a non-empty detail rather
+/// than a blank line.
+#[allow(unreachable_patterns)] // the future-variant fallback arm; see the doc above
+fn file_abort_reason_text(lang: Lang, reason: FileAbortReason) -> String {
+    match reason {
+        FileAbortReason::Cancelled => i18n::t(lang, K::RoomFileCancelled).to_string(),
+        FileAbortReason::SenderLeft => i18n::t(lang, K::RoomFileSenderLeft).to_string(),
+        FileAbortReason::OfferNotFound => i18n::t(lang, K::RoomFileOfferGone).to_string(),
+        FileAbortReason::Busy => i18n::t(lang, K::RoomFileBusy).to_string(),
+        FileAbortReason::SourceModified => i18n::t(lang, K::RoomFileIoError).to_string(),
+        FileAbortReason::HashMismatch => i18n::t(lang, K::RoomFileChecksum).to_string(),
+        FileAbortReason::Backpressure => i18n::t(lang, K::RoomFileBackpressure).to_string(),
+        FileAbortReason::Timeout => i18n::t(lang, K::RoomFileTimeout).to_string(),
+        FileAbortReason::ProtocolError => i18n::t(lang, K::RoomFileProtocolError).to_string(),
+        FileAbortReason::IoError => i18n::t(lang, K::RoomFileIoError).to_string(),
+        // Every variant above is covered, so this arm is unreachable until the
+        // enum grows; the function-level allow keeps the future-proof fallback
+        // while the gate still denies warnings today.
+        other => format!("{other:?}"),
+    }
+}
+
+/// Cancel every download of `file_id` in this client's maps and in the worker,
+/// marking the offer failed with `reason`.
+fn abandon_incoming_for_file(app: &mut App, file_id: u64, reason: String) {
+    let transfer_ids: Vec<u64> = app
+        .files
+        .incoming
+        .iter()
+        .filter(|(_, transfer)| transfer.file_id == file_id)
+        .map(|(id, _)| *id)
+        .collect();
+    for transfer_id in transfer_ids {
+        app.files.incoming.remove(&transfer_id);
+        app.files.started_ms.remove(&transfer_id);
+        app.files
+            .worker
+            .send(files_worker::Command::CancelDownload { transfer_id });
+        app.files.catalog.mark_failed(file_id, reason.clone());
+    }
+    app.files.sync_counts();
+}
+
+/// Fold one decoded file message from the room's data channels into the file
+/// state: the catalog for broadcasts, the credit machines for pulls/acks/
+/// aborts/completes, and the worker for the chunk bytes.
+fn handle_file_msg(app: &mut App, msg: FileMsg) {
+    let now = reaction_now_ms();
+    match msg {
+        FileMsg::FileOfferBroadcast {
+            file_id,
+            sender_id,
+            size_bytes,
+            chunk_size: _,
+            sha256,
+            name,
+            mime,
+        } => {
+            // The name is peer-chosen: the catalog holds only its sanitized
+            // basename, and `dangerous` is derived from that.
+            let safe_name = openroom_client_core::files::sanitize_filename(&name);
+            let sender_name = file_sender_name(app, sender_id);
+            let mut offer =
+                FileOffer::new(file_id, sender_id, &sender_name, &safe_name, size_bytes);
+            offer.mime = mime;
+            offer.sha256 = sha256;
+            match app.files.catalog.note_broadcast(offer) {
+                Ok(is_new) => {
+                    tracing::debug!(file_id, sender_id, new = is_new, "file offer catalogued")
+                }
+                Err(error) => {
+                    tracing::debug!(file_id, sender_id, ?error, "file offer not admitted")
+                }
+            }
+            // Our own offer coming back carries the room-wide id: bind the
+            // picked path to it so a receiver's pull can be served.
+            if Some(sender_id) == my_file_sender_id(app)
+                && let Some(position) = app.files.pending_offers.iter().position(|pending| {
+                    pending.sha256 == Some(sha256) && pending.size == Some(size_bytes)
+                })
+            {
+                let pending = app.files.pending_offers.remove(position);
+                app.files.upload_paths.insert(file_id, pending.path);
+            }
+        }
+        FileMsg::FileWithdrawBroadcast {
+            file_id,
+            sender_id,
+            reason,
+        } => {
+            match reason {
+                WithdrawReason::SenderLeft => {
+                    let settled = app.files.catalog.mark_sender_left(sender_id);
+                    tracing::debug!(file_id, sender_id, settled, "file sender left");
+                }
+                WithdrawReason::WithdrawnBySender => {
+                    app.files.catalog.withdraw(file_id);
+                    tracing::debug!(file_id, sender_id, "file offer withdrawn");
+                }
+            }
+            // A download of that file has no sender left; an upload of it is
+            // over too (the SFU aborts both legs on a withdraw).
+            let reason_text = file_abort_reason_text(app.lang, FileAbortReason::Cancelled);
+            abandon_incoming_for_file(app, file_id, reason_text);
+            let uploads: Vec<u64> = app
+                .files
+                .outgoing
+                .iter()
+                .filter(|(_, transfer)| transfer.file_id == file_id)
+                .map(|(id, _)| *id)
+                .collect();
+            for transfer_id in uploads {
+                app.files.outgoing.remove(&transfer_id);
+                app.files.started_ms.remove(&transfer_id);
+                app.files
+                    .worker
+                    .send(files_worker::Command::CancelUpload { transfer_id });
+            }
+            app.files.upload_paths.remove(&file_id);
+            app.files.sync_counts();
+        }
+        FileMsg::FilePullStart {
+            file_id,
+            transfer_id,
+            peer_id,
+            initial_credits,
+        } => {
+            // A receiver wants this file: open the sending side. The SFU only
+            // sends this to the offer's sender, so a miss here is defensive.
+            let Some(offer) = app.files.catalog.get(file_id).cloned() else {
+                send_file_control(
+                    app,
+                    encode_file_abort(transfer_id, peer_id, FileAbortReason::OfferNotFound),
+                );
+                return;
+            };
+            if Some(offer.sender_id) != my_file_sender_id(app)
+                || app.files.outgoing.contains_key(&transfer_id)
+            {
+                return;
+            }
+            let Some(path) = app.files.upload_paths.get(&file_id).cloned() else {
+                tracing::debug!(file_id, transfer_id, "file pull with no bound source");
+                send_file_control(
+                    app,
+                    encode_file_abort(transfer_id, peer_id, FileAbortReason::OfferNotFound),
+                );
+                return;
+            };
+            let mut transfer = OutgoingTransfer::new(
+                transfer_id,
+                file_id,
+                peer_id,
+                chunk_count(offer.size_bytes),
+                offer.sha256,
+                now,
+            );
+            transfer.grant(initial_credits);
+            app.files.outgoing.insert(transfer_id, transfer);
+            app.files.started_ms.insert(transfer_id, now);
+            app.files.sync_counts();
+            app.files
+                .worker
+                .send(files_worker::Command::BindUpload { transfer_id, path });
+            tracing::debug!(
+                transfer_id,
+                file_id,
+                receiver_id = peer_id,
+                initial_credits,
+                active_uploads = app.files.uploads_active,
+                "file pull started"
+            );
+            serve_file_chunks(app, transfer_id);
+        }
+        FileMsg::FileAck {
+            transfer_id,
+            peer_id: _,
+            next_expected_chunk: _,
+            grant_credits,
+        } => {
+            // The receiver's window: credits for the next chunks. The
+            // channel is ordered, so the expected index needs no action.
+            if let Some(transfer) = app.files.outgoing.get_mut(&transfer_id) {
+                transfer.grant(grant_credits);
+                transfer.note_activity(now);
+            }
+            serve_file_chunks(app, transfer_id);
+        }
+        FileMsg::FileAbort {
+            transfer_id,
+            peer_id,
+            reason,
+        } => {
+            let outgoing = app.files.outgoing.remove(&transfer_id);
+            let incoming = app.files.incoming.remove(&transfer_id);
+            app.files.started_ms.remove(&transfer_id);
+            if outgoing.is_some() {
+                app.files
+                    .worker
+                    .send(files_worker::Command::CancelUpload { transfer_id });
+            }
+            if let Some(transfer) = &incoming {
+                app.files
+                    .worker
+                    .send(files_worker::Command::CancelDownload { transfer_id });
+                let reason_text = file_abort_reason_text(app.lang, reason);
+                app.files.catalog.mark_failed(transfer.file_id, reason_text);
+            }
+            app.files.sync_counts();
+            if outgoing.is_none() && incoming.is_none() {
+                tracing::debug!(
+                    transfer_id,
+                    peer_id,
+                    ?reason,
+                    "file abort for an unknown transfer"
+                );
+            } else {
+                tracing::debug!(transfer_id, peer_id, ?reason, "file transfer aborted");
+            }
+        }
+        FileMsg::FileComplete {
+            transfer_id,
+            peer_id,
+            verified_sha256,
+        } => {
+            let outgoing = app.files.outgoing.remove(&transfer_id);
+            app.files
+                .worker
+                .send(files_worker::Command::CancelUpload { transfer_id });
+            let elapsed_ms = app
+                .files
+                .started_ms
+                .remove(&transfer_id)
+                .map(|started| now.saturating_sub(started));
+            app.files.sync_counts();
+            tracing::debug!(
+                transfer_id,
+                peer_id,
+                file_id = ?outgoing.as_ref().map(|transfer| transfer.file_id),
+                sha = %sha_prefix(&verified_sha256),
+                elapsed_ms = elapsed_ms.unwrap_or(0),
+                "file upload complete"
+            );
+        }
+        FileMsg::FileChunk {
+            transfer_id,
+            dest_peer_id,
+            chunk_idx,
+            is_final,
+            data,
+        } => {
+            // The SFU relays only to the registered receiver; the id check is
+            // this end's own, defensive one.
+            if Some(dest_peer_id) != my_file_sender_id(app) {
+                tracing::debug!(
+                    transfer_id,
+                    dest_peer_id,
+                    "file chunk for another peer dropped"
+                );
+                return;
+            }
+            let Some(transfer) = app.files.incoming.get_mut(&transfer_id) else {
+                return;
+            };
+            let sender_id = transfer.sender_id;
+            let file_id = transfer.file_id;
+            let outcome = match transfer.accept_chunk(chunk_idx, &data, is_final) {
+                Ok(outcome) => {
+                    transfer.note_activity(now);
+                    outcome
+                }
+                Err(error) => {
+                    // Refused chunks change no state; the ordered channel means
+                    // this is a protocol fault, not loss.
+                    tracing::debug!(transfer_id, chunk_idx, ?error, "file chunk refused");
+                    return;
+                }
+            };
+            // Accepted: the bytes go to the worker to be written, and the
+            // window's ack goes back to the sender.
+            app.files.worker.send(files_worker::Command::WriteChunk {
+                transfer_id,
+                chunk_idx,
+                is_final,
+                data,
+            });
+            if let Some((next_expected, grant)) = outcome.ack_due {
+                send_file_control(
+                    app,
+                    encode_file_ack(
+                        transfer_id,
+                        my_file_sender_id(app).unwrap_or(0),
+                        next_expected,
+                        grant,
+                    ),
+                );
+            }
+            if outcome.complete {
+                // Every accepted chunk noted activity, this last one too, so
+                // the finalize deadline ([`FILE_FINALIZE_TIMEOUT_MS`]) starts
+                // at the last byte, not at the pull.
+                tracing::debug!(
+                    transfer_id,
+                    file_id,
+                    sender_id,
+                    chunk_idx,
+                    "file download reached its last chunk; the worker verifies it"
+                );
+            }
+        }
+        // Client-to-SFU verbs: a client only ever receives their broadcast
+        // forms, so anything here is not state to fold in.
+        FileMsg::FileOfferSend { .. } | FileMsg::FileWithdraw { .. } => {
+            tracing::debug!("file client verb received; ignored");
+        }
+    }
+}
+
+/// The file worker's answers: hashes, served chunks, download progress and
+/// ends. Mirrors [`on_media`]'s role for the media thread.
+fn on_files_worker(app: &mut App, event: files_worker::Event) -> Task<Message> {
+    let now = reaction_now_ms();
+    match event {
+        files_worker::Event::OfferHashed { path, size, sha256 } => {
+            let prepared = {
+                let Some(pending) = app
+                    .files
+                    .pending_offers
+                    .iter_mut()
+                    .find(|pending| pending.path == path && pending.sha256.is_none())
+                else {
+                    tracing::debug!(path = %path.display(), "hash for a forgotten offer dropped");
+                    return Task::none();
+                };
+                pending.size = Some(size);
+                pending.sha256 = Some(sha256);
+                let seq = app.files.offer_seq;
+                app.files.offer_seq = app.files.offer_seq.wrapping_add(1);
+                (seq, pending.name.clone(), pending.mime.clone())
+            };
+            let (seq, name, mime) = prepared;
+            let bytes = encode_file_offer_send(seq, size, FILE_CHUNK_SIZE, sha256, &name, &mime);
+            tracing::debug!(
+                path = %path.display(),
+                size,
+                sha = %sha_prefix(&sha256),
+                seq,
+                "file offer sent"
+            );
+            send_file_control(app, bytes);
+        }
+        files_worker::Event::OfferFailed { path, reason } => {
+            app.files
+                .pending_offers
+                .retain(|pending| pending.path != path || pending.sha256.is_some());
+            tracing::debug!(path = %path.display(), error = %reason, "file offer failed");
+        }
+        files_worker::Event::ChunkReady {
+            transfer_id,
+            chunk_idx,
+            is_final,
+            data,
+        } => {
+            let Some(transfer) = app.files.outgoing.get(&transfer_id) else {
+                return Task::none();
+            };
+            let dest_peer_id = transfer.receiver_id;
+            let bytes = encode_file_chunk(transfer_id, dest_peer_id, chunk_idx, is_final, &data);
+            tracing::debug!(
+                transfer_id,
+                chunk_idx,
+                bytes = data.len(),
+                is_final,
+                "file chunk queued"
+            );
+            send_file_chunk(app, bytes);
+        }
+        files_worker::Event::UploadDone { transfer_id } => {
+            tracing::debug!(transfer_id, "file upload served every chunk");
+        }
+        files_worker::Event::UploadFailed {
+            transfer_id,
+            reason,
+        } => {
+            let transfer = app.files.outgoing.remove(&transfer_id);
+            app.files.started_ms.remove(&transfer_id);
+            app.files.sync_counts();
+            if transfer.is_some() {
+                send_file_control(
+                    app,
+                    encode_file_abort(
+                        transfer_id,
+                        my_file_sender_id(app).unwrap_or(0),
+                        FileAbortReason::IoError,
+                    ),
+                );
+            }
+            tracing::debug!(transfer_id, error = %reason, "file upload failed");
+        }
+        files_worker::Event::DownloadProgress {
+            transfer_id,
+            received,
+            total,
+        } => {
+            if let Some(transfer) = app.files.incoming.get_mut(&transfer_id) {
+                transfer.note_activity(now);
+            }
+            if let Some(file_id) = app
+                .files
+                .incoming
+                .get(&transfer_id)
+                .map(|transfer| transfer.file_id)
+            {
+                let progress = if total == 0 {
+                    0.0
+                } else {
+                    received as f32 / total as f32
+                };
+                app.files.catalog.mark_progress(file_id, progress);
+            }
+        }
+        files_worker::Event::DownloadDone {
+            transfer_id,
+            saved_path,
+            sha256: worker_sha,
+        } => {
+            let Some(mut transfer) = app.files.incoming.remove(&transfer_id) else {
+                return Task::none();
+            };
+            app.files.sync_counts();
+            let elapsed_ms = app
+                .files
+                .started_ms
+                .remove(&transfer_id)
+                .map(|started| now.saturating_sub(started))
+                .unwrap_or(0);
+            match transfer.finalize() {
+                Ok(verified) => {
+                    send_file_control(
+                        app,
+                        encode_file_complete(
+                            transfer_id,
+                            my_file_sender_id(app).unwrap_or(0),
+                            verified,
+                        ),
+                    );
+                    app.files
+                        .catalog
+                        .mark_completed(transfer.file_id, saved_path.clone());
+                    tracing::debug!(
+                        transfer_id,
+                        file_id = transfer.file_id,
+                        sha = %sha_prefix(&verified),
+                        worker_sha = %sha_prefix(&worker_sha),
+                        elapsed_ms,
+                        saved = %saved_path.display(),
+                        "file transfer complete"
+                    );
+                }
+                Err(error) => {
+                    // The one reason core names is localised; anything else is
+                    // its own diagnostic text.
+                    let reason = match error {
+                        IncomingError::DigestMismatch => {
+                            i18n::t(app.lang, K::RoomFileChecksum).to_string()
+                        }
+                        other => format!("{other:?}"),
+                    };
+                    app.files.catalog.mark_failed(transfer.file_id, reason);
+                    send_file_control(
+                        app,
+                        encode_file_abort(
+                            transfer_id,
+                            my_file_sender_id(app).unwrap_or(0),
+                            FileAbortReason::HashMismatch,
+                        ),
+                    );
+                    tracing::debug!(
+                        transfer_id,
+                        file_id = transfer.file_id,
+                        ?error,
+                        "file download's digest check failed after it was saved"
+                    );
+                }
+            }
+        }
+        files_worker::Event::DownloadFailed {
+            transfer_id,
+            reason,
+            part_deleted,
+        } => {
+            let transfer = app.files.incoming.remove(&transfer_id);
+            app.files.started_ms.remove(&transfer_id);
+            app.files.sync_counts();
+            if let Some(transfer) = &transfer {
+                app.files
+                    .catalog
+                    .mark_failed(transfer.file_id, reason.clone());
+                let abort_reason = if reason.contains("checksum") {
+                    FileAbortReason::HashMismatch
+                } else {
+                    FileAbortReason::IoError
+                };
+                send_file_control(
+                    app,
+                    encode_file_abort(
+                        transfer_id,
+                        my_file_sender_id(app).unwrap_or(0),
+                        abort_reason,
+                    ),
+                );
+            }
+            tracing::debug!(transfer_id, error = %reason, part_deleted, "file download failed");
+        }
+        files_worker::Event::PartDeleted { path } => {
+            tracing::debug!(path = %path.display(), "file part removed");
+        }
+    }
+    Task::none()
+}
+
+/// How long a transfer that has already sent or received every byte may wait
+/// for its last steps - the peer's `FileComplete`, or the worker's fsync and
+/// rename - before it is aborted. Much longer than the mid-transfer stall
+/// timeout: a 50 MiB file on a slow (or OneDrive-redirected) directory can
+/// spend real time in that finalize, and it is making progress, not stalled.
+const FILE_FINALIZE_TIMEOUT_MS: u64 = 120_000;
+
+/// Whether a transfer should be aborted on the tick: the 15 s inactivity
+/// stall ([`openroom_client_core::files::TRANSFER_STALL_TIMEOUT_MS`]) while
+/// bytes are still moving, or [`FILE_FINALIZE_TIMEOUT_MS`] once every byte has
+/// been sent/received and only the completion handshake or the worker's
+/// rename is left. `last_activity_ms` is reset by the final chunk itself
+/// (the send slot take, the accepted chunk), so the longer deadline starts
+/// there. Pure, so both deadlines are pinned without a clock.
+fn transfer_timeout_reached(fully_transferred: bool, last_activity_ms: u64, now_ms: u64) -> bool {
+    let age_ms = now_ms.saturating_sub(last_activity_ms);
+    let deadline_ms = if fully_transferred {
+        FILE_FINALIZE_TIMEOUT_MS
+    } else {
+        openroom_client_core::files::TRANSFER_STALL_TIMEOUT_MS
+    };
+    age_ms >= deadline_ms
+}
+
+/// The stall check, run from the frame tick: a transfer that has been silent
+/// past its deadline ([`transfer_timeout_reached`]) is aborted (the peer is
+/// told, the worker is cancelled and a download shows failed) rather than left
+/// running forever. A fully-transferred one gets the longer finalize deadline,
+/// so a slow fsync and rename is never billed as a stalled transfer.
+fn files_tick(app: &mut App, now_ms: u64) {
+    let stalled: Vec<u64> = app
+        .files
+        .outgoing
+        .iter()
+        .filter(|(_, transfer)| {
+            transfer_timeout_reached(transfer.is_complete(), transfer.last_activity_ms, now_ms)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for transfer_id in stalled {
+        let Some(transfer) = app.files.outgoing.remove(&transfer_id) else {
+            continue;
+        };
+        app.files.started_ms.remove(&transfer_id);
+        app.files
+            .worker
+            .send(files_worker::Command::CancelUpload { transfer_id });
+        send_file_control(
+            app,
+            encode_file_abort(
+                transfer_id,
+                my_file_sender_id(app).unwrap_or(0),
+                FileAbortReason::Timeout,
+            ),
+        );
+        tracing::debug!(
+            transfer_id,
+            file_id = transfer.file_id,
+            receiver_id = transfer.receiver_id,
+            "file upload timed out"
+        );
+    }
+    let stalled: Vec<u64> = app
+        .files
+        .incoming
+        .iter()
+        .filter(|(_, transfer)| {
+            // Every declared byte received: the worker is verifying and
+            // renaming, so only the longer finalize deadline applies.
+            transfer_timeout_reached(
+                transfer.received_bytes == transfer.declared_size,
+                transfer.last_activity_ms,
+                now_ms,
+            )
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for transfer_id in stalled {
+        let Some(transfer) = app.files.incoming.remove(&transfer_id) else {
+            continue;
+        };
+        app.files.started_ms.remove(&transfer_id);
+        app.files
+            .worker
+            .send(files_worker::Command::CancelDownload { transfer_id });
+        send_file_control(
+            app,
+            encode_file_abort(
+                transfer_id,
+                my_file_sender_id(app).unwrap_or(0),
+                FileAbortReason::Timeout,
+            ),
+        );
+        let reason = i18n::t(app.lang, K::RoomFileTimeout).to_string();
+        app.files.catalog.mark_failed(transfer.file_id, reason);
+        tracing::debug!(
+            transfer_id,
+            file_id = transfer.file_id,
+            sender_id = transfer.sender_id,
+            "file download timed out"
+        );
+    }
+    app.files.sync_counts();
+}
+
+/// The Download control: start a pull of `file_id` with the full initial credit
+/// window, and open the worker's part file.
+fn file_download(app: &mut App, file_id: u64) {
+    let Some(offer) = app.files.catalog.get(file_id).cloned() else {
+        return;
+    };
+    if !matches!(offer.status, OfferStatus::Available) {
+        return;
+    }
+    if Some(offer.sender_id) == my_file_sender_id(app) {
+        return;
+    }
+    if media_handle(app).is_none()
+        || app.files.downloads_active >= MAX_CONCURRENT_DOWNLOADS_PER_RECEIVER
+    {
+        return;
+    }
+    // The `or-files` channel must be open before a pull is worth asking for:
+    // without it the sender's chunks have nowhere to arrive. The card stays
+    // Available and a one-line reason says why the press did nothing.
+    if !app.data_channels_ready.2 {
+        app.files.notice = Some(i18n::t(app.lang, K::RoomFileChannelNotReady).to_string());
+        tracing::debug!(
+            file_id,
+            "file download refused: the files channel is not open"
+        );
+        return;
+    }
+    if !app.files.catalog.mark_downloading(file_id) {
+        return;
+    }
+    app.files.notice = None;
+    let now = reaction_now_ms();
+    let transfer_id = app.files.next_transfer_id();
+    app.files.incoming.insert(
+        transfer_id,
+        IncomingTransfer::new(
+            transfer_id,
+            file_id,
+            offer.sender_id,
+            offer.size_bytes,
+            offer.sha256,
+            now,
+        ),
+    );
+    app.files.started_ms.insert(transfer_id, now);
+    app.files.sync_counts();
+    send_file_control(
+        app,
+        encode_file_pull_start(
+            file_id,
+            transfer_id,
+            my_file_sender_id(app).unwrap_or(0),
+            MAX_CREDITS_PER_TRANSFER,
+        ),
+    );
+    app.files.worker.send(files_worker::Command::StartDownload {
+        transfer_id,
+        file_id,
+        sender_id: offer.sender_id,
+        size: offer.size_bytes,
+        sha256: offer.sha256,
+        name: offer.name.clone(),
+        dir: files_worker::download_dir(),
+    });
+    tracing::debug!(
+        transfer_id,
+        file_id,
+        sender_id = offer.sender_id,
+        size = offer.size_bytes,
+        active_downloads = app.files.downloads_active,
+        "file download requested"
+    );
+}
+
+/// The Cancel control: abort the download of `file_id`, cancel the worker's
+/// part file and mark the offer failed.
+fn file_cancel(app: &mut App, file_id: u64) {
+    let Some(transfer_id) = app
+        .files
+        .incoming
+        .iter()
+        .find(|(_, transfer)| transfer.file_id == file_id)
+        .map(|(id, _)| *id)
+    else {
+        return;
+    };
+    app.files.incoming.remove(&transfer_id);
+    app.files.started_ms.remove(&transfer_id);
+    app.files.sync_counts();
+    send_file_control(
+        app,
+        encode_file_abort(
+            transfer_id,
+            my_file_sender_id(app).unwrap_or(0),
+            FileAbortReason::Cancelled,
+        ),
+    );
+    app.files
+        .worker
+        .send(files_worker::Command::CancelDownload { transfer_id });
+    let reason = i18n::t(app.lang, K::RoomFileCancelled).to_string();
+    app.files.catalog.mark_failed(file_id, reason);
+    tracing::debug!(transfer_id, file_id, "file download cancelled by the user");
+}
+
+/// The Withdraw control on this client's own offer: tell the room, mark the
+/// catalog entry withdrawn, and cancel every upload of it.
+fn file_withdraw(app: &mut App, file_id: u64) {
+    let mine = app
+        .files
+        .catalog
+        .get(file_id)
+        .is_some_and(|offer| Some(offer.sender_id) == my_file_sender_id(app));
+    if !mine {
+        return;
+    }
+    send_file_control(app, encode_file_withdraw(file_id));
+    app.files.catalog.withdraw(file_id);
+    app.files.upload_paths.remove(&file_id);
+    let transfer_ids: Vec<u64> = app
+        .files
+        .outgoing
+        .iter()
+        .filter(|(_, transfer)| transfer.file_id == file_id)
+        .map(|(id, _)| *id)
+        .collect();
+    for transfer_id in transfer_ids {
+        app.files.outgoing.remove(&transfer_id);
+        app.files.started_ms.remove(&transfer_id);
+        app.files
+            .worker
+            .send(files_worker::Command::CancelUpload { transfer_id });
+    }
+    app.files.sync_counts();
+    tracing::debug!(file_id, "file offer withdrawn by the user");
+}
+
 /// Forget the room's presence: the meeting it belonged to is over. The panel and
 /// its unread badge go with it, and the next meeting starts on a clean roster.
 fn clear_presence(app: &mut App) {
@@ -3690,6 +4804,9 @@ fn clear_presence(app: &mut App) {
     // Drops a presenter overlay (its handle's Drop shuts the thread down) and
     // forgets the annotation layer with the room it belonged to.
     app.ann = AnnState::default();
+    // Cancels every running transfer in the worker and forgets the offer
+    // catalog with the room it belonged to.
+    app.files.reset();
 }
 
 /// Close the share picker and forget any tab scan still in flight for it:
@@ -4502,6 +5619,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 | media::Event::DeviceNotice { .. }
                 | media::Event::ReactionReceived { .. }
                 | media::Event::Canvas(_)
+                | media::Event::Files(_)
                 | media::Event::DataChannelsReady { .. }
                 | media::Event::Failed(_)
         )
@@ -4552,6 +5670,11 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // Metrics are stale across a reconnect until the next tick.
             app.net_rtt_ms = None;
             app.net_loss_pct = None;
+            // A rebuilt session may not re-report a channel-open edge (the
+            // readiness snapshot survives the rebuild), so the file offers are
+            // re-asked here too; the 2 s resync window means a resync that just
+            // ran is not repeated.
+            request_files_resync(app);
         }
         media::Event::ReconnectFailed { attempts } => {
             app.reconnect_attempt = Some(attempts);
@@ -4626,6 +5749,10 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // resync: ask the SFU for the board state (and a snapshot when
             // one is open) before trusting the local mirror.
             let rel_became_ready = rel && !app.data_channels_ready.1;
+            // The files channel becoming ready is the file catalog's cue: a
+            // rejoin or a late join has an empty catalog, and the SFU replays
+            // the room's offers for the asking (domain 3, rate-limited).
+            let files_became_ready = files && !app.data_channels_ready.2;
             app.data_channels_ready = (rt, rel, files);
             if rel_became_ready {
                 send_canvas_msg(
@@ -4635,8 +5762,15 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                     },
                 );
             }
+            if files_became_ready {
+                // The stale reason for a refused download ("the channel is
+                // not ready") is no longer true.
+                app.files.notice = None;
+                request_files_resync(app);
+            }
         }
         media::Event::Canvas(msg) => handle_canvas_msg(app, msg),
+        media::Event::Files(msg) => handle_file_msg(app, msg),
         media::Event::Mic(mic) => {
             if let Some(meeting) = &mut app.meeting {
                 meeting.mic = Some(mic);
@@ -5758,6 +6892,7 @@ pub(crate) fn test_model(screen: Screen) -> App {
         reactions_picker_open: false,
         reaction_ticker: None,
         data_channels_ready: (false, false, false),
+        files: FilesState::for_tests(),
     }
 }
 
@@ -5847,6 +6982,7 @@ mod tests {
             data_channels_ready: (false, false, false),
             wb: WbState::default(),
             ann: AnnState::default(),
+            files: FilesState::for_tests(),
         }
     }
 
@@ -10956,5 +12092,586 @@ mod tests {
             app.ann.text_edit.is_none(),
             "the state broadcast's revoke left the editor behind"
         );
+    }
+
+    // ---- files --------------------------------------------------------------
+
+    /// A seated identity, so the file paths that check `app.me()` (the local
+    /// sender id) run as they would in a meeting.
+    fn seat_me(app: &mut App) {
+        app.phase = JoinPhase::Seated(seat(
+            &Issued {
+                room_id: "hop-1".into(),
+                participant_id: "me".into(),
+                token: "tok_test".into(),
+                has_passcode: false,
+            },
+            Role::Guest,
+            "An",
+        ));
+    }
+
+    /// Open every data channel the way the media thread reports it, so the file
+    /// paths that require `or-files` run as they do in a live meeting. Goes
+    /// through the production event (`on_media`'s `DataChannelsReady` arm),
+    /// not a direct poke of the snapshot field.
+    fn open_data_channels(app: &mut App) {
+        let _ = update(
+            app,
+            Message::Media(media::Event::DataChannelsReady {
+                rt: true,
+                rel: true,
+                files: true,
+            }),
+        );
+    }
+
+    /// One offer broadcast for `file_id`, from `sender_id`.
+    fn offer_broadcast(
+        file_id: u64,
+        sender_id: u64,
+        name: &str,
+        size_bytes: u64,
+        sha256: [u8; 32],
+    ) -> FileMsg {
+        FileMsg::FileOfferBroadcast {
+            file_id,
+            sender_id,
+            size_bytes,
+            chunk_size: FILE_CHUNK_SIZE,
+            sha256,
+            name: name.to_string(),
+            mime: String::new(),
+        }
+    }
+
+    #[test]
+    fn files_offer_and_withdraw_broadcasts_move_the_catalog() {
+        let mut app = app_for_tests();
+        // A peer offers a file with a hostile name.
+        handle_file_msg(
+            &mut app,
+            offer_broadcast(7, 42, "..\\..\\evil.pdf", 1024, [0x11; 32]),
+        );
+        let offer = app
+            .files
+            .catalog
+            .get(7)
+            .expect("the offer was not catalogued");
+        assert_eq!(
+            offer.name, "evil.pdf",
+            "the catalog kept an unsanitized name"
+        );
+        assert_eq!(offer.sha256, [0x11; 32]);
+        assert!(!offer.dangerous);
+        assert_eq!(offer.status, OfferStatus::Available);
+
+        // A re-broadcast refreshes the metadata but keeps the status.
+        app.files.catalog.mark_downloading(7);
+        handle_file_msg(
+            &mut app,
+            offer_broadcast(7, 42, "evil.exe", 2048, [0x22; 32]),
+        );
+        let offer = app.files.catalog.get(7).expect("still held");
+        assert_eq!(offer.size_bytes, 2048);
+        assert!(
+            offer.dangerous,
+            "the dangerous flag did not follow the new extension"
+        );
+        assert_eq!(offer.status, OfferStatus::Downloading { progress: 0.0 });
+
+        // A withdraw broadcast settles the offer.
+        handle_file_msg(
+            &mut app,
+            FileMsg::FileWithdrawBroadcast {
+                file_id: 7,
+                sender_id: 42,
+                reason: WithdrawReason::WithdrawnBySender,
+            },
+        );
+        assert_eq!(
+            app.files.catalog.get(7).map(|offer| &offer.status),
+            Some(&OfferStatus::Withdrawn)
+        );
+
+        // A sender who left settles every live offer of theirs.
+        handle_file_msg(&mut app, offer_broadcast(8, 43, "left.pdf", 10, [0x33; 32]));
+        handle_file_msg(
+            &mut app,
+            FileMsg::FileWithdrawBroadcast {
+                file_id: 8,
+                sender_id: 43,
+                reason: WithdrawReason::SenderLeft,
+            },
+        );
+        assert_eq!(
+            app.files.catalog.get(8).map(|offer| &offer.status),
+            Some(&OfferStatus::SenderLeft)
+        );
+    }
+
+    #[test]
+    fn files_abort_cleans_up_the_transfer_and_marks_the_download_failed() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        open_data_channels(&mut app);
+        handle_file_msg(
+            &mut app,
+            offer_broadcast(5, 42, "report.pdf", 4096, [0x44; 32]),
+        );
+        file_download(&mut app, 5);
+        assert_eq!(app.files.incoming.len(), 1, "the download did not open");
+        assert_eq!(app.files.downloads_active, 1);
+        let transfer_id = *app.files.incoming.keys().next().expect("a transfer");
+
+        // The sender abandons it.
+        handle_file_msg(
+            &mut app,
+            FileMsg::FileAbort {
+                transfer_id,
+                peer_id: 42,
+                reason: FileAbortReason::SenderLeft,
+            },
+        );
+        assert!(
+            app.files.incoming.is_empty(),
+            "the incoming transfer survived an abort"
+        );
+        assert_eq!(app.files.downloads_active, 0, "the active count went stale");
+        assert!(
+            matches!(
+                app.files.catalog.get(5).map(|offer| &offer.status),
+                Some(OfferStatus::Failed { .. })
+            ),
+            "an aborted download was not marked failed"
+        );
+        assert!(
+            app.files
+                .worker
+                .sent_commands()
+                .contains(&files_worker::Command::CancelDownload { transfer_id }),
+            "the worker was not told to delete the part file"
+        );
+    }
+
+    #[test]
+    fn files_stalled_download_is_aborted_by_the_tick_at_the_timeout() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        open_data_channels(&mut app);
+        handle_file_msg(
+            &mut app,
+            offer_broadcast(6, 42, "slow.bin", 100, [0x55; 32]),
+        );
+        file_download(&mut app, 6);
+        let transfer_id = *app.files.incoming.keys().next().expect("a transfer");
+        let started = app.files.started_ms[&transfer_id];
+
+        // One millisecond short of the timeout: still running.
+        files_tick(
+            &mut app,
+            started + openroom_client_core::files::TRANSFER_STALL_TIMEOUT_MS - 1,
+        );
+        assert_eq!(app.files.incoming.len(), 1, "aborted before the timeout");
+
+        // At the timeout: aborted, cancelled in the worker, catalogued failed.
+        files_tick(
+            &mut app,
+            started + openroom_client_core::files::TRANSFER_STALL_TIMEOUT_MS,
+        );
+        assert!(
+            app.files.incoming.is_empty(),
+            "the stalled download survived"
+        );
+        assert!(
+            matches!(
+                app.files.catalog.get(6).map(|offer| &offer.status),
+                Some(OfferStatus::Failed { .. })
+            ),
+            "the stalled offer was not marked failed"
+        );
+        assert!(
+            app.files
+                .worker
+                .sent_commands()
+                .contains(&files_worker::Command::CancelDownload { transfer_id })
+        );
+    }
+
+    #[test]
+    fn files_accepted_chunks_go_to_the_worker_and_ack_every_four() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        seat_me(&mut app);
+        open_data_channels(&mut app);
+        let me_id = sender_id_for_participant("me");
+        let size = u64::from(FILE_CHUNK_SIZE) * 4;
+        handle_file_msg(
+            &mut app,
+            offer_broadcast(8, 42, "big.bin", size, [0x66; 32]),
+        );
+        file_download(&mut app, 8);
+        let transfer_id = *app.files.incoming.keys().next().expect("a transfer");
+
+        let chunk = vec![0xABu8; 1024];
+        for chunk_idx in 0..4u32 {
+            handle_file_msg(
+                &mut app,
+                FileMsg::FileChunk {
+                    transfer_id,
+                    dest_peer_id: me_id,
+                    chunk_idx,
+                    is_final: false,
+                    data: chunk.clone(),
+                },
+            );
+        }
+        let writes = app
+            .files
+            .worker
+            .sent_commands()
+            .into_iter()
+            .filter(|command| matches!(command, files_worker::Command::WriteChunk { .. }))
+            .count();
+        assert_eq!(writes, 4, "an accepted chunk was not handed to the worker");
+
+        // Four chunks is one ack window: exactly one FileAck went out (the
+        // pull start is the other control on the channel).
+        let controls: Vec<FileMsg> = live_commands(&app)
+            .into_iter()
+            .filter_map(|command| match command {
+                crate::media::Command::SendFileControl(bytes) => openroom_proto::files::decode(
+                    openroom_proto::datachannel::DataChannelKind::Reliable,
+                    &bytes,
+                )
+                .ok(),
+                _ => None,
+            })
+            .collect();
+        let acks: Vec<FileMsg> = controls
+            .into_iter()
+            .filter(|msg| matches!(msg, FileMsg::FileAck { .. }))
+            .collect();
+        assert_eq!(acks.len(), 1, "expected one ack, got {}", acks.len());
+        assert_eq!(
+            acks[0],
+            FileMsg::FileAck {
+                transfer_id,
+                peer_id: me_id,
+                next_expected_chunk: 4,
+                grant_credits: 4,
+            }
+        );
+
+        // A chunk for another peer is dropped whole (defensive id check).
+        handle_file_msg(
+            &mut app,
+            FileMsg::FileChunk {
+                transfer_id,
+                dest_peer_id: me_id ^ 1,
+                chunk_idx: 4,
+                is_final: false,
+                data: chunk,
+            },
+        );
+        assert_eq!(
+            app.files
+                .incoming
+                .get(&transfer_id)
+                .map(|transfer| transfer.expected_chunk_idx),
+            Some(4),
+            "a chunk addressed to someone else advanced the transfer"
+        );
+    }
+
+    #[test]
+    fn files_pull_start_opens_the_upload_and_serves_the_granted_credits() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        seat_me(&mut app);
+        let me_id = sender_id_for_participant("me");
+        let source = PathBuf::from("C:/tmp/report.pdf");
+        app.files.upload_paths.insert(9, source.clone());
+        handle_file_msg(
+            &mut app,
+            offer_broadcast(
+                9,
+                me_id,
+                "report.pdf",
+                u64::from(FILE_CHUNK_SIZE) * 4,
+                [0x77; 32],
+            ),
+        );
+
+        // A receiver opens a transfer with two credits.
+        handle_file_msg(
+            &mut app,
+            FileMsg::FilePullStart {
+                file_id: 9,
+                transfer_id: 77,
+                peer_id: 42,
+                initial_credits: 2,
+            },
+        );
+        let upload = app
+            .files
+            .outgoing
+            .get(&77)
+            .expect("the upload did not open");
+        assert_eq!(upload.total_chunks, 4);
+        assert_eq!(upload.credits_remaining, 0);
+        assert_eq!(app.files.uploads_active, 1);
+        let sent = app.files.worker.sent_commands();
+        assert!(
+            sent.contains(&files_worker::Command::BindUpload {
+                transfer_id: 77,
+                path: source,
+            }),
+            "the source was not bound: {sent:?}"
+        );
+        let serves = |commands: &[files_worker::Command]| {
+            commands
+                .iter()
+                .filter(|command| matches!(command, files_worker::Command::ServeChunk { .. }))
+                .count()
+        };
+        assert_eq!(serves(&sent), 2, "two credits did not serve two chunks");
+
+        // An ack grants one more: one more chunk is served.
+        handle_file_msg(
+            &mut app,
+            FileMsg::FileAck {
+                transfer_id: 77,
+                peer_id: 42,
+                next_expected_chunk: 2,
+                grant_credits: 1,
+            },
+        );
+        assert_eq!(
+            serves(&app.files.worker.sent_commands()),
+            3,
+            "the granted credit served no chunk"
+        );
+    }
+
+    #[test]
+    fn files_cancelling_a_download_marks_it_failed_and_cancels_the_worker() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        seat_me(&mut app);
+        open_data_channels(&mut app);
+        handle_file_msg(
+            &mut app,
+            offer_broadcast(10, 42, "cancel.pdf", 64, [0x88; 32]),
+        );
+        file_download(&mut app, 10);
+        let transfer_id = *app.files.incoming.keys().next().expect("a transfer");
+
+        file_cancel(&mut app, 10);
+        assert!(
+            app.files.incoming.is_empty(),
+            "the download survived Cancel"
+        );
+        assert_eq!(app.files.downloads_active, 0);
+        assert!(
+            matches!(
+                app.files.catalog.get(10).map(|offer| &offer.status),
+                Some(OfferStatus::Failed { .. })
+            ),
+            "a cancelled download was not marked failed"
+        );
+        assert!(
+            app.files
+                .worker
+                .sent_commands()
+                .contains(&files_worker::Command::CancelDownload { transfer_id })
+        );
+        // And the sender is told, with the Cancelled reason.
+        let aborts: Vec<FileMsg> = live_commands(&app)
+            .into_iter()
+            .filter_map(|command| match command {
+                crate::media::Command::SendFileControl(bytes) => Some(
+                    openroom_proto::files::decode(
+                        openroom_proto::datachannel::DataChannelKind::Reliable,
+                        &bytes,
+                    )
+                    .expect("a decodable control"),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            aborts.iter().any(|msg| matches!(
+                msg,
+                FileMsg::FileAbort {
+                    transfer_id: id,
+                    reason: FileAbortReason::Cancelled,
+                    ..
+                } if *id == transfer_id
+            )),
+            "no Cancelled abort reached the sender: {aborts:?}"
+        );
+    }
+
+    #[test]
+    fn files_timeout_uses_the_finalize_deadline_once_fully_transferred() {
+        let stall = openroom_client_core::files::TRANSFER_STALL_TIMEOUT_MS;
+        // Mid-transfer: the 15 s inactivity stall is the deadline.
+        assert!(!transfer_timeout_reached(false, 1_000, 1_000 + stall - 1));
+        assert!(transfer_timeout_reached(false, 1_000, 1_000 + stall));
+        // Fully transferred (all chunks sent / all bytes received): waiting for
+        // FileComplete or the worker's fsync+rename gets the longer deadline.
+        assert!(
+            !transfer_timeout_reached(true, 1_000, 1_000 + stall),
+            "a fully transferred one was billed as stalled at 15 s"
+        );
+        assert!(!transfer_timeout_reached(
+            true,
+            1_000,
+            1_000 + FILE_FINALIZE_TIMEOUT_MS - 1
+        ));
+        assert!(transfer_timeout_reached(
+            true,
+            1_000,
+            1_000 + FILE_FINALIZE_TIMEOUT_MS
+        ));
+        // A regressed clock is an age of zero, never a wraparound.
+        assert!(!transfer_timeout_reached(false, 5_000, 0));
+        assert!(!transfer_timeout_reached(true, 5_000, 0));
+    }
+
+    #[test]
+    fn files_a_fully_received_download_gets_the_finalize_deadline() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        seat_me(&mut app);
+        open_data_channels(&mut app);
+        let me_id = sender_id_for_participant("me");
+        let size = u64::from(FILE_CHUNK_SIZE);
+        handle_file_msg(
+            &mut app,
+            offer_broadcast(11, 42, "one.bin", size, [0x99; 32]),
+        );
+        file_download(&mut app, 11);
+        let transfer_id = *app.files.incoming.keys().next().expect("a transfer");
+        // One full chunk is the whole declared file: every byte received.
+        handle_file_msg(
+            &mut app,
+            FileMsg::FileChunk {
+                transfer_id,
+                dest_peer_id: me_id,
+                chunk_idx: 0,
+                is_final: true,
+                data: vec![0xCD; FILE_CHUNK_SIZE as usize],
+            },
+        );
+        let incoming = &app.files.incoming[&transfer_id];
+        assert_eq!(incoming.received_bytes, size, "the chunk was not accepted");
+        assert_eq!(incoming.received_bytes, incoming.declared_size);
+
+        // The 15 s stall that aborts a mid-transfer download (the test above)
+        // does not apply once every byte is in: the worker may still be
+        // verifying, fsyncing and renaming.
+        let last = app.files.incoming[&transfer_id].last_activity_ms;
+        files_tick(
+            &mut app,
+            last + openroom_client_core::files::TRANSFER_STALL_TIMEOUT_MS,
+        );
+        assert!(
+            app.files.incoming.contains_key(&transfer_id),
+            "a fully received download was aborted at the stall timeout"
+        );
+        // The longer finalize deadline still applies.
+        files_tick(&mut app, last + FILE_FINALIZE_TIMEOUT_MS);
+        assert!(
+            !app.files.incoming.contains_key(&transfer_id),
+            "a download stuck past the finalize deadline survived"
+        );
+    }
+
+    #[test]
+    fn files_download_is_refused_until_the_files_channel_is_ready() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        handle_file_msg(
+            &mut app,
+            offer_broadcast(12, 42, "later.pdf", 64, [0xAA; 32]),
+        );
+
+        // or-files not open yet: the press is refused, the card stays
+        // Available and a reason is set for the drawer.
+        app.data_channels_ready = (true, true, false);
+        file_download(&mut app, 12);
+        assert!(
+            app.files.incoming.is_empty(),
+            "a pull started with no files channel"
+        );
+        assert_eq!(
+            app.files.catalog.get(12).map(|offer| &offer.status),
+            Some(&OfferStatus::Available),
+            "the refused offer did not stay Available"
+        );
+        assert_eq!(
+            app.files.notice.as_deref(),
+            Some(i18n::t(Lang::Vi, K::RoomFileChannelNotReady)),
+            "no reason was shown for the refused press"
+        );
+
+        // Once the channel opens, the same press starts the pull.
+        app.data_channels_ready = (true, true, true);
+        file_download(&mut app, 12);
+        assert_eq!(app.files.incoming.len(), 1, "the download did not start");
+        assert!(
+            app.files.notice.is_none(),
+            "the stale reason survived the start"
+        );
+    }
+
+    #[test]
+    fn files_every_abort_reason_is_localised() {
+        // All ten wire reasons have a sentence: none reaches the catalog as a
+        // raw Debug name (the fallback arm exists only for a future variant).
+        let reasons = [
+            FileAbortReason::Cancelled,
+            FileAbortReason::SenderLeft,
+            FileAbortReason::OfferNotFound,
+            FileAbortReason::Busy,
+            FileAbortReason::SourceModified,
+            FileAbortReason::HashMismatch,
+            FileAbortReason::Backpressure,
+            FileAbortReason::Timeout,
+            FileAbortReason::ProtocolError,
+            FileAbortReason::IoError,
+        ];
+        for reason in reasons {
+            let text = file_abort_reason_text(Lang::Vi, reason);
+            assert!(!text.is_empty(), "{reason:?}: no sentence");
+            assert_ne!(
+                text,
+                format!("{reason:?}"),
+                "the Debug name reached the UI for {reason:?}"
+            );
+        }
+        // Backpressure - the one the SFU really sends to a receiver at high
+        // water - names congestion rather than the enum.
+        assert_eq!(
+            file_abort_reason_text(Lang::Vi, FileAbortReason::Backpressure),
+            i18n::t(Lang::Vi, K::RoomFileBackpressure)
+        );
+        // English has its own sentence for every one too.
+        for reason in reasons {
+            assert_ne!(
+                file_abort_reason_text(Lang::En, reason),
+                file_abort_reason_text(Lang::Vi, reason),
+                "{reason:?}: EN and VI are the same sentence"
+            );
+        }
     }
 }
