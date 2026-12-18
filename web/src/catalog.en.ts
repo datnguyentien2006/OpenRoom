@@ -236,6 +236,8 @@ export const en: Record<string, string> = {
   "wb.redo": "Redo",
   "wb.clearMine": "Clear mine",
   "wb.clearPage": "Clear page",
+  "wb.clearViewers": "Clear viewers",
+  "wb.viewOnly": "View only",
   "wb.exportPng": "Export PNG",
   "wb.textPlaceholder": "Type, then Enter",
   "wb.drawDenied": "You are not allowed to draw on this board.",

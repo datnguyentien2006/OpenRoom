@@ -22,15 +22,17 @@ use std::time::{Duration, Instant};
 pub use str0m::change::{SdpAnswer, SdpOffer};
 
 use openroom_proto::canvas::{
-    BoardAction, CanvasMsg, MAX_SNAPSHOT_CHUNK_BYTES, ObjectId, encode_board_clear_broadcast,
-    encode_laser_broadcast, encode_object_commit_broadcast, encode_object_erase_broadcast,
-    encode_snapshot_chunk, encode_stroke_delta_broadcast,
+    BoardAction, CanvasMsg, CanvasScope, ClearMode, MAX_SNAPSHOT_CHUNK_BYTES, ObjectId,
+    RESYNC_DOMAIN_SCREEN_ANNOTATION, encode_board_clear_broadcast, encode_laser_broadcast,
+    encode_object_commit_broadcast, encode_object_erase_broadcast, encode_snapshot_chunk,
+    encode_stroke_delta_broadcast,
 };
 use openroom_proto::datachannel::{
     DataChannelKind, DataChannelMsg, DecodeError, ReactionRateLimiter, encode_reaction_broadcast,
     sender_id_for_participant,
 };
 
+use crate::annotation::{AnnReject, AnnotationRoomState};
 use crate::whiteboard::{WbOutcome, WbPeerLimiters, WbReject, WhiteboardRoomState};
 use serde::Serialize;
 use str0m::bwe::{Bitrate, BweKind};
@@ -966,6 +968,16 @@ pub struct Stats {
     /// Other whiteboard refusals: bad page, page limit, duplicate or
     /// missing object, screen-scope sticky op, undecodable canvas payload.
     pub wb_rejected_invalid: u64,
+    /// Annotation ops dropped because the share session they named is not
+    /// the room's current, active one (never started, stopped, superseded).
+    pub ann_stale_session_dropped: u64,
+    /// Annotation ops refused for permission: a viewer with viewer
+    /// annotation off, a viewer erasing another author's object, or a
+    /// viewer clearing the layer.
+    pub ann_permission_denied: u64,
+    /// Laser moves relayed by the SFU, whiteboard and screen-annotation
+    /// scopes together (the count the sampled per-peer DEBUG line names).
+    pub canvas_laser_relayed: u64,
     pub policy_ticks: u64,
     pub switches_total: u64,
     pub degrade_transitions: u64,
@@ -1237,6 +1249,14 @@ pub struct Sfu {
     wb_rejected_cap: u64,
     wb_rejected_stage: u64,
     wb_rejected_invalid: u64,
+    /// Per-room authoritative screen-annotation state, keyed by room id
+    /// exactly like `boards` (fan-out never crosses it). One share at a
+    /// time; an entry holds at most MAX_OBJECTS_PER_PAGE objects, so the
+    /// map is bounded by rooms times that cap.
+    annotations: HashMap<String, AnnotationRoomState>,
+    ann_stale_session_dropped: u64,
+    ann_permission_denied: u64,
+    canvas_laser_relayed: u64,
 }
 
 impl Sfu {
@@ -1316,6 +1336,10 @@ impl Sfu {
             wb_rejected_cap: 0,
             wb_rejected_stage: 0,
             wb_rejected_invalid: 0,
+            annotations: HashMap::new(),
+            ann_stale_session_dropped: 0,
+            ann_permission_denied: 0,
+            canvas_laser_relayed: 0,
         }
     }
 
@@ -1618,12 +1642,21 @@ impl Sfu {
             tracing::info!(client = c.id, label = %c.label, "dropping on request");
             c.rtc.disconnect();
         }
+        // A room-level departure ends the presenter's annotation share now
+        // (viewers are told at once) rather than waiting for the reap; the
+        // stale screen-gate entry is cleaned by reap.
+        self.ann_stop_share_for(label);
     }
 
     /// Disconnect only the sessions of one `role` carrying `label`: a
     /// publisher whose transport reconnected (new socket, same seat) while its
     /// subscriber leg stayed up. The subscriber's routes re-bind to the new
     /// publisher by label through `refresh_pub_ids`, so nothing else changes.
+    ///
+    /// Deliberately does not revoke the screen gate or the annotation share:
+    /// the seat is unchanged and the new leg rejoins under the same label.
+    /// Only `drop_label`, `set_screen_allowed(false)` and the reap (ICE death)
+    /// tear a share down.
     pub fn drop_role(&mut self, label: &str, role: Role) {
         for c in self
             .clients
@@ -1667,12 +1700,17 @@ impl Sfu {
     /// in `screen_allowed`, so a publisher that is not the room's presenter
     /// cannot have screen frames leave the SFU even if it keeps sending them.
     /// Nobody is authorized by default; the room adds exactly the presenter.
+    ///
+    /// The same authorization starts the room's screen-annotation share (and
+    /// revocation stops it) -- see `crate::annotation`; the annotation layer
+    /// lives on the presenter's screen stage.
     pub fn set_screen_allowed(&mut self, label: &str, sharing: bool) {
-        if sharing {
-            self.screen_allowed.insert(label.to_string());
+        let newly_allowed = if sharing {
+            self.screen_allowed.insert(label.to_string())
         } else {
             self.screen_allowed.remove(label);
-        }
+            false
+        };
         tracing::info!(label = %label, %sharing, "screen gate");
         if sharing {
             // Stage arbiter (b): authorizing a screen closes an open board
@@ -1703,6 +1741,17 @@ impl Sfu {
                     }
                 }
             }
+            // The annotation layer starts on the false -> true transition
+            // only: a repeated authorization names the same share, and
+            // restarting it would mint a new session and discard its objects.
+            if newly_allowed {
+                self.ann_start_share_for(label);
+            }
+        } else {
+            // Revocation stops the share wherever `label` is presenter. Not
+            // gated on the removal result: the gate entry may already be
+            // gone (reap) while the share is not.
+            self.ann_stop_share_for(label);
         }
     }
 
@@ -2567,11 +2616,22 @@ impl Sfu {
             }
         }
         // Late joiners: a publisher leg that just opened its reliable
-        // channel is due the room board snapshot, if the room has one. The
-        // snapshot is charged to its own 1-per-2 s bucket, apart from
-        // explicit resyncs, so a join/leave loop cannot amplify snapshot work
-        // (and a join never spends the client's resync token).
+        // channel is due the room board and annotation snapshots, if the
+        // room has them. The snapshot is charged to its own 1-per-2 s bucket,
+        // apart from explicit resyncs, so a join/leave loop cannot amplify
+        // snapshot work (and a join never spends the client's resync token).
+        // One join charge covers both planes: the bucket bounds the work a
+        // join can trigger, not a message count.
+        //
+        // The annotation STATE frame is unicast before, and independent of,
+        // that bucket: a presenter whose re-published leg opens or-rel after
+        // the start broadcast (the screen renegotiation recreates it) missed
+        // the fan-out, and the join's snapshot charge may already be spent by
+        // an earlier join -- so a bucket-gated recovery would silently drop
+        // her layer. The state frame is tiny and idempotent; the snapshot
+        // STREAM stays bucket-gated below.
         for (_client, label, room) in s.wb_join.drain(..) {
+            self.ann_send_state(&room, &label);
             let allowed = self
                 .wb_limiters
                 .entry(label.clone())
@@ -2579,6 +2639,7 @@ impl Sfu {
                 .allow_snapshot(now);
             if allowed {
                 self.wb_send_snapshot(&room, &label);
+                self.ann_send_snapshot(&room, &label);
             } else {
                 tracing::debug!(
                     participant = %label,
@@ -2807,14 +2868,29 @@ impl Sfu {
                 if !self.wb_allow_rt(label, now, sender_client) {
                     return;
                 }
-                if !self.wb_may_draw(room, label) {
-                    self.wb_rejected_permission += 1;
-                    tracing::debug!(
-                        client = sender_client,
-                        participant = %label,
-                        "whiteboard laser refused: board closed or draw not allowed"
-                    );
-                    return;
+                match scope {
+                    CanvasScope::ScreenAnnotation { .. } => {
+                        let checked = self
+                            .annotations
+                            .entry(room.to_string())
+                            .or_default()
+                            .check_laser(actor_id, label, scope);
+                        if let Err(r) = checked {
+                            self.ann_note_reject(r, sender_client, label, room, "laser");
+                            return;
+                        }
+                    }
+                    CanvasScope::Whiteboard { .. } => {
+                        if !self.wb_may_draw(room, label) {
+                            self.wb_rejected_permission += 1;
+                            tracing::debug!(
+                                client = sender_client,
+                                participant = %label,
+                                "whiteboard laser refused: board closed or draw not allowed"
+                            );
+                            return;
+                        }
+                    }
                 }
                 let seq = self
                     .wb_limiters
@@ -2823,6 +2899,7 @@ impl Sfu {
                     .next_laser_seq();
                 let bytes = encode_laser_broadcast(scope, actor_id, seq, x, y);
                 self.wb_fanout(room, kind, &bytes);
+                self.note_laser_relayed(label, now_ms);
             }
             CanvasMsg::StrokeDelta {
                 scope,
@@ -2835,14 +2912,29 @@ impl Sfu {
                 if !self.wb_allow_rt(label, now, sender_client) {
                     return;
                 }
-                if !self.wb_may_draw(room, label) {
-                    self.wb_rejected_permission += 1;
-                    tracing::debug!(
-                        client = sender_client,
-                        participant = %label,
-                        "whiteboard stroke delta refused: board closed or draw not allowed"
-                    );
-                    return;
+                match scope {
+                    CanvasScope::ScreenAnnotation { .. } => {
+                        let checked = self
+                            .annotations
+                            .entry(room.to_string())
+                            .or_default()
+                            .check_stroke(actor_id, label, scope);
+                        if let Err(r) = checked {
+                            self.ann_note_reject(r, sender_client, label, room, "stroke_delta");
+                            return;
+                        }
+                    }
+                    CanvasScope::Whiteboard { .. } => {
+                        if !self.wb_may_draw(room, label) {
+                            self.wb_rejected_permission += 1;
+                            tracing::debug!(
+                                client = sender_client,
+                                participant = %label,
+                                "whiteboard stroke delta refused: board closed or draw not allowed"
+                            );
+                            return;
+                        }
+                    }
                 }
                 let bytes = encode_stroke_delta_broadcast(
                     scope, actor_id, local_seq, tool, style, is_start, &points,
@@ -2854,13 +2946,14 @@ impl Sfu {
                     .wb_limiters
                     .entry(label.to_string())
                     .or_default()
-                    .allow_resync(now);
+                    .allow_resync(domain, now);
                 if !allowed {
                     self.wb_rel_dropped_ratelimit += 1;
                     tracing::debug!(
                         client = sender_client,
                         participant = %label,
-                        "whiteboard resync rate limited, dropping"
+                        domain,
+                        "canvas resync rate limited, dropping"
                     );
                     return;
                 }
@@ -2868,14 +2961,20 @@ impl Sfu {
                     client = sender_client,
                     participant = %label,
                     domain,
-                    "canvas resync request, sending board snapshot"
+                    "canvas resync request, sending snapshot"
                 );
                 // Served: the sticky flag is cleared before the send, so a
                 // chunk dropped by backpressure raises it again.
                 for c in self.clients.iter_mut().filter(|c| c.label == label) {
                     c.needs_resync = false;
                 }
-                self.wb_send_snapshot(room, label);
+                // Domain 2 is the screen-annotation layer; the whiteboard
+                // (domain 1) is the only other domain decode accepts.
+                if domain == RESYNC_DOMAIN_SCREEN_ANNOTATION {
+                    self.ann_send_snapshot(room, label);
+                } else {
+                    self.wb_send_snapshot(room, label);
+                }
             }
             CanvasMsg::BoardControl { action } => {
                 if !self.wb_allow_rel(label, now, sender_client) {
@@ -2891,19 +2990,40 @@ impl Sfu {
                 if !self.wb_allow_rel(label, now, sender_client) {
                     return;
                 }
-                let outcome = {
-                    let board = self.boards.entry(room.to_string()).or_default();
-                    board.commit(actor_id, scope, local_seq, object.clone())
-                };
-                match outcome {
-                    Ok((z_order, revision)) => {
-                        self.wb_commits += 1;
-                        let bytes = encode_object_commit_broadcast(
-                            scope, actor_id, local_seq, z_order, revision, &object,
-                        );
-                        self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                match scope {
+                    CanvasScope::ScreenAnnotation { .. } => {
+                        let outcome = self
+                            .annotations
+                            .entry(room.to_string())
+                            .or_default()
+                            .commit(actor_id, label, scope, local_seq, object);
+                        match outcome {
+                            Ok(bytes) => {
+                                self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                            }
+                            Err(r) => {
+                                self.ann_note_reject(r, sender_client, label, room, "object_commit")
+                            }
+                        }
                     }
-                    Err(r) => self.wb_note_reject(r, sender_client, label, room, "object_commit"),
+                    CanvasScope::Whiteboard { .. } => {
+                        let outcome = {
+                            let board = self.boards.entry(room.to_string()).or_default();
+                            board.commit(actor_id, scope, local_seq, object.clone())
+                        };
+                        match outcome {
+                            Ok((z_order, revision)) => {
+                                self.wb_commits += 1;
+                                let bytes = encode_object_commit_broadcast(
+                                    scope, actor_id, local_seq, z_order, revision, &object,
+                                );
+                                self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                            }
+                            Err(r) => {
+                                self.wb_note_reject(r, sender_client, label, room, "object_commit")
+                            }
+                        }
+                    }
                 }
             }
             CanvasMsg::ObjectErase {
@@ -2914,54 +3034,143 @@ impl Sfu {
                 if !self.wb_allow_rel(label, now, sender_client) {
                     return;
                 }
-                let outcome = {
-                    let board = self.boards.entry(room.to_string()).or_default();
-                    board.erase(
-                        actor_id,
-                        scope,
-                        ObjectId {
-                            author: target_author,
-                            local_seq: target_seq,
-                        },
-                    )
-                };
-                match outcome {
-                    Ok(revision) => {
-                        self.wb_erases += 1;
-                        let bytes = encode_object_erase_broadcast(
+                match scope {
+                    CanvasScope::ScreenAnnotation { .. } => {
+                        let outcome = self.annotations.entry(room.to_string()).or_default().erase(
+                            actor_id,
+                            label,
                             scope,
-                            target_author,
-                            target_seq,
-                            revision,
+                            ObjectId {
+                                author: target_author,
+                                local_seq: target_seq,
+                            },
                         );
-                        self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                        match outcome {
+                            Ok(bytes) => {
+                                self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                            }
+                            Err(r) => {
+                                self.ann_note_reject(r, sender_client, label, room, "object_erase")
+                            }
+                        }
                     }
-                    Err(r) => self.wb_note_reject(r, sender_client, label, room, "object_erase"),
+                    CanvasScope::Whiteboard { .. } => {
+                        let outcome = {
+                            let board = self.boards.entry(room.to_string()).or_default();
+                            board.erase(
+                                actor_id,
+                                scope,
+                                ObjectId {
+                                    author: target_author,
+                                    local_seq: target_seq,
+                                },
+                            )
+                        };
+                        match outcome {
+                            Ok(revision) => {
+                                self.wb_erases += 1;
+                                let bytes = encode_object_erase_broadcast(
+                                    scope,
+                                    target_author,
+                                    target_seq,
+                                    revision,
+                                );
+                                self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                            }
+                            Err(r) => {
+                                self.wb_note_reject(r, sender_client, label, room, "object_erase")
+                            }
+                        }
+                    }
                 }
             }
             CanvasMsg::BoardClear { scope, clear_mode } => {
                 if !self.wb_allow_rel(label, now, sender_client) {
                     return;
                 }
-                let outcome = {
-                    let board = self.boards.entry(room.to_string()).or_default();
-                    board.clear(actor_id, scope, clear_mode)
-                };
+                match scope {
+                    CanvasScope::ScreenAnnotation { .. } => {
+                        let outcome = self
+                            .annotations
+                            .entry(room.to_string())
+                            .or_default()
+                            .clear(actor_id, label, scope, clear_mode);
+                        match outcome {
+                            Ok(Some(bytes)) => {
+                                self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                            }
+                            Ok(None) => {
+                                tracing::debug!(
+                                    client = sender_client,
+                                    participant = %label,
+                                    "annotation clear removed nothing, no broadcast"
+                                );
+                            }
+                            Err(r) => {
+                                self.ann_note_reject(r, sender_client, label, room, "board_clear")
+                            }
+                        }
+                    }
+                    CanvasScope::Whiteboard { .. } => {
+                        // ClearViewers is an annotation-layer mode: a
+                        // whiteboard page has no viewers to clear, and the
+                        // board state refuses it too. Counted with the
+                        // existing invalid bucket, like the other
+                        // unrepresentable canvas payloads.
+                        if clear_mode == ClearMode::ClearViewers {
+                            self.wb_rejected_invalid += 1;
+                            tracing::debug!(
+                                client = sender_client,
+                                participant = %label,
+                                room = %room,
+                                "clear_viewers is annotation-only, refused on a whiteboard scope"
+                            );
+                            return;
+                        }
+                        let outcome = {
+                            let board = self.boards.entry(room.to_string()).or_default();
+                            board.clear(actor_id, scope, clear_mode)
+                        };
+                        match outcome {
+                            Ok((revision, removed)) if removed > 0 => {
+                                self.wb_erases += removed as u64;
+                                let bytes = encode_board_clear_broadcast(
+                                    scope, clear_mode, actor_id, revision,
+                                );
+                                self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
+                            }
+                            Ok(_) => {
+                                tracing::debug!(
+                                    client = sender_client,
+                                    participant = %label,
+                                    "whiteboard clear removed nothing, no broadcast"
+                                );
+                            }
+                            Err(r) => {
+                                self.wb_note_reject(r, sender_client, label, room, "board_clear")
+                            }
+                        }
+                    }
+                }
+            }
+            CanvasMsg::AnnotationControl {
+                allow_viewers_annotate,
+            } => {
+                if !self.wb_allow_rel(label, now, sender_client) {
+                    return;
+                }
+                let outcome = self
+                    .annotations
+                    .entry(room.to_string())
+                    .or_default()
+                    .set_allow_viewers(actor_id, label, allow_viewers_annotate);
                 match outcome {
-                    Ok((revision, removed)) if removed > 0 => {
-                        self.wb_erases += removed as u64;
-                        let bytes =
-                            encode_board_clear_broadcast(scope, clear_mode, actor_id, revision);
+                    Ok(bytes) => {
                         self.wb_fanout(room, DataChannelKind::Reliable, &bytes);
                     }
-                    Ok(_) => {
-                        tracing::debug!(
-                            client = sender_client,
-                            participant = %label,
-                            "whiteboard clear removed nothing, no broadcast"
-                        );
+                    Err(r) => {
+                        self.ann_note_reject(r, sender_client, label, room, "annotation_control")
                     }
-                    Err(r) => self.wb_note_reject(r, sender_client, label, room, "board_clear"),
                 }
             }
             CanvasMsg::LaserBroadcast { .. }
@@ -2970,6 +3179,7 @@ impl Sfu {
             | CanvasMsg::ObjectCommitBroadcast { .. }
             | CanvasMsg::ObjectEraseBroadcast { .. }
             | CanvasMsg::BoardClearBroadcast { .. }
+            | CanvasMsg::AnnotationStateBroadcast { .. }
             | CanvasMsg::BoardSnapshotChunk { .. } => {
                 self.wb_rejected_spoof += 1;
                 tracing::debug!(
@@ -3245,6 +3455,213 @@ impl Sfu {
             }
         }
     }
+
+    // --- screen annotation -------------------------------------------------
+
+    /// Start the annotation share for `label` in every room it is seated in
+    /// and tell each room. Called on the screen gate's false -> true
+    /// transition. The SFU has no host notion (the roster lives in
+    /// openroom-app), so `host_id` is `0`: the authorized presenter is the
+    /// only authority the media plane knows (see the annotation module).
+    fn ann_start_share_for(&mut self, label: &str) {
+        let mut rooms: Vec<String> = Vec::new();
+        for c in &self.clients {
+            if c.label == label && !rooms.contains(&c.room) {
+                rooms.push(c.room.clone());
+            }
+        }
+        let presenter_id = sender_id_for_participant(label);
+        for room in rooms {
+            let (session, bytes) = self
+                .annotations
+                .entry(room.clone())
+                .or_default()
+                .start_share(label, presenter_id, 0);
+            tracing::debug!(
+                room = %room,
+                participant = %label,
+                share_session = session,
+                "screen annotation share started"
+            );
+            self.wb_fanout(&room, DataChannelKind::Reliable, &bytes);
+        }
+    }
+
+    /// Stop `label`'s annotation share in every room where it is presenter
+    /// and tell each room. A no-op for a label with no share, so the
+    /// presenter check is the only condition (the screen gate entry may
+    /// already be gone).
+    fn ann_stop_share_for(&mut self, label: &str) {
+        let mut stops: Vec<(String, Vec<u8>)> = Vec::new();
+        for (room, ann) in self.annotations.iter_mut() {
+            if ann.active && ann.presenter_label == label {
+                stops.push((room.clone(), ann.stop_share()));
+            }
+        }
+        for (room, bytes) in stops {
+            tracing::debug!(
+                room = %room,
+                participant = %label,
+                "screen annotation share stopped"
+            );
+            self.wb_fanout(&room, DataChannelKind::Reliable, &bytes);
+        }
+    }
+
+    /// The annotation state frame and the publisher leg it would go to for
+    /// `label` in `room`, when the room has annotation state. Both an ACTIVE
+    /// share and a retained STOPPED entry are served: the presenter's leg is
+    /// renegotiated at Stop Share as well, so she can miss the inactive
+    /// fan-out exactly as she misses the start one, and the stopped state
+    /// (active `false`, session `0`) is idempotent for clients -- it just
+    /// resets the layer. A room with no entry (no share ever ran there) has
+    /// nothing to send. Split from the write ([`Self::ann_send_state`]) so
+    /// the bucket-independent wiring is unit-testable: a leg's SCTP channel
+    /// cannot be opened without a peer in this harness, so the selection and
+    /// the exact frame are what a unit test can pin (the wire delivery is
+    /// covered by the enforcement tests).
+    fn ann_state_target(&self, room: &str, label: &str) -> Option<(usize, Vec<u8>)> {
+        let ann = self.annotations.get(room)?;
+        let bytes = ann.state_broadcast_bytes();
+        let legs = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.label == label)
+            .map(|(i, c)| (i, c.role, c.channels.rel.is_some()));
+        let idx = pub_leg(legs)?;
+        Some((idx, bytes))
+    }
+
+    /// Unicast the standalone `AnnotationStateBroadcast` (no object stream)
+    /// to `label`'s publisher leg on `or-rel`, when the room has annotation
+    /// state -- active or the retained stopped state. Not charged to the
+    /// snapshot bucket: it is one small, idempotent frame whose loss would
+    /// leave a presenter unable to annotate her own share (or to tear its
+    /// overlay down), and a join cannot amplify it beyond one frame per
+    /// opened channel.
+    fn ann_send_state(&mut self, room: &str, label: &str) {
+        let Some((idx, bytes)) = self.ann_state_target(room, label) else {
+            return;
+        };
+        if self.wb_write_one(idx, DataChannelKind::Reliable, &bytes) {
+            tracing::debug!(
+                participant = %label,
+                room = %room,
+                "annotation state unicast on join"
+            );
+        }
+    }
+
+    /// Send `label` the room's annotation snapshot: the standalone
+    /// `AnnotationStateBroadcast`, then the framed stream (state first,
+    /// every object in z-order) in `BoardSnapshotChunk`s. No-ops when the
+    /// room has no active share. An over-cap stream sends the state
+    /// broadcast only plus a WARN -- the all-or-nothing rule of
+    /// `AnnotationRoomState::build_snapshot_stream`.
+    fn ann_send_snapshot(&mut self, room: &str, label: &str) {
+        let (state_bytes, stream, revision) = {
+            let Some(ann) = self.annotations.get(room) else {
+                return;
+            };
+            if !ann.has_snapshot_content() {
+                return;
+            }
+            (
+                ann.state_broadcast_bytes(),
+                ann.build_snapshot_stream(),
+                ann.revision,
+            )
+        };
+        let legs = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.label == label)
+            .map(|(i, c)| (i, c.role, c.channels.rel.is_some()));
+        let Some(idx) = pub_leg(legs) else {
+            return;
+        };
+        if !self.wb_write_one(idx, DataChannelKind::Reliable, &state_bytes) {
+            return;
+        }
+        let stream = match stream {
+            Ok(s) => s,
+            Err(needed) => {
+                tracing::warn!(
+                    room = %room,
+                    participant = %label,
+                    needed_bytes = needed,
+                    "annotation snapshot exceeds the chunk cap, sending state broadcast only"
+                );
+                return;
+            }
+        };
+        // One snapshot-id space for the reliable channel: ids are minted
+        // here and by `wb_send_snapshot`, and a receiver matches chunks by id.
+        self.wb_snapshot_next = self.wb_snapshot_next.wrapping_add(1);
+        if self.wb_snapshot_next == 0 {
+            self.wb_snapshot_next = 1;
+        }
+        let snapshot_id = self.wb_snapshot_next;
+        let total_chunks = stream.len().div_ceil(MAX_SNAPSHOT_CHUNK_BYTES) as u16;
+        for (chunk_idx, chunk) in stream.chunks(MAX_SNAPSHOT_CHUNK_BYTES).enumerate() {
+            let bytes =
+                encode_snapshot_chunk(snapshot_id, revision, chunk_idx as u16, total_chunks, chunk);
+            if !self.wb_write_one(idx, DataChannelKind::Reliable, &bytes) {
+                break;
+            }
+        }
+    }
+
+    /// Charge one refused annotation op to its counter and DEBUG-log it.
+    /// A refusal never disconnects the peer. The annotation counters are
+    /// stale-session and permission; storage refusals share the whiteboard
+    /// invalid/cap counters (same canvas plane, same peer-visible outcome:
+    /// nothing sent).
+    fn ann_note_reject(
+        &mut self,
+        reject: AnnReject,
+        client: u64,
+        label: &str,
+        room: &str,
+        op: &str,
+    ) {
+        match reject {
+            AnnReject::StaleSession => self.ann_stale_session_dropped += 1,
+            AnnReject::PermissionDenied => self.ann_permission_denied += 1,
+            AnnReject::Invalid => self.wb_rejected_invalid += 1,
+            AnnReject::TooManyObjects => self.wb_rejected_cap += 1,
+        }
+        tracing::debug!(
+            client = client,
+            participant = %label,
+            room = %room,
+            op = %op,
+            reject = ?reject,
+            "screen annotation op rejected"
+        );
+    }
+
+    /// Count one relayed laser and emit the sampled per-peer DEBUG line
+    /// (at most one per 2 s per peer): a laser streams at frame rate, so an
+    /// un-sampled line would drown the log.
+    fn note_laser_relayed(&mut self, label: &str, now_ms: u64) {
+        self.canvas_laser_relayed += 1;
+        let due = self
+            .wb_limiters
+            .entry(label.to_string())
+            .or_default()
+            .allow_laser_log(now_ms);
+        if due {
+            tracing::debug!(
+                participant = %label,
+                count = self.canvas_laser_relayed,
+                "canvas laser relayed"
+            );
+        }
+    }
+
     /// Charge one dropped data-channel payload to the total and to the tier
     /// counter of the kind it was headed for.
     fn note_dc_backpressure(&mut self, kind: DataChannelKind) {
@@ -3765,10 +4182,24 @@ impl Sfu {
         // only disconnects; this reap — reached on the next poll after the
         // teardown — is the removal.)
         let mut ownerless_rooms: Vec<String> = Vec::new();
+        let mut ann_stops: Vec<(String, Vec<u8>)> = Vec::new();
         for label in dead_labels {
             if !self.clients.iter().any(|c| c.label == label) {
                 self.reaction_limiters.remove(&label);
                 self.wb_limiters.remove(&label);
+                // A departed presenter's screen gate and annotation share
+                // must not outlive its last leg. `drop_role` deliberately
+                // does not revoke (a transport reconnect keeps the seat), and
+                // `set_screen_allowed(false)` is the room's explicit stop;
+                // this reap -- ICE death of the last leg -- is the backstop
+                // for both, so a stale gate cannot keep gating or keep a
+                // share alive that nobody can present.
+                self.screen_allowed.remove(&label);
+                for (room, ann) in self.annotations.iter_mut() {
+                    if ann.active && ann.presenter_label == label {
+                        ann_stops.push((room.clone(), ann.stop_share()));
+                    }
+                }
                 // A board whose owner just left becomes ownerless below,
                 // so it is not trapped behind a departed participant.
                 let gone = sender_id_for_participant(&label);
@@ -3778,6 +4209,13 @@ impl Sfu {
                     }
                 }
             }
+        }
+        for (room, bytes) in ann_stops {
+            tracing::debug!(
+                room = %room,
+                "screen annotation stopped on reap (presenter's last leg gone)"
+            );
+            self.wb_fanout(&room, DataChannelKind::Reliable, &bytes);
         }
         for room in ownerless_rooms {
             let cleared = match self.boards.get_mut(&room) {
@@ -3795,6 +4233,7 @@ impl Sfu {
         let live_rooms: std::collections::HashSet<String> =
             self.clients.iter().map(|c| c.room.clone()).collect();
         self.boards.retain(|room, _| live_rooms.contains(room));
+        self.annotations.retain(|room, _| live_rooms.contains(room));
         self.dirty_map = true;
     }
 
@@ -3846,6 +4285,9 @@ impl Sfu {
             wb_rejected_cap: self.wb_rejected_cap,
             wb_rejected_stage: self.wb_rejected_stage,
             wb_rejected_invalid: self.wb_rejected_invalid,
+            ann_stale_session_dropped: self.ann_stale_session_dropped,
+            ann_permission_denied: self.ann_permission_denied,
+            canvas_laser_relayed: self.canvas_laser_relayed,
             budget_kbps: self.cfg.budget_bps / 1000,
             screen_kbps: self.cfg.screen_bps / 1000,
             loop_iters: self.loop_iters,
@@ -4073,7 +4515,8 @@ pub enum MediaJob {
     /// camera keyframe requests. A camera the room reports off is not asked.
     VideoGate { label: String, disabled: bool },
     /// Screen authorization at the media plane: authorize (or revoke)
-    /// forwarding of publisher `label`'s screen video. Nobody is authorized
+    /// forwarding of publisher `label`'s screen video, which also starts (or
+    /// stops) the room's screen-annotation share. Nobody is authorized
     /// until the room says so.
     ScreenGate { label: String, sharing: bool },
     /// Force one subscriber's layer (`to`), as `apply_policy` would but on
@@ -4222,8 +4665,8 @@ impl MediaHandle {
     }
 
     /// Screen authorization: authorize (or revoke) forwarding of publisher
-    /// `label`'s screen video at the media plane. Fire-and-forget, like
-    /// [`Self::set_audio_muted`].
+    /// `label`'s screen video -- and start/stop the room's annotation share --
+    /// at the media plane. Fire-and-forget, like [`Self::set_audio_muted`].
     pub fn set_screen_sharing(&self, label: &str, sharing: bool) {
         let _ = self.jobs.send(MediaJob::ScreenGate {
             label: label.to_string(),
@@ -5303,5 +5746,188 @@ mod tests {
             t > Instant::now() - Duration::from_secs(2),
             "first timeout {t:?} is anchored at the already_happened origin, not the build-time prime"
         );
+    }
+
+    // --- screen annotation wiring -------------------------------------------
+
+    fn ann(sfu: &Sfu) -> &AnnotationRoomState {
+        sfu.annotations.get("").expect("annotation state")
+    }
+
+    #[test]
+    fn screen_authorization_starts_once_and_revocation_stops_the_annotation_share() {
+        let mut sfu = new_sfu();
+        accept_pub(&mut sfu, "p1");
+        sfu.set_screen_allowed("p1", true);
+        assert!(ann(&sfu).active);
+        assert_eq!(ann(&sfu).presenter_label, "p1");
+        assert_eq!(
+            ann(&sfu).presenter_id,
+            sender_id_for_participant("p1"),
+            "the presenter id is the SFU-stamped participant id"
+        );
+        assert_eq!(ann(&sfu).host_id, 0, "the media plane knows no host");
+        let session = ann(&sfu).share_session;
+        assert_ne!(session, 0);
+
+        // A repeated authorization is the same share: no new session.
+        sfu.set_screen_allowed("p1", true);
+        assert_eq!(ann(&sfu).share_session, session);
+
+        sfu.set_screen_allowed("p1", false);
+        assert!(!ann(&sfu).active);
+        assert_eq!(ann(&sfu).share_session, 0);
+        assert!(!sfu.screen_allowed.contains("p1"));
+    }
+
+    #[test]
+    fn a_publisher_transport_reconnect_does_not_revoke_the_share() {
+        let mut sfu = new_sfu();
+        accept_pub(&mut sfu, "p1");
+        sfu.set_screen_allowed("p1", true);
+        let session = ann(&sfu).share_session;
+        sfu.drop_role("p1", Role::Pub);
+        assert!(
+            sfu.screen_allowed.contains("p1"),
+            "a reconnect is not a revocation"
+        );
+        assert!(ann(&sfu).active, "a reconnect must not stop the share");
+        assert_eq!(ann(&sfu).share_session, session);
+    }
+
+    #[test]
+    fn leaving_the_room_stops_the_share_at_once() {
+        let mut sfu = new_sfu();
+        accept_pub(&mut sfu, "p1");
+        sfu.set_screen_allowed("p1", true);
+        sfu.drop_label("p1");
+        assert!(!ann(&sfu).active);
+        assert_eq!(ann(&sfu).share_session, 0);
+    }
+
+    #[test]
+    fn reap_clears_a_departed_presenters_screen_gate_and_share() {
+        let mut sfu = new_sfu();
+        let id = accept_pub(&mut sfu, "p1");
+        sfu.set_screen_allowed("p1", true);
+        // The ICE death the reap pass handles: the last leg of the label.
+        for c in sfu.clients.iter_mut().filter(|c| c.id == id) {
+            c.rtc.disconnect();
+        }
+        sfu.reap();
+        assert!(sfu.clients.is_empty());
+        assert!(
+            sfu.screen_allowed.is_empty(),
+            "a departed presenter's screen gate entry is stale"
+        );
+        assert!(
+            sfu.annotations.is_empty(),
+            "an empty room keeps no annotation state"
+        );
+    }
+
+    /// The start broadcast races the presenter's re-published leg: the screen
+    /// renegotiation recreates it, so its `or-rel` channel is often not open
+    /// yet when `set_screen_allowed` fans the state out, and the presenter
+    /// misses it. The join drain must therefore unicast the state frame to
+    /// that leg independently of the shared snapshot bucket -- which an
+    /// earlier join charge may already have spent.
+    ///
+    /// What this pins: the leg selection and the exact frame of the
+    /// bucket-independent state unicast, with the bucket provably spent and
+    /// provably untouched by it. The SCTP write itself cannot be opened
+    /// without a peer in this harness, so wire delivery is the enforcement
+    /// tests' job; the drain's call order is `ann_send_state` before the
+    /// bucket check (see `forward_all`).
+    #[test]
+    fn a_presenter_joining_after_the_start_broadcast_still_gets_the_annotation_state() {
+        let mut sfu = new_sfu();
+        let id = accept_pub(&mut sfu, "p1");
+        // The share starts while the presenter leg has no or-rel channel:
+        // the fan-out reaches nobody, exactly the live race.
+        sfu.set_screen_allowed("p1", true);
+        let session = ann(&sfu).share_session;
+        let idx = sfu
+            .clients
+            .iter()
+            .position(|c| c.id == id)
+            .expect("pub leg");
+        assert!(sfu.clients[idx].channels.rel.is_none());
+        assert_eq!(
+            sfu.ann_state_target("", "p1"),
+            None,
+            "no leg to unicast on yet"
+        );
+
+        // The bucket is already spent by an earlier join's snapshot charge
+        // (1 token per 2 s, burst 1).
+        let now = Instant::now();
+        let spent_once = sfu
+            .wb_limiters
+            .entry("p1".to_string())
+            .or_default()
+            .allow_snapshot(now);
+        assert!(spent_once);
+        assert!(
+            !sfu.wb_limiters
+                .entry("p1".to_string())
+                .or_default()
+                .allow_snapshot(now)
+        );
+
+        // The re-published leg opens or-rel: the wb_join drain would run now.
+        let cid = sfu.clients[idx]
+            .rtc
+            .direct_api()
+            .create_data_channel(str0m::channel::ChannelConfig::default());
+        sfu.clients[idx]
+            .channels
+            .set(DataChannelKind::Reliable, cid);
+
+        // Independent of the spent bucket, the state frame has a target...
+        let (target, bytes) = sfu.ann_state_target("", "p1").expect("state target");
+        assert_eq!(target, idx);
+        assert_eq!(
+            openroom_proto::canvas::decode(DataChannelKind::Reliable, &bytes),
+            Ok(CanvasMsg::AnnotationStateBroadcast {
+                active: true,
+                share_session: session,
+                presenter_id: sender_id_for_participant("p1"),
+                allow_viewers_annotate: false,
+                revision: ann(&sfu).revision,
+            })
+        );
+        // ...and the unicast path neither needs nor spends the bucket.
+        sfu.ann_send_state("", "p1");
+        assert!(
+            !sfu.wb_limiters
+                .get_mut("p1")
+                .expect("limiters")
+                .allow_snapshot(now),
+            "the state unicast must not spend the snapshot bucket"
+        );
+
+        // The mirror race at Stop Share: the presenter's leg is renegotiated
+        // there too, so the retained stopped state must be unicast the same
+        // way. Session 0 with active=false is idempotent -- it just resets
+        // the layer -- so a duplicate is harmless.
+        sfu.set_screen_allowed("p1", false);
+        assert!(!ann(&sfu).active);
+        let (target, bytes) = sfu
+            .ann_state_target("", "p1")
+            .expect("stopped state target");
+        assert_eq!(target, idx);
+        assert_eq!(
+            openroom_proto::canvas::decode(DataChannelKind::Reliable, &bytes),
+            Ok(CanvasMsg::AnnotationStateBroadcast {
+                active: false,
+                share_session: 0,
+                presenter_id: 0,
+                allow_viewers_annotate: false,
+                revision: ann(&sfu).revision,
+            })
+        );
+        // A room that never had an annotation entry still has nothing to send.
+        assert_eq!(sfu.ann_state_target("never-had-a-share", "p1"), None);
     }
 }

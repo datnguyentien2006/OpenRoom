@@ -15,8 +15,10 @@
 //! Pages are 0-based here exactly as on the wire (`0..MAX_WHITEBOARD_PAGES`);
 //! only labels and export filenames add one for humans.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::Receiver;
 
 use iced::mouse;
 use iced::widget::canvas;
@@ -27,16 +29,18 @@ use openroom_client_core::canvas::{
 };
 use openroom_proto::canvas::{
     BoardAction, CanvasMsg, CanvasObjectData, CanvasScope, ClearMode, MAX_TEXT_BYTES,
-    MAX_WHITEBOARD_PAGES, NormPoint, ObjectId, StrokeStyle, ToolKind, encode_board_clear,
-    encode_board_clear_broadcast, encode_board_control, encode_board_state_broadcast,
-    encode_laser_broadcast, encode_laser_move, encode_object_commit,
-    encode_object_commit_broadcast, encode_object_erase, encode_object_erase_broadcast,
-    encode_resync_request, encode_snapshot_chunk, encode_stroke_delta,
-    encode_stroke_delta_broadcast,
+    MAX_WHITEBOARD_PAGES, NormPoint, ObjectId, StrokeStyle, ToolKind, encode_annotation_control,
+    encode_annotation_state_broadcast, encode_board_clear, encode_board_clear_broadcast,
+    encode_board_control, encode_board_state_broadcast, encode_laser_broadcast, encode_laser_move,
+    encode_object_commit, encode_object_commit_broadcast, encode_object_erase,
+    encode_object_erase_broadcast, encode_resync_request, encode_snapshot_chunk,
+    encode_stroke_delta, encode_stroke_delta_broadcast,
 };
 use openroom_proto::datachannel::{DataChannelKind, sender_id_for_participant};
 
 use crate::app::{App, Message, reaction_now_ms};
+use crate::i18n::K;
+use crate::screen_overlay_win::{OverlayEvent, OverlayHandle, OverlayMode, TagView};
 
 /// How often a pointer move may put a stroke delta (or a laser move) on the
 /// realtime channel, in milliseconds: 20 ms = 50 Hz, half the display rate.
@@ -120,9 +124,20 @@ impl WbTool {
         }
     }
 
+    /// The tool a wire kind names: the inverse of [`Self::to_tool_kind`] for
+    /// the five drawable tools (the overlay's pill reports these).
+    pub fn from_tool_kind(kind: ToolKind) -> Self {
+        match kind {
+            ToolKind::Pen => WbTool::Pen,
+            ToolKind::Highlighter => WbTool::Highlighter,
+            ToolKind::Arrow => WbTool::Arrow,
+            ToolKind::Rect => WbTool::Rect,
+            ToolKind::Text => WbTool::Text,
+        }
+    }
+
     /// The catalogue key naming this tool in the toolbar.
     pub fn label_key(self) -> crate::i18n::K {
-        use crate::i18n::K;
         match self {
             WbTool::Pen => K::WbPen,
             WbTool::Highlighter => K::WbHighlighter,
@@ -664,6 +679,32 @@ pub fn encode_outgoing(msg: &CanvasMsg) -> (DataChannelKind, Vec<u8>) {
         } => (
             DataChannelKind::Reliable,
             encode_board_clear_broadcast(*scope, *clear_mode, *actor_id, *revision),
+        ),
+        // The annotation layer's two scope-less verbs. `AnnotationControl` is
+        // a real client-to-SFU message (the presenter's allow-viewers
+        // toggle); the state broadcast is SFU-only but encoded here too so
+        // the match stays total and a test can frame one.
+        CanvasMsg::AnnotationControl {
+            allow_viewers_annotate,
+        } => (
+            DataChannelKind::Reliable,
+            encode_annotation_control(*allow_viewers_annotate),
+        ),
+        CanvasMsg::AnnotationStateBroadcast {
+            active,
+            share_session,
+            presenter_id,
+            allow_viewers_annotate,
+            revision,
+        } => (
+            DataChannelKind::Reliable,
+            encode_annotation_state_broadcast(
+                *active,
+                *share_session,
+                *presenter_id,
+                *allow_viewers_annotate,
+                *revision,
+            ),
         ),
         CanvasMsg::BoardSnapshotChunk {
             snapshot_id,
@@ -1230,6 +1271,9 @@ pub fn unix_ms_now() -> u64 {
 #[derive(Default)]
 pub struct WbPointerState {
     down: bool,
+    /// The newest mapped point inside the sheet: a release that lands in the
+    /// letterbox still ends the stroke where it last was.
+    last: Option<NormPoint>,
 }
 
 /// One drawn sheet: the committed objects and live overlay as owned
@@ -1463,21 +1507,34 @@ impl canvas::Program<Message> for WhiteboardProgram {
         let canvas::Event::Mouse(mouse_event) = event else {
             return None;
         };
+        // A release is handled before point mapping: in the letterbox the
+        // mapped point is `None`, and a latched `down` would keep the next
+        // inside move drawing a stroke the button already ended.
+        if matches!(
+            mouse_event,
+            mouse::Event::ButtonReleased(mouse::Button::Left)
+        ) {
+            let was_down = state.down;
+            state.down = false;
+            let at = state.last.take();
+            if !was_down {
+                return None;
+            }
+            let at = at?;
+            return Some(
+                canvas::Action::publish(Message::Whiteboard(WbMsg::PointerReleased(at)))
+                    .and_capture(),
+            );
+        }
         let position = cursor.position()?;
         let rect = ContentRect::whiteboard(bounds.width, bounds.height);
         let norm = rect.screen_to_norm(position.x - bounds.x, position.y - bounds.y)?;
+        state.last = Some(norm);
         match mouse_event {
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 state.down = true;
                 Some(
                     canvas::Action::publish(Message::Whiteboard(WbMsg::PointerPressed(norm)))
-                        .and_capture(),
-                )
-            }
-            mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                state.down = false;
-                Some(
-                    canvas::Action::publish(Message::Whiteboard(WbMsg::PointerReleased(norm)))
                         .and_capture(),
                 )
             }
@@ -1547,55 +1604,7 @@ impl canvas::Program<Message> for WhiteboardProgram {
             }
             // Laser trails: a fading tail (each segment dimmer towards the
             // past) under a bright head dot, the whole trail fading with age.
-            for trail in lasers.iter() {
-                if trail.points.is_empty() {
-                    continue;
-                }
-                let age = now_ms.saturating_sub(trail.updated_ms) as f32;
-                let fade = (1.0 - age / LASER_TTL_MS as f32).clamp(0.0, 1.0);
-                if fade <= 0.0 {
-                    continue;
-                }
-                let pts: Vec<iced::Point> = trail
-                    .points
-                    .iter()
-                    .map(|p| norm_to_point(rect, *p))
-                    .collect();
-                let n = pts.len();
-                for (i, pair) in pts.windows(2).enumerate() {
-                    let a = if n <= 1 {
-                        0.0
-                    } else {
-                        i as f32 / (n - 1) as f32
-                    };
-                    let segment = canvas::Path::new(|p| {
-                        p.move_to(pair[0]);
-                        p.line_to(pair[1]);
-                    });
-                    frame.stroke(
-                        &segment,
-                        canvas::Stroke::default()
-                            .with_color(iced::Color::from_rgba(
-                                0.89,
-                                0.1,
-                                0.18,
-                                0.7 * fade * (0.25 + 0.75 * a),
-                            ))
-                            .with_width(2.0)
-                            .with_line_cap(canvas::LineCap::Round),
-                    );
-                }
-                let head = pts[n - 1];
-                let dot = canvas::Path::circle(head, 5.0);
-                frame.fill(&dot, iced::Color::from_rgba(0.89, 0.1, 0.18, fade));
-                let ring = canvas::Path::circle(head, 9.0);
-                frame.stroke(
-                    &ring,
-                    canvas::Stroke::default()
-                        .with_color(iced::Color::from_rgba(0.89, 0.1, 0.18, 0.6 * fade))
-                        .with_width(1.5),
-                );
-            }
+            draw_laser_trails(frame, rect, lasers, now_ms);
         });
         vec![committed, live]
     }
@@ -1608,6 +1617,920 @@ impl canvas::Program<Message> for WhiteboardProgram {
     ) -> mouse::Interaction {
         mouse::Interaction::Crosshair
     }
+}
+
+// ---- screen annotation (viewer canvas + presenter pipeline) ----------------
+
+/// The viewer-side inline text edit for a screen annotation: where the text
+/// will land (normalised to the shared picture) and the field's value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnnTextEdit {
+    pub pos: NormPoint,
+    pub value: String,
+}
+
+/// A screen-annotation interaction from the in-window viewer canvas or its
+/// toolbar, carried by `Message::Ann`. Pointer points arrive already mapped
+/// through the annotation [`ContentRect`], like the whiteboard's.
+#[derive(Clone, Debug)]
+pub enum AnnMsg {
+    /// A left press on the annotation canvas at a normalised point.
+    PointerPressed(NormPoint),
+    /// Pointer motion; `down` says whether the left button is held.
+    PointerMoved(NormPoint, bool),
+    /// Left release at a normalised point.
+    PointerReleased(NormPoint),
+    /// A toolbar tool was selected.
+    Tool(WbTool),
+    /// A toolbar colour swatch was selected (`0xRRGGBBAA`).
+    Color(u32),
+    /// A toolbar thickness preset was selected (wire basis points).
+    Width(u16),
+    Undo,
+    Redo,
+    ClearMine,
+    /// The inline text field's value changed.
+    TextInput(String),
+    /// The inline text field was submitted (Enter).
+    TextSubmit,
+    /// The inline text field was cancelled.
+    TextCancel,
+}
+
+/// The screen-annotation mirror held by the app: the annotation layer's
+/// authoritative state as last broadcast, the core scene for the current
+/// share session, the local tool selection, the in-flight stroke state, the
+/// presenter's Win32 overlay handle, and the overlay's event channel.
+///
+/// One scene per share session: a new `AnnotationStateBroadcast` session
+/// replaces it wholesale ([`AnnState::begin_session`]), because the SFU keeps
+/// one annotation layer per share and nothing from the previous one may leak
+/// into it. The overlay exists only for the presenter; a viewer draws on the
+/// in-window [`AnnotationProgram`] instead.
+pub struct AnnState {
+    /// The core scene for [`session`](Self::session) (one page, like the wire).
+    pub scene: CanvasScene,
+    /// The share session this scene mirrors; `0` when no share is active.
+    pub session: u32,
+    /// The presenter's sender id (FNV of their participant id), from the
+    /// state broadcast.
+    pub presenter_id: u64,
+    /// Whether viewers may annotate, from the state/control broadcasts.
+    pub allow_viewers: bool,
+    /// Whether the annotation layer is live for this meeting.
+    pub active: bool,
+    /// This client's sender id, from the seat.
+    pub local_author: u64,
+    /// The toolbar's selected tool.
+    pub tool: WbTool,
+    /// The toolbar's selected colour, packed `0xRRGGBBAA`.
+    pub color_rgba: u32,
+    /// The toolbar's selected stroke width in wire basis points.
+    pub width_bp: u16,
+    /// The presenter overlay's mode (mirrors the pill).
+    pub mode: OverlayMode,
+    /// The presenter's overlay, when this client is the presenter.
+    pub overlay: Option<OverlayHandle>,
+    /// Events from [`overlay`](Self::overlay); drained on every tick while
+    /// the overlay runs (and on each canvas message, so a pill press lands
+    /// even before the first tick).
+    pub overlay_events: Receiver<OverlayEvent>,
+    /// Width/height of the shared picture, from the decoded frame's source
+    /// size; `16:9` until a picture arrives.
+    pub screen_aspect: f32,
+    /// A local stroke is being drawn (its live preview is in the scene).
+    pub stroke_in_progress: bool,
+    /// The left button is held over the annotation surface.
+    pub pointer_down: bool,
+    /// The live sample filter for the stroke being drawn.
+    pub filter: StrokeFilter,
+    /// Filtered points of the local stroke in progress.
+    pub stroke_points: Vec<NormPoint>,
+    /// Kept points not yet put on the realtime channel.
+    pub pending_delta: Vec<NormPoint>,
+    /// The sequence allocated for the stroke in progress.
+    pub active_seq: Option<u32>,
+    /// Next per-author sequence this client allocates.
+    pub next_local_seq: u32,
+    /// Arrow/Rect drag start, while a shape preview is up.
+    pub shape_start: Option<NormPoint>,
+    /// The newest pointer position over the annotation surface.
+    pub last_pointer: Option<NormPoint>,
+    /// When the last stroke delta went out (throttle stamp).
+    pub last_delta_ms: u64,
+    /// When the last laser move went out (throttle stamp).
+    pub last_laser_ms: u64,
+    /// Per-sender laser sequence for this client's own trail.
+    pub laser_seq: u32,
+    /// When the last annotation resync request went out.
+    pub last_resync_ms: Option<u64>,
+    /// The newest annotation revision folded in (the gap detector's baseline).
+    pub last_seen_revision: u64,
+    /// Locally committed objects awaiting their broadcast echo (see
+    /// [`WbState::pending_commits`]).
+    pub pending_commits: HashMap<ObjectId, u64>,
+    /// Snapshot chunk reassembly for the annotation layer (routed here while
+    /// [`active`](Self::active); the whiteboard's assembler is untouched).
+    pub snapshot: SnapshotAssembler,
+    /// When the in-flight annotation snapshot started, in ms (its deadline
+    /// clock, exactly like [`WbState::snapshot_started_ms`]).
+    pub snapshot_started_ms: Option<u64>,
+    /// The viewer-side inline text edit, if the Text tool opened one.
+    pub text_edit: Option<AnnTextEdit>,
+    /// One-line status for the viewer toolbar ("drawing disabled", "you can
+    /// only erase your own annotations", ...), held as a catalogue key so a
+    /// language toggle re-renders it; cleared on the next successful action.
+    pub status: Option<K>,
+}
+
+impl Default for AnnState {
+    fn default() -> Self {
+        // No overlay runs by default, so the receiver is disconnected: an
+        // empty channel that `try_recv` returns `Disconnected` for. A real
+        // overlay replaces it in `start_ann_overlay`.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        Self {
+            scene: CanvasScene::with_local_author(
+                CanvasScope::ScreenAnnotation { share_session: 0 },
+                0,
+            ),
+            session: 0,
+            presenter_id: 0,
+            allow_viewers: false,
+            active: false,
+            local_author: 0,
+            tool: WbTool::Pen,
+            color_rgba: WB_COLORS[1],
+            width_bp: WIDTH_PRESETS_BP[1],
+            mode: OverlayMode::Mouse,
+            overlay: None,
+            overlay_events: rx,
+            screen_aspect: 16.0 / 9.0,
+            stroke_in_progress: false,
+            pointer_down: false,
+            filter: StrokeFilter::new(),
+            stroke_points: Vec::new(),
+            pending_delta: Vec::new(),
+            active_seq: None,
+            next_local_seq: 1,
+            shape_start: None,
+            last_pointer: None,
+            last_delta_ms: 0,
+            last_laser_ms: 0,
+            laser_seq: 0,
+            last_resync_ms: None,
+            last_seen_revision: 0,
+            pending_commits: HashMap::new(),
+            snapshot: SnapshotAssembler::new(),
+            snapshot_started_ms: None,
+            text_edit: None,
+            status: None,
+        }
+    }
+}
+
+impl AnnState {
+    /// Record this participant's sender id on the scene and the mirror.
+    pub fn set_local_author(&mut self, author: u64) {
+        self.local_author = author;
+        self.scene.set_local_author(author);
+    }
+
+    /// Whether this client is the share's presenter.
+    pub fn is_presenter(&self) -> bool {
+        self.active && self.local_author != 0 && self.presenter_id == self.local_author
+    }
+
+    /// Whether this client may draw right now: the annotation layer is live
+    /// and this client is the presenter or viewers are allowed.
+    pub fn can_draw(&self) -> bool {
+        self.active && (self.is_presenter() || self.allow_viewers)
+    }
+
+    /// The wire scope of the current session.
+    pub fn scope(&self) -> CanvasScope {
+        CanvasScope::ScreenAnnotation {
+            share_session: self.session,
+        }
+    }
+
+    /// The toolbar selection as a wire style; a highlighter's colour is
+    /// forced translucent exactly as on the whiteboard.
+    pub fn stroke_style(&self) -> StrokeStyle {
+        let mut color_rgba = self.color_rgba;
+        if self.tool == WbTool::Highlighter && color_rgba & 0xFF == 0xFF {
+            color_rgba = (color_rgba & !0xFF) | 0x73;
+        }
+        StrokeStyle {
+            color_rgba,
+            width_bp: self.width_bp.clamp(15, 400),
+        }
+    }
+
+    /// Allocate the next local sequence.
+    pub fn alloc_seq(&mut self) -> u32 {
+        let seq = self.next_local_seq;
+        self.next_local_seq = self.next_local_seq.wrapping_add(1).max(1);
+        seq
+    }
+
+    /// Start mirroring a fresh share session: a new core scene in that
+    /// session's scope, with every in-flight stroke, pending commit and
+    /// snapshot of the previous session forgotten. The overlay is the
+    /// caller's to restart (the monitor geometry is re-resolved there).
+    pub fn begin_session(&mut self, session: u32) {
+        self.session = session;
+        self.scene = CanvasScene::with_local_author(self.scope(), self.local_author);
+        self.active = true;
+        self.cancel_stroke();
+        self.pending_commits.clear();
+        self.snapshot.reset();
+        self.snapshot_started_ms = None;
+        self.text_edit = None;
+        self.status = None;
+        self.pointer_down = false;
+        self.last_pointer = None;
+    }
+
+    /// Forget everything about the annotation layer: no session, an empty
+    /// scene, no overlay (dropping the handle shuts its thread down), no
+    /// in-flight stroke or snapshot, no status.
+    pub fn reset_all(&mut self) {
+        self.overlay = None;
+        self.active = false;
+        self.session = 0;
+        self.presenter_id = 0;
+        self.allow_viewers = false;
+        self.scene = CanvasScene::with_local_author(
+            CanvasScope::ScreenAnnotation { share_session: 0 },
+            self.local_author,
+        );
+        self.mode = OverlayMode::Mouse;
+        self.cancel_stroke();
+        self.pending_commits.clear();
+        self.snapshot.reset();
+        self.snapshot_started_ms = None;
+        self.text_edit = None;
+        self.status = None;
+        self.pointer_down = false;
+    }
+
+    /// Drop the local live stroke (permission revoked, mode left, board
+    /// gone) without committing it: its preview leaves the scene and the
+    /// next press starts clean.
+    pub fn cancel_stroke(&mut self) {
+        if let Some(seq) = self.active_seq.take() {
+            self.scene.live_strokes.remove(&(self.local_author, seq));
+        }
+        self.stroke_in_progress = false;
+        self.shape_start = None;
+        self.stroke_points.clear();
+        self.pending_delta.clear();
+        self.filter.reset();
+    }
+
+    /// Remember an optimistic commit so its echo can confirm it (or its
+    /// silence expire it); same cap and stamping rule as the whiteboard's.
+    pub fn note_pending_commit(&mut self, id: ObjectId) {
+        if self.pending_commits.len() >= PENDING_COMMITS_MAX
+            && let Some((&victim, _)) = self.pending_commits.iter().next()
+        {
+            self.pending_commits.remove(&victim);
+        }
+        self.pending_commits.insert(id, 0);
+    }
+
+    /// The echo arrived: stop tracking the optimistic commit.
+    pub fn confirm_pending_commit(&mut self, id: ObjectId) {
+        self.pending_commits.remove(&id);
+    }
+
+    /// Pending commits past their deadline, removed from the map.
+    pub fn expired_pending_commits(&mut self, now_ms: u64) -> Vec<ObjectId> {
+        let mut expired = Vec::new();
+        for (id, at) in self.pending_commits.iter_mut() {
+            if *at == 0 {
+                *at = now_ms;
+            } else if now_ms.saturating_sub(*at) >= PENDING_COMMIT_TTL_MS {
+                expired.push(*id);
+            }
+        }
+        for id in &expired {
+            self.pending_commits.remove(id);
+        }
+        expired
+    }
+
+    /// Whether an incomplete annotation snapshot is past its deadline;
+    /// clears the stamp so the caller resets and resyncs.
+    pub fn take_expired_snapshot(&mut self, now_ms: u64) -> bool {
+        match self.snapshot_started_ms {
+            Some(started) if now_ms.saturating_sub(started) >= SNAPSHOT_DEADLINE_MS => {
+                self.snapshot_started_ms = None;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The annotation clock's gate, beside [`wb_ticker_needed`]: the same
+/// ephemeral/pending/snapshot terms for the annotation scene, plus the
+/// presenter overlay itself.
+///
+/// The overlay term is deliberate: pill presses and pointer events arrive on a
+/// channel the app only observes on a tick, so while the overlay exists the
+/// shared ticker must run to drain it. That is one 60 Hz wakeup doing nothing
+/// on an idle overlay, the same subscription the whiteboard already pays while
+/// it is active; the alternative is a pill that reacts only on the next
+/// unrelated message.
+pub fn ann_ticker_needed(ann: &AnnState, now_ms: u64) -> bool {
+    ann.active
+        && (ann.overlay.is_some()
+            || ann.scene.has_active_lasers(now_ms)
+            || ann.scene.has_live_strokes(now_ms)
+            || ann.scene.has_active_author_tags(now_ms)
+            || !ann.pending_commits.is_empty()
+            || ann.snapshot_started_ms.is_some())
+}
+
+fn ann_drain_deltas(ann: &mut AnnState, is_start: bool) -> Vec<CanvasMsg> {
+    let Some(seq) = ann.active_seq else {
+        ann.pending_delta.clear();
+        return Vec::new();
+    };
+    let tool = ann.tool.to_tool_kind().unwrap_or(ToolKind::Pen);
+    let style = ann.stroke_style();
+    let scope = ann.scope();
+    let pending = std::mem::take(&mut ann.pending_delta);
+    let mut out = Vec::new();
+    let mut first = true;
+    for chunk in pending.chunks(64) {
+        out.push(CanvasMsg::StrokeDelta {
+            scope,
+            local_seq: seq,
+            tool,
+            style,
+            is_start: is_start && first,
+            points: chunk.to_vec(),
+        });
+        first = false;
+    }
+    out
+}
+
+fn ann_laser_move(ann: &mut AnnState, p: NormPoint, now_ms: u64) -> Vec<CanvasMsg> {
+    ann.laser_seq = ann.laser_seq.wrapping_add(1);
+    ann.scene
+        .feed_laser(ann.local_author, ann.laser_seq, p, now_ms);
+    vec![CanvasMsg::LaserMove {
+        scope: ann.scope(),
+        x: p.x,
+        y: p.y,
+    }]
+}
+
+/// One laser position from a surface that reports every move (the presenter
+/// overlay), throttled to the shared delta window like the whiteboard's.
+pub fn ann_laser_at(ann: &mut AnnState, p: NormPoint, now_ms: u64) -> Vec<CanvasMsg> {
+    if !ann.can_draw() {
+        return Vec::new();
+    }
+    if should_send_delta(ann.last_laser_ms, now_ms) {
+        ann.last_laser_ms = now_ms;
+        ann_laser_move(ann, p, now_ms)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Record a local annotation commit in the scene (optimistic insert plus
+/// pending echo) and return the wire commit to send. Mirrors the whiteboard's
+/// `commit_local`, on the single annotation page.
+fn ann_commit_local(ann: &mut AnnState, seq: u32, data: CanvasObjectData) -> CanvasMsg {
+    let id = ObjectId {
+        author: ann.local_author,
+        local_seq: seq,
+    };
+    let z_order = ann.scene.revision().saturating_add(1);
+    let revision = ann.scene.revision();
+    ann.scene
+        .apply_commit_broadcast(id, z_order, revision, data.clone());
+    ann.note_pending_commit(id);
+    ann.stroke_in_progress = false;
+    ann.status = None;
+    CanvasMsg::ObjectCommit {
+        scope: ann.scope(),
+        local_seq: seq,
+        data,
+    }
+}
+
+/// Erase the topmost object hit at `p`. The presenter may erase anything; a
+/// viewer only its own objects (the SFU enforces the same rule, this keeps
+/// the local mirror honest). The erase is applied locally at once.
+fn ann_erase_at(ann: &mut AnnState, p: NormPoint) -> Vec<CanvasMsg> {
+    let Some(id) = ann.scene.topmost_at(p, ERASER_RADIUS_NORM) else {
+        return Vec::new();
+    };
+    if !ann.is_presenter() && id.author != ann.local_author {
+        ann.status = Some(K::AnnEraseOwnOnly);
+        return Vec::new();
+    }
+    ann.scene.apply_erase_broadcast(id);
+    ann.status = None;
+    vec![CanvasMsg::ObjectErase {
+        scope: ann.scope(),
+        target_author: id.author,
+        target_seq: id.local_seq,
+    }]
+}
+
+/// A left press on the annotation surface (overlay or viewer canvas). The
+/// Text tool is handled by the caller (it opens an editor rather than
+/// drawing). The caller has already checked [`AnnState::can_draw`].
+pub fn ann_pointer_pressed(ann: &mut AnnState, p: NormPoint, now_ms: u64) -> Vec<CanvasMsg> {
+    if !ann.can_draw() {
+        return Vec::new();
+    }
+    ann.last_pointer = Some(p);
+    match ann.tool {
+        WbTool::Pen | WbTool::Highlighter => {
+            let seq = ann.alloc_seq();
+            ann.active_seq = Some(seq);
+            ann.filter.reset();
+            ann.stroke_points.clear();
+            ann.pending_delta.clear();
+            ann.shape_start = None;
+            ann.stroke_in_progress = true;
+            if let Some(kept) = ann.filter.feed(p) {
+                ann.stroke_points.push(kept);
+                ann.pending_delta.push(kept);
+            }
+            ann.last_delta_ms = now_ms;
+            let tool = ann.tool.to_tool_kind().unwrap_or(ToolKind::Pen);
+            ann.scene.feed_live_stroke(
+                ann.local_author,
+                seq,
+                tool,
+                ann.stroke_style(),
+                &ann.pending_delta.clone(),
+                true,
+                now_ms,
+            );
+            ann_drain_deltas(ann, true)
+        }
+        WbTool::Arrow | WbTool::Rect => {
+            ann.shape_start = Some(p);
+            ann.active_seq = None;
+            Vec::new()
+        }
+        WbTool::Eraser => ann_erase_at(ann, p),
+        WbTool::Laser => {
+            ann.last_laser_ms = now_ms;
+            ann_laser_move(ann, p, now_ms)
+        }
+        WbTool::Text => Vec::new(),
+    }
+}
+
+/// Pointer motion on the annotation surface; freehand deltas are throttled
+/// exactly like the whiteboard's.
+pub fn ann_pointer_moved(
+    ann: &mut AnnState,
+    p: NormPoint,
+    down: bool,
+    now_ms: u64,
+) -> Vec<CanvasMsg> {
+    if !ann.can_draw() {
+        return Vec::new();
+    }
+    ann.last_pointer = Some(p);
+    match ann.tool {
+        WbTool::Pen | WbTool::Highlighter => {
+            if !down || ann.active_seq.is_none() {
+                return Vec::new();
+            }
+            let Some(kept) = ann.filter.feed(p) else {
+                return Vec::new();
+            };
+            ann.stroke_points.push(kept);
+            ann.pending_delta.push(kept);
+            let seq = ann.active_seq.expect("checked above");
+            let tool = ann.tool.to_tool_kind().unwrap_or(ToolKind::Pen);
+            ann.scene.feed_live_stroke(
+                ann.local_author,
+                seq,
+                tool,
+                ann.stroke_style(),
+                &[kept],
+                false,
+                now_ms,
+            );
+            if should_send_delta(ann.last_delta_ms, now_ms) && !ann.pending_delta.is_empty() {
+                ann.last_delta_ms = now_ms;
+                ann_drain_deltas(ann, false)
+            } else {
+                Vec::new()
+            }
+        }
+        WbTool::Eraser => {
+            if down {
+                ann_erase_at(ann, p)
+            } else {
+                Vec::new()
+            }
+        }
+        WbTool::Laser => {
+            if should_send_delta(ann.last_laser_ms, now_ms) {
+                ann.last_laser_ms = now_ms;
+                ann_laser_move(ann, p, now_ms)
+            } else {
+                Vec::new()
+            }
+        }
+        WbTool::Arrow | WbTool::Rect | WbTool::Text => Vec::new(),
+    }
+}
+
+/// Left release on the annotation surface: a freehand stroke is simplified and
+/// committed, a shape drag commits between its corners, and the other tools
+/// end quietly. A zero-length shape commits nothing.
+pub fn ann_pointer_released(ann: &mut AnnState, p: NormPoint) -> Vec<CanvasMsg> {
+    if !ann.can_draw() {
+        return Vec::new();
+    }
+    ann.last_pointer = Some(p);
+    match ann.tool {
+        WbTool::Pen | WbTool::Highlighter => {
+            let Some(seq) = ann.active_seq.take() else {
+                return Vec::new();
+            };
+            if let Some(kept) = ann.filter.feed(p)
+                && ann.stroke_points.last().copied() != Some(kept)
+            {
+                ann.stroke_points.push(kept);
+            }
+            let points = simplify_commit(&ann.stroke_points);
+            let tool = ann.tool.to_tool_kind().unwrap_or(ToolKind::Pen);
+            let style = ann.stroke_style();
+            ann.stroke_points.clear();
+            ann.pending_delta.clear();
+            ann.filter.reset();
+            if points.is_empty() {
+                ann.scene.live_strokes.remove(&(ann.local_author, seq));
+                ann.stroke_in_progress = false;
+                return Vec::new();
+            }
+            vec![ann_commit_local(
+                ann,
+                seq,
+                CanvasObjectData::Freehand {
+                    tool,
+                    style,
+                    points,
+                },
+            )]
+        }
+        WbTool::Arrow | WbTool::Rect => {
+            let Some(start) = ann.shape_start.take() else {
+                return Vec::new();
+            };
+            if start == p {
+                return Vec::new();
+            }
+            let seq = ann.alloc_seq();
+            let style = ann.stroke_style();
+            let data = if ann.tool == WbTool::Arrow {
+                CanvasObjectData::Arrow {
+                    style,
+                    start,
+                    end: p,
+                }
+            } else {
+                CanvasObjectData::Rect {
+                    style,
+                    min: NormPoint {
+                        x: start.x.min(p.x),
+                        y: start.y.min(p.y),
+                    },
+                    max: NormPoint {
+                        x: start.x.max(p.x),
+                        y: start.y.max(p.y),
+                    },
+                }
+            };
+            vec![ann_commit_local(ann, seq, data)]
+        }
+        WbTool::Eraser | WbTool::Laser | WbTool::Text => Vec::new(),
+    }
+}
+
+/// Commit a text annotation at `pos`: the trimmed value becomes a Text object
+/// within the wire's size/control rules. Empty or illegal values commit
+/// nothing.
+pub fn ann_commit_text(ann: &mut AnnState, pos: NormPoint, value: &str) -> Option<CanvasMsg> {
+    if !ann.can_draw() {
+        return None;
+    }
+    let text = value.trim().to_string();
+    if text.is_empty()
+        || text.len() > MAX_TEXT_BYTES
+        || text.chars().any(|c| c.is_control() && c != '\n')
+    {
+        return None;
+    }
+    let seq = ann.alloc_seq();
+    Some(ann_commit_local(
+        ann,
+        seq,
+        CanvasObjectData::Text {
+            color_rgba: ann.color_rgba,
+            font_size_bp: TEXT_FONT_SIZE_BP,
+            pos,
+            text,
+        },
+    ))
+}
+
+/// Undo the newest live local annotation commit, returning the erase to send.
+pub fn ann_undo(ann: &mut AnnState) -> Option<CanvasMsg> {
+    if !ann.can_draw() {
+        return None;
+    }
+    let request = ann.scene.undo()?;
+    Some(CanvasMsg::ObjectErase {
+        scope: ann.scope(),
+        target_author: request.target.author,
+        target_seq: request.target.local_seq,
+    })
+}
+
+/// Redo the most recently undone annotation commit under a fresh sequence.
+pub fn ann_redo(ann: &mut AnnState) -> Option<CanvasMsg> {
+    if !ann.can_draw() {
+        return None;
+    }
+    let data = ann.scene.redo_data()?;
+    let seq = ann.alloc_seq();
+    Some(ann_commit_local(ann, seq, data))
+}
+
+/// Clear the local annotation layer (`ClearMine`, or the presenter-only
+/// modes), returning the wire clear to send. `ClearViewers` is refused for a
+/// viewer here as the SFU would refuse it.
+pub fn ann_clear(ann: &mut AnnState, mode: ClearMode) -> Option<CanvasMsg> {
+    if !ann.can_draw() {
+        return None;
+    }
+    if matches!(mode, ClearMode::ClearViewers | ClearMode::ClearPage) && !ann.is_presenter() {
+        ann.status = Some(K::AnnClearPresenterOnly);
+        return None;
+    }
+    ann.scene.apply_clear(mode, ann.local_author);
+    Some(CanvasMsg::BoardClear {
+        scope: ann.scope(),
+        clear_mode: mode,
+    })
+}
+
+/// The annotation canvas's pointer state, persisted by iced across views.
+#[derive(Default)]
+pub struct AnnPointerState {
+    down: bool,
+    /// The newest mapped point inside the shared picture: a release that
+    /// lands in the letterbox still ends the stroke where it last was.
+    last: Option<NormPoint>,
+}
+
+/// The in-window annotation layer a viewer draws on: the core overlay
+/// projection at view time, fitted to the shared picture's aspect. It emits
+/// [`AnnMsg`] pointer events and never draws for the presenter, whose overlay
+/// is the Win32 surface.
+pub struct AnnotationProgram {
+    objects: Vec<CanvasObjectData>,
+    live_strokes: Vec<LiveStroke>,
+    lasers: Vec<LaserTrail>,
+    tags: Vec<TagView>,
+    shape_preview: Option<(ToolKind, StrokeStyle, NormPoint, NormPoint)>,
+    now_ms: u64,
+    aspect: f32,
+    can_draw: bool,
+    is_presenter: bool,
+}
+
+impl AnnotationProgram {
+    /// Snapshot the projection and names out of the model. Called per view.
+    pub fn from_app(app: &App) -> Self {
+        let ann = &app.ann;
+        let now_ms = reaction_now_ms();
+        let projection = ann.scene.overlay_objects(now_ms);
+        let shape_preview = match (ann.shape_start, ann.last_pointer) {
+            (Some(start), Some(end)) if matches!(ann.tool, WbTool::Arrow | WbTool::Rect) => ann
+                .tool
+                .to_tool_kind()
+                .map(|tool| (tool, ann.stroke_style(), start, end)),
+            _ => None,
+        };
+        Self {
+            objects: projection.objects,
+            live_strokes: projection.live_strokes,
+            lasers: projection.lasers,
+            tags: projection
+                .author_tags
+                .into_iter()
+                .map(|(author, at)| TagView {
+                    name: crate::app::ann_author_name(app, author),
+                    at,
+                })
+                .collect(),
+            shape_preview,
+            now_ms,
+            aspect: ann.screen_aspect,
+            can_draw: ann.can_draw() && !ann.is_presenter(),
+            is_presenter: ann.is_presenter(),
+        }
+    }
+}
+
+impl canvas::Program<Message> for AnnotationProgram {
+    type State = AnnPointerState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: iced::Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        if !self.can_draw || self.is_presenter {
+            // A revoke or presenter change mid-drag must not leave a held
+            // button latched for the next view: the release may be delivered
+            // elsewhere once the canvas stops capturing.
+            state.down = false;
+            return None;
+        }
+        let canvas::Event::Mouse(mouse_event) = event else {
+            return None;
+        };
+        // A release is handled before point mapping: in the letterbox the
+        // mapped point is `None`, and a latched `down` would keep the next
+        // inside move drawing a stroke the button already ended.
+        if matches!(
+            mouse_event,
+            mouse::Event::ButtonReleased(mouse::Button::Left)
+        ) {
+            let was_down = state.down;
+            state.down = false;
+            let at = state.last.take();
+            if !was_down {
+                return None;
+            }
+            let at = at?;
+            return Some(
+                canvas::Action::publish(Message::Ann(AnnMsg::PointerReleased(at))).and_capture(),
+            );
+        }
+        let position = cursor.position()?;
+        let rect = ContentRect::fit_contain(bounds.width, bounds.height, self.aspect);
+        let norm = rect.screen_to_norm(position.x - bounds.x, position.y - bounds.y)?;
+        state.last = Some(norm);
+        match mouse_event {
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                state.down = true;
+                Some(
+                    canvas::Action::publish(Message::Ann(AnnMsg::PointerPressed(norm)))
+                        .and_capture(),
+                )
+            }
+            mouse::Event::CursorMoved { .. } => Some(
+                canvas::Action::publish(Message::Ann(AnnMsg::PointerMoved(norm, state.down)))
+                    .and_capture(),
+            ),
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let rect = ContentRect::fit_contain(bounds.width, bounds.height, self.aspect);
+        for object in &self.objects {
+            draw_object(&mut frame, rect, object);
+        }
+        for stroke in &self.live_strokes {
+            draw_freehand(&mut frame, rect, stroke.tool, stroke.style, &stroke.points);
+        }
+        if let Some((tool, style, start, end)) = self.shape_preview {
+            match tool {
+                ToolKind::Arrow => draw_arrow(&mut frame, rect, style, start, end),
+                ToolKind::Rect => draw_rect(&mut frame, rect, style, start, end),
+                _ => {}
+            }
+        }
+        draw_laser_trails(&mut frame, rect, &self.lasers, self.now_ms);
+        for tag in &self.tags {
+            draw_author_tag(&mut frame, rect, tag);
+        }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        _bounds: iced::Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if self.can_draw {
+            mouse::Interaction::Crosshair
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+}
+
+/// Laser trails shared by both canvas programs: a fading tail (each segment
+/// dimmer towards the past) under a bright head dot, the whole trail fading
+/// with age.
+fn draw_laser_trails(
+    frame: &mut canvas::Frame,
+    rect: ContentRect,
+    lasers: &[LaserTrail],
+    now_ms: u64,
+) {
+    for trail in lasers {
+        if trail.points.is_empty() {
+            continue;
+        }
+        let age = now_ms.saturating_sub(trail.updated_ms) as f32;
+        let fade = (1.0 - age / LASER_TTL_MS as f32).clamp(0.0, 1.0);
+        if fade <= 0.0 {
+            continue;
+        }
+        let pts: Vec<iced::Point> = trail
+            .points
+            .iter()
+            .map(|p| norm_to_point(rect, *p))
+            .collect();
+        let n = pts.len();
+        for (i, pair) in pts.windows(2).enumerate() {
+            let a = if n <= 1 {
+                0.0
+            } else {
+                i as f32 / (n - 1) as f32
+            };
+            let segment = canvas::Path::new(|p| {
+                p.move_to(pair[0]);
+                p.line_to(pair[1]);
+            });
+            frame.stroke(
+                &segment,
+                canvas::Stroke::default()
+                    .with_color(iced::Color::from_rgba(
+                        0.89,
+                        0.1,
+                        0.18,
+                        0.7 * fade * (0.25 + 0.75 * a),
+                    ))
+                    .with_width(2.0)
+                    .with_line_cap(canvas::LineCap::Round),
+            );
+        }
+        let head = pts[n - 1];
+        let dot = canvas::Path::circle(head, 5.0);
+        frame.fill(&dot, iced::Color::from_rgba(0.89, 0.1, 0.18, fade));
+        let ring = canvas::Path::circle(head, 9.0);
+        frame.stroke(
+            &ring,
+            canvas::Stroke::default()
+                .with_color(iced::Color::from_rgba(0.89, 0.1, 0.18, 0.6 * fade))
+                .with_width(1.5),
+        );
+    }
+}
+
+/// One "who is drawing" tag: a dark chip with the author's name at the anchor.
+fn draw_author_tag(frame: &mut canvas::Frame, rect: ContentRect, tag: &TagView) {
+    let at = norm_to_point(rect, tag.at);
+    let width = (tag.name.chars().count() as f32 * 6.0 + 10.0).max(24.0);
+    let chip = canvas::Path::rectangle(
+        iced::Point::new(at.x + 6.0, at.y + 6.0),
+        iced::Size::new(width, 16.0),
+    );
+    frame.fill(&chip, iced::Color::from_rgba(0.1, 0.12, 0.16, 0.75));
+    frame.fill_text(canvas::Text {
+        content: tag.name.clone(),
+        position: iced::Point::new(at.x + 11.0, at.y + 7.0),
+        color: iced::Color::WHITE,
+        size: iced::Pixels(9.0),
+        ..canvas::Text::default()
+    });
 }
 
 #[cfg(test)]
@@ -1954,5 +2877,125 @@ mod tests {
             local_seq: 1,
         });
         assert!(wb_ticker_needed(&wb, 0));
+    }
+
+    #[test]
+    fn ann_ticker_gate_covers_ephemera_and_pending_commits() {
+        let mut ann = AnnState::default();
+        assert!(
+            !ann_ticker_needed(&ann, 0),
+            "an inactive layer needs no tick"
+        );
+        ann.active = true;
+        assert!(!ann_ticker_needed(&ann, 0), "an idle layer needs no tick");
+        ann.scene.feed_laser(7, 1, pt(0.5, 0.5), 1_000);
+        assert!(ann_ticker_needed(&ann, 1_000));
+        assert!(ann_ticker_needed(&ann, 1_699));
+        assert!(!ann_ticker_needed(&ann, 1_700), "age == TTL is expired");
+        ann.scene.prune_ephemeral(1_700);
+        ann.note_pending_commit(ObjectId {
+            author: 1,
+            local_seq: 1,
+        });
+        assert!(
+            ann_ticker_needed(&ann, 1_700),
+            "an unconfirmed commit keeps the deadline clock alive"
+        );
+        ann.snapshot_started_ms = Some(1_700);
+        assert!(ann_ticker_needed(&ann, 1_700));
+    }
+
+    #[test]
+    fn ann_stroke_flow_commits_through_the_ann_scene() {
+        let mut ann = AnnState {
+            active: true,
+            allow_viewers: true,
+            presenter_id: 99,
+            ..AnnState::default()
+        };
+        ann.set_local_author(42);
+        let start = ann_pointer_pressed(&mut ann, pt(0.1, 0.5), 1_000);
+        assert_eq!(start.len(), 1, "the start delta goes out on press");
+        assert!(matches!(
+            &start[0],
+            CanvasMsg::StrokeDelta { is_start: true, .. }
+        ));
+        assert!(ann.stroke_in_progress);
+        let commit = ann_pointer_released(&mut ann, pt(0.3, 0.5));
+        assert_eq!(commit.len(), 1, "pointer-up commits one object");
+        assert!(matches!(&commit[0], CanvasMsg::ObjectCommit { .. }));
+        assert!(!ann.stroke_in_progress);
+        let id = ObjectId {
+            author: 42,
+            local_seq: 1,
+        };
+        assert!(
+            ann.scene.object(id).is_some(),
+            "the commit is local at once"
+        );
+        assert!(ann.pending_commits.contains_key(&id));
+
+        // The echo confirms the pending commit and records history.
+        ann.scene.apply_commit_broadcast(id, 1, 2, ann_rect_data());
+        ann.confirm_pending_commit(id);
+        assert!(ann.pending_commits.is_empty());
+    }
+
+    fn ann_rect_data() -> CanvasObjectData {
+        CanvasObjectData::Rect {
+            style: StrokeStyle {
+                color_rgba: 0xFF00_00FF,
+                width_bp: 100,
+            },
+            min: pt(0.1, 0.1),
+            max: pt(0.3, 0.3),
+        }
+    }
+
+    #[test]
+    fn ann_viewer_erases_only_its_own_objects() {
+        let mut ann = AnnState {
+            active: true,
+            allow_viewers: true,
+            presenter_id: 99,
+            tool: WbTool::Eraser,
+            ..AnnState::default()
+        };
+        ann.set_local_author(42);
+        let presenter_object = ObjectId {
+            author: 99,
+            local_seq: 1,
+        };
+        let own_object = ObjectId {
+            author: 42,
+            local_seq: 1,
+        };
+        let data = ann_rect_data();
+        // The presenter's object is on top (higher z), so the first eraser
+        // press hits it and is refused.
+        assert!(
+            ann.scene
+                .apply_commit_broadcast(own_object, 1, 1, data.clone())
+        );
+        assert!(
+            ann.scene
+                .apply_commit_broadcast(presenter_object, 2, 2, data)
+        );
+        let refused = ann_pointer_pressed(&mut ann, pt(0.2, 0.1), 10);
+        assert!(refused.is_empty(), "a viewer erased a presenter object");
+        assert!(ann.scene.object(presenter_object).is_some());
+        assert!(ann.status.is_some());
+        ann.scene.apply_erase_broadcast(presenter_object);
+        let erased = ann_pointer_pressed(&mut ann, pt(0.2, 0.1), 20);
+        assert_eq!(erased.len(), 1);
+        assert!(matches!(
+            &erased[0],
+            CanvasMsg::ObjectErase {
+                target_author: 42,
+                target_seq: 1,
+                ..
+            }
+        ));
+        assert!(ann.scene.object(own_object).is_none());
     }
 }

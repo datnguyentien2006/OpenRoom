@@ -54,6 +54,7 @@ mod probe;
 mod procstat;
 mod reconnect;
 mod screen;
+mod screen_overlay_win;
 mod screens;
 mod settings;
 mod signal;

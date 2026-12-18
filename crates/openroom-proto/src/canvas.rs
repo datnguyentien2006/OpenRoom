@@ -11,13 +11,15 @@
 //! opcode `0x20..=0x2E`. Callers therefore dispatch on the opcode byte
 //! (or try `datachannel::decode` and fall through on `UnknownOpcode`):
 //! opcodes in the canvas range are handed to [`decode`] here, everything
-//! else to `datachannel::decode`. Opcodes `0x2C` and `0x2D` sit inside the
-//! range but are unassigned: both decoders refuse them as unknown.
+//! else to `datachannel::decode`. Every opcode in `0x20..=0x2E` is
+//! assigned: `0x2C` is annotation control and `0x2D` the annotation
+//! state broadcast of the screen-annotation layer.
 //!
 //! The one shared opcode is `0x01`. The datachannel module owns its
 //! two-byte form `[version, 0x01]` and accepts it on every channel. The
 //! canvas form is three bytes, `[version, 0x01, domain]` with
-//! `domain = 1` naming the whiteboard, and it rides the reliable channel.
+//! `domain = 1` naming the whiteboard and `domain = 2` the screen
+//! annotation layer, and it rides the reliable channel.
 //! `datachannel::decode` rejects the three-byte canvas form as
 //! `BadLength { expected: 2 }`, and [`decode`] here rejects the two-byte
 //! form, so a caller must try opcode `0x01` in this module as well as in
@@ -28,7 +30,7 @@
 //! | opcode(s) | message(s) | channel |
 //! |---|---|---|
 //! | `0x20`-`0x23` | laser move/broadcast, stroke delta/broadcast | `or-rt` ([`DataChannelKind::Realtime`]) |
-//! | `0x01` (canvas form), `0x24`-`0x2B`, `0x2E` | resync, board control/state, object commit/erase, board clear, snapshot chunk | `or-rel` ([`DataChannelKind::Reliable`]) |
+//! | `0x01` (canvas form), `0x24`-`0x2D`, `0x2E` | resync, board control/state, object commit/erase, board clear, annotation control/state, snapshot chunk | `or-rel` ([`DataChannelKind::Reliable`]) |
 //!
 //! Decoding is validate-then-decode with exact lengths and no trailing
 //! garbage: a truncated body is [`CanvasDecodeError::BadLength`], extra
@@ -86,6 +88,10 @@ pub const OP_OBJECT_ERASE_BROADCAST: u8 = 0x29;
 pub const OP_BOARD_CLEAR: u8 = 0x2A;
 /// A board clear as relayed by the SFU, on `or-rel`.
 pub const OP_BOARD_CLEAR_BROADCAST: u8 = 0x2B;
+/// Annotation permission control for a screen share, on `or-rel`.
+pub const OP_ANNOTATION_CONTROL: u8 = 0x2C;
+/// The presenter's annotation state for a screen share, on `or-rel`.
+pub const OP_ANNOTATION_STATE_BROADCAST: u8 = 0x2D;
 /// One chunk of a board snapshot for late joiners, on `or-rel`.
 pub const OP_BOARD_SNAPSHOT_CHUNK: u8 = 0x2E;
 
@@ -94,9 +100,11 @@ pub const OP_BOARD_SNAPSHOT_CHUNK: u8 = 0x2E;
 /// here.
 pub const OP_RESYNC_REQUEST: u8 = 0x01;
 
-/// Domain byte naming the whiteboard in a canvas resync request. The only
-/// domain this build speaks; anything else is refused.
-const RESYNC_DOMAIN_WHITEBOARD: u8 = 1;
+/// Domain byte naming the whiteboard in a canvas resync request.
+pub const RESYNC_DOMAIN_WHITEBOARD: u8 = 1;
+/// Domain byte naming the screen-annotation layer in a canvas resync
+/// request. Domains other than these two are refused.
+pub const RESYNC_DOMAIN_SCREEN_ANNOTATION: u8 = 2;
 
 const MIN_STYLE_WIDTH_BP: u16 = 15;
 const MAX_STYLE_WIDTH_BP: u16 = 400;
@@ -245,20 +253,23 @@ pub enum CanvasObjectData {
 }
 
 /// What [`CanvasMsg::BoardClear`] and its broadcast clear. Wire values:
-/// 1 = mine, 2 = the whole page.
+/// 1 = mine, 2 = the whole page, 3 = every object not authored by the
+/// presenter (screen annotation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ClearMode {
     ClearMine = 1,
     ClearPage = 2,
+    ClearViewers = 3,
 }
 
 impl ClearMode {
-    /// The mode a wire byte names, strict: only `1` and `2` are valid.
+    /// The mode a wire byte names, strict: only `1..=3` are valid.
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
             1 => Some(ClearMode::ClearMine),
             2 => Some(ClearMode::ClearPage),
+            3 => Some(ClearMode::ClearViewers),
             _ => None,
         }
     }
@@ -325,8 +336,9 @@ pub enum CanvasMsg {
         points: Vec<NormPoint>,
     },
     /// `0x01`, `or-rel`: canvas-form resync request (`[ver, 0x01,
-    /// domain]`), `domain` 1 = whiteboard. See the module docs for how
-    /// this coexists with the datachannel two-byte form.
+    /// domain]`), `domain` 1 = whiteboard, 2 = screen annotation. See the
+    /// module docs for how this coexists with the datachannel two-byte
+    /// form.
     ResyncRequest { domain: u8 },
     /// `0x24`, `or-rel`: room-level board control (no scope).
     BoardControl { action: BoardAction },
@@ -383,6 +395,18 @@ pub enum CanvasMsg {
         actor_id: u64,
         revision: u64,
     },
+    /// `0x2C`, `or-rel`: whether viewers of a screen share may annotate.
+    AnnotationControl { allow_viewers_annotate: bool },
+    /// `0x2D`, `or-rel`: the presenter's annotation state for the share
+    /// `share_session`. When `active`, `share_session` is non-zero on the
+    /// wire.
+    AnnotationStateBroadcast {
+        active: bool,
+        share_session: u32,
+        presenter_id: u64,
+        allow_viewers_annotate: bool,
+        revision: u64,
+    },
     /// `0x2E`, `or-rel`: one chunk of a board snapshot. `total_chunks`
     /// is `1..=MAX_SNAPSHOT_CHUNKS`, `chunk_idx < total_chunks`, and
     /// `payload` is at most `MAX_SNAPSHOT_CHUNK_BYTES`.
@@ -403,7 +427,7 @@ pub enum CanvasDecodeError {
     TooShort,
     /// Byte 0 is not [`PROTOCOL_VERSION`].
     BadVersion,
-    /// Byte 1 names no canvas opcode (includes the unassigned `0x2C`/`0x2D`).
+    /// Byte 1 names no canvas opcode.
     UnknownOpcode(u8),
     /// The opcode is a canvas opcode but arrived on the wrong channel.
     WrongChannel,
@@ -429,8 +453,9 @@ pub enum CanvasDecodeError {
     /// a non-freehand tool in a freehand slot, or a bad object
     /// discriminator).
     BadTool,
-    /// A flag byte is not `0|1` (`is_start`, open, allow), or a small
-    /// enum byte (board action, clear mode, resync domain) names nothing.
+    /// A flag byte is not `0|1` (`is_start`, open, allow), a small enum
+    /// byte (board action, clear mode, resync domain) names nothing, or an
+    /// annotation state is active without a share session.
     BadFlag,
     /// Snapshot chunk fields are inconsistent: `total_chunks` outside
     /// `1..=MAX_SNAPSHOT_CHUNKS`, `chunk_idx >= total_chunks`, or a
@@ -663,6 +688,8 @@ pub fn decode(channel: DataChannelKind, payload: &[u8]) -> Result<CanvasMsg, Can
         | OP_OBJECT_ERASE_BROADCAST
         | OP_BOARD_CLEAR
         | OP_BOARD_CLEAR_BROADCAST
+        | OP_ANNOTATION_CONTROL
+        | OP_ANNOTATION_STATE_BROADCAST
         | OP_BOARD_SNAPSHOT_CHUNK => DataChannelKind::Reliable,
         other => return Err(CanvasDecodeError::UnknownOpcode(other)),
     };
@@ -736,7 +763,7 @@ pub fn decode(channel: DataChannelKind, payload: &[u8]) -> Result<CanvasMsg, Can
         }
         OP_RESYNC_REQUEST => {
             let domain = reader.byte()?;
-            if domain != RESYNC_DOMAIN_WHITEBOARD {
+            if domain != RESYNC_DOMAIN_WHITEBOARD && domain != RESYNC_DOMAIN_SCREEN_ANNOTATION {
                 return Err(CanvasDecodeError::BadFlag);
             }
             reader.finish()?;
@@ -859,6 +886,32 @@ pub fn decode(channel: DataChannelKind, payload: &[u8]) -> Result<CanvasMsg, Can
                 scope,
                 clear_mode,
                 actor_id,
+                revision,
+            })
+        }
+        OP_ANNOTATION_CONTROL => {
+            let allow_viewers_annotate = read_flag(&mut reader)?;
+            reader.finish()?;
+            Ok(CanvasMsg::AnnotationControl {
+                allow_viewers_annotate,
+            })
+        }
+        OP_ANNOTATION_STATE_BROADCAST => {
+            let active = read_flag(&mut reader)?;
+            let share_session = reader.u32_le()?;
+            let presenter_id = reader.u64_le()?;
+            let allow_viewers_annotate = read_flag(&mut reader)?;
+            let revision = reader.u64_le()?;
+            // An active annotation layer must name the share it belongs to.
+            if active && share_session == 0 {
+                return Err(CanvasDecodeError::BadFlag);
+            }
+            reader.finish()?;
+            Ok(CanvasMsg::AnnotationStateBroadcast {
+                active,
+                share_session,
+                presenter_id,
+                allow_viewers_annotate,
                 revision,
             })
         }
@@ -1192,6 +1245,33 @@ pub fn encode_board_clear_broadcast(
     push_scope(&mut out, scope);
     out.push(clear_mode.to_u8());
     push_u64(&mut out, actor_id);
+    push_u64(&mut out, revision);
+    out
+}
+
+/// `0x2C`: `[ver, opcode, allow_viewers_annotate u8]` on `or-rel`.
+pub fn encode_annotation_control(allow_viewers_annotate: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    begin(&mut out, OP_ANNOTATION_CONTROL);
+    out.push(u8::from(allow_viewers_annotate));
+    out
+}
+
+/// `0x2D`: `[ver, opcode, active u8, share_session u32, presenter_id u64,
+/// allow_viewers_annotate u8, revision u64]` on `or-rel`.
+pub fn encode_annotation_state_broadcast(
+    active: bool,
+    share_session: u32,
+    presenter_id: u64,
+    allow_viewers_annotate: bool,
+    revision: u64,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    begin(&mut out, OP_ANNOTATION_STATE_BROADCAST);
+    out.push(u8::from(active));
+    push_u32(&mut out, share_session);
+    push_u64(&mut out, presenter_id);
+    out.push(u8::from(allow_viewers_annotate));
     push_u64(&mut out, revision);
     out
 }
@@ -1593,6 +1673,179 @@ mod tests {
     }
 
     #[test]
+    fn annotation_control_and_state_round_trip() {
+        for allow in [false, true] {
+            let payload = encode_annotation_control(allow);
+            assert_eq!(payload.len(), 3, "fixed one-byte body");
+            assert_eq!(
+                decode(DataChannelKind::Reliable, &payload),
+                Ok(CanvasMsg::AnnotationControl {
+                    allow_viewers_annotate: allow
+                })
+            );
+        }
+        // Active names a session; inactive may name session 0.
+        for (active, session) in [(true, 7u32), (false, 0)] {
+            let payload = encode_annotation_state_broadcast(active, session, 99, true, 1234);
+            assert_eq!(payload.len(), 24, "fixed 22-byte body");
+            assert_eq!(
+                decode(DataChannelKind::Reliable, &payload),
+                Ok(CanvasMsg::AnnotationStateBroadcast {
+                    active,
+                    share_session: session,
+                    presenter_id: 99,
+                    allow_viewers_annotate: true,
+                    revision: 1234
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn resync_accepts_both_domains() {
+        for domain in [RESYNC_DOMAIN_WHITEBOARD, RESYNC_DOMAIN_SCREEN_ANNOTATION] {
+            assert_eq!(
+                decode(DataChannelKind::Reliable, &encode_resync_request(domain)),
+                Ok(CanvasMsg::ResyncRequest { domain })
+            );
+        }
+    }
+
+    #[test]
+    fn clear_modes_round_trip_and_from_u8_is_strict() {
+        for mode in [
+            ClearMode::ClearMine,
+            ClearMode::ClearPage,
+            ClearMode::ClearViewers,
+        ] {
+            assert_eq!(ClearMode::from_u8(mode.to_u8()), Some(mode));
+            let clear = encode_board_clear(wb(0), mode);
+            assert_eq!(
+                decode(DataChannelKind::Reliable, &clear),
+                Ok(CanvasMsg::BoardClear {
+                    scope: wb(0),
+                    clear_mode: mode
+                })
+            );
+            let broadcast = encode_board_clear_broadcast(sa(2), mode, 5, 6);
+            assert_eq!(
+                decode(DataChannelKind::Reliable, &broadcast),
+                Ok(CanvasMsg::BoardClearBroadcast {
+                    scope: sa(2),
+                    clear_mode: mode,
+                    actor_id: 5,
+                    revision: 6
+                })
+            );
+        }
+        assert_eq!(ClearMode::from_u8(0), None);
+        assert_eq!(ClearMode::from_u8(4), None);
+        assert_eq!(ClearMode::from_u8(255), None);
+    }
+
+    #[test]
+    fn screen_annotation_scoped_commit_and_laser_share_the_session() {
+        let scope = sa(0x0102_0304);
+        let laser = encode_laser_move(scope, 10, 20);
+        assert_eq!(
+            decode(DataChannelKind::Realtime, &laser),
+            Ok(CanvasMsg::LaserMove {
+                scope,
+                x: 10,
+                y: 20
+            })
+        );
+        let data = all_object_variants()[4].clone();
+        let commit = encode_object_commit(scope, 3, &data);
+        assert_eq!(
+            decode(DataChannelKind::Reliable, &commit),
+            Ok(CanvasMsg::ObjectCommit {
+                scope,
+                local_seq: 3,
+                data: data.clone()
+            })
+        );
+        // Text at the byte cap is legal under the session scope...
+        let at_cap = CanvasObjectData::Text {
+            color_rgba: 1,
+            font_size_bp: 100,
+            pos: pt(0, 0),
+            text: "a".repeat(MAX_TEXT_BYTES),
+        };
+        assert!(
+            decode(
+                DataChannelKind::Reliable,
+                &encode_object_commit(scope, 4, &at_cap)
+            )
+            .is_ok()
+        );
+        // ...and one byte over is refused.
+        let over = CanvasObjectData::Text {
+            color_rgba: 1,
+            font_size_bp: 100,
+            pos: pt(0, 0),
+            text: "a".repeat(MAX_TEXT_BYTES + 1),
+        };
+        assert_eq!(
+            decode(
+                DataChannelKind::Reliable,
+                &encode_object_commit(scope, 5, &over)
+            ),
+            Err(CanvasDecodeError::BadText)
+        );
+    }
+
+    #[test]
+    fn decode_refuses_bad_annotation_payloads() {
+        // Active with no share session.
+        assert_eq!(
+            decode(
+                DataChannelKind::Reliable,
+                &encode_annotation_state_broadcast(true, 0, 1, true, 1)
+            ),
+            Err(CanvasDecodeError::BadFlag)
+        );
+        // Flag bytes are 0|1 only: control allow, state active, state allow.
+        let mut bad = encode_annotation_control(true);
+        bad[2] = 2;
+        assert_eq!(
+            decode(DataChannelKind::Reliable, &bad),
+            Err(CanvasDecodeError::BadFlag)
+        );
+        let mut bad = encode_annotation_state_broadcast(true, 1, 1, true, 1);
+        bad[2] = 2;
+        assert_eq!(
+            decode(DataChannelKind::Reliable, &bad),
+            Err(CanvasDecodeError::BadFlag)
+        );
+        let mut bad = encode_annotation_state_broadcast(true, 1, 1, true, 1);
+        bad[15] = 255;
+        assert_eq!(
+            decode(DataChannelKind::Reliable, &bad),
+            Err(CanvasDecodeError::BadFlag)
+        );
+        // Truncated bodies never panic.
+        for payload in [
+            encode_annotation_control(true),
+            encode_annotation_state_broadcast(true, 1, 1, true, 1),
+        ] {
+            assert_all_prefixes_err(DataChannelKind::Reliable, &payload);
+        }
+        // Trailing bytes are refused.
+        for payload in [
+            encode_annotation_control(false),
+            encode_annotation_state_broadcast(false, 0, 0, false, 0),
+        ] {
+            let mut trailed = payload;
+            trailed.push(0);
+            assert_eq!(
+                decode(DataChannelKind::Reliable, &trailed),
+                Err(CanvasDecodeError::TrailingBytes)
+            );
+        }
+    }
+
+    #[test]
     fn maximal_valid_values_round_trip() {
         // Style width boundaries, on an arrow.
         for width in [15u16, 400u16] {
@@ -1701,6 +1954,11 @@ mod tests {
                 DataChannelKind::Reliable,
                 encode_board_clear_broadcast(wb(0), ClearMode::ClearPage, 1, 1),
             ),
+            (DataChannelKind::Reliable, encode_annotation_control(true)),
+            (
+                DataChannelKind::Reliable,
+                encode_annotation_state_broadcast(true, 1, 1, true, 1),
+            ),
             (
                 DataChannelKind::Reliable,
                 encode_snapshot_chunk(1, 1, 0, 2, &[9, 9, 9, 9]),
@@ -1727,7 +1985,7 @@ mod tests {
             decode(DataChannelKind::Realtime, &[PROTOCOL_VERSION]),
             Err(CanvasDecodeError::TooShort)
         );
-        for opcode in [0x00u8, 0x02, 0x10, 0x2c, 0x2d, 0x2f, 0xff] {
+        for opcode in [0x00u8, 0x02, 0x10, 0x1f, 0x2f, 0xff] {
             assert_eq!(
                 decode(DataChannelKind::Reliable, &[PROTOCOL_VERSION, opcode]),
                 Err(CanvasDecodeError::UnknownOpcode(opcode)),
@@ -1763,6 +2021,8 @@ mod tests {
             encode_object_erase_broadcast(wb(0), 1, 1, 1),
             encode_board_clear(wb(0), ClearMode::ClearMine),
             encode_board_clear_broadcast(wb(0), ClearMode::ClearMine, 1, 1),
+            encode_annotation_control(true),
+            encode_annotation_state_broadcast(true, 1, 1, true, 1),
             encode_snapshot_chunk(1, 1, 0, 1, &[1]),
         ];
         for payload in &reliable_payloads {
@@ -1966,13 +2226,13 @@ mod tests {
         );
         // Clear mode byte sits after the two scope bytes at offset 4.
         let mut bad_clear = encode_board_clear(wb(0), ClearMode::ClearMine);
-        bad_clear[4] = 3;
+        bad_clear[4] = 4;
         assert_eq!(
             decode(DataChannelKind::Reliable, &bad_clear),
             Err(CanvasDecodeError::BadFlag)
         );
-        // Resync domains other than whiteboard (1).
-        for domain in [0u8, 2, 255] {
+        // Resync domains other than whiteboard (1) and screen annotation (2).
+        for domain in [0u8, 3, 255] {
             assert_eq!(
                 decode(DataChannelKind::Reliable, &encode_resync_request(domain)),
                 Err(CanvasDecodeError::BadFlag)
@@ -2045,6 +2305,11 @@ mod tests {
             (
                 DataChannelKind::Reliable,
                 encode_object_commit(wb(0), 1, &data),
+            ),
+            (DataChannelKind::Reliable, encode_annotation_control(false)),
+            (
+                DataChannelKind::Reliable,
+                encode_annotation_state_broadcast(true, 1, 1, false, 1),
             ),
             (
                 DataChannelKind::Reliable,

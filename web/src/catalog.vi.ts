@@ -239,6 +239,8 @@ export const vi: Record<string, string> = {
   "wb.redo": "Làm lại",
   "wb.clearMine": "Xoá phần của tôi",
   "wb.clearPage": "Xoá trang",
+  "wb.clearViewers": "Xoá phần người xem",
+  "wb.viewOnly": "Chỉ xem",
   "wb.exportPng": "Xuất PNG",
   "wb.textPlaceholder": "Nhập rồi nhấn Enter",
   "wb.drawDenied": "Bạn không được phép vẽ trên bảng này.",

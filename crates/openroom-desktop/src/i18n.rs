@@ -291,6 +291,13 @@ keys! {
     WbAllowDraw => "wb.allowDraw",
     WbExportPng => "wb.exportPng",
     WbTextPlaceholder => "wb.textPlaceholder",
+    WbViewOnly => "wb.viewOnly",
+    // Screen annotation (desktop only): the one-line status the viewer
+    // toolbar shows. Stored as a key in `AnnState::status` so a language
+    // toggle re-renders it.
+    AnnDrawingDisabled => "ann.drawingDisabled",
+    AnnEraseOwnOnly => "ann.eraseOwnOnly",
+    AnnClearPresenterOnly => "ann.clearPresenterOnly",
     RoomSpeaking => "room.speaking",
     RoomChatPlaceholder => "room.chatPlaceholder",
     RoomChatSend => "room.send",
@@ -627,6 +634,19 @@ const EN: &[(&str, &str)] = &[
     ("wb.allowDraw", "Allow participants to draw"),
     ("wb.exportPng", "Export PNG"),
     ("wb.textPlaceholder", "Type, then Enter"),
+    ("wb.viewOnly", "View only"),
+    (
+        "ann.drawingDisabled",
+        "Drawing was disabled by the presenter",
+    ),
+    (
+        "ann.eraseOwnOnly",
+        "You can only erase your own annotations",
+    ),
+    (
+        "ann.clearPresenterOnly",
+        "Only the presenter can clear the whole layer",
+    ),
     ("room.speaking", "speaking"),
     ("room.chatPlaceholder", "Message…"),
     ("room.send", "Send"),
@@ -988,6 +1008,16 @@ const VI: &[(&str, &str)] = &[
     ("wb.allowDraw", "Cho người tham gia vẽ"),
     ("wb.exportPng", "Xuất PNG"),
     ("wb.textPlaceholder", "Gõ rồi nhấn Enter"),
+    ("wb.viewOnly", "Chỉ xem"),
+    ("ann.drawingDisabled", "Người thuyết trình đã tắt vẽ"),
+    (
+        "ann.eraseOwnOnly",
+        "Bạn chỉ có thể xóa ghi chú của chính mình",
+    ),
+    (
+        "ann.clearPresenterOnly",
+        "Chỉ người thuyết trình mới xóa toàn bộ lớp ghi chú",
+    ),
     ("room.speaking", "đang nói"),
     ("room.chatPlaceholder", "Tin nhắn…"),
     ("room.send", "Gửi"),

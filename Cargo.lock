@@ -3007,6 +3007,7 @@ dependencies = [
  "openroom-client-media",
  "openroom-proto",
  "serde_json",
+ "tiny-skia",
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",

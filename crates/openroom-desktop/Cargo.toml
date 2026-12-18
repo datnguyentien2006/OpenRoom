@@ -58,7 +58,7 @@ camera-pipewire = ["camera-v4l", "openroom-client-media/camera-pipewire"]
 # it on a non-Windows target is the media crate's own compile error.
 #
 #   cargo build --release -p openroom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc
-screen-wgc = ["openroom-client-media/screen-wgc", "dep:windows-sys"]
+screen-wgc = ["openroom-client-media/screen-wgc"]
 
 # The Linux display capture (XDG Desktop Portal `ScreenCast` over PipeWire),
 # forwarded to the media crate. Off by default and Linux-only (x86_64); enabling
@@ -75,14 +75,41 @@ screen-portal = ["openroom-client-media/screen-portal"]
 # Windows Graphics Capture, so a monitor share cannot capture its own Stage and
 # mirror it inside itself. Bindings only, no C and no system package; the same
 # `windows-sys` that `openroom-client-media` already links for its console handler,
-# so no new crate enters the lock. Windows-only, and enabled with `screen-wgc`:
-# that is the only build a share needs it for.
+# so no new crate enters the lock. The affinity code itself is gated on
+# `screen-wgc` (the only build a share needs it for); the dependency below is
+# not, because the annotation overlay uses it in every Windows build.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = [
+# The Win32 bindings behind the screen-annotation overlay
+# (`src/screen_overlay_win.rs`) and the Stage's capture affinity
+# (`src/affinity.rs`). Not optional: the overlay's windows, its
+# `UpdateLayeredWindow` surface and the Esc hotkey are part of every Windows
+# build, share or not, so no feature can be the thing that decides whether the
+# bindings exist. The features are what this crate's Windows code touches:
+# GDI for the layered window and monitor geometry, LibraryLoader for the
+# module handle, Threading for the overlay thread's id, keyboard/mouse for the
+# hotkey and pointer messages, HiDpi for the per-monitor scale,
+# WindowsAndMessaging for the window class, and DWM for
+# `DwmGetWindowAttribute` in `src/screen.rs` (the capture-health probe) and
+# `src/screen_overlay_win.rs` (extended frame bounds for monitor geometry).
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# tiny-skia is the overlay's software rasteriser (shapes into the layered
+# window's premultiplied pixmap). Default features are off: the overlay only
+# draws with Pixmap/Path/Paint, and png-format (which would pull `png` into the
+# lock) stays OFF, so the lock gains no crate. iced already depends on
+# tiny-skia with its own feature set, so the `std`/`simd` halves come from that
+# unified build; declaring the crate directly is what lets
+# `screen_overlay_win` name its types. Windows-only because the overlay's
+# drawing half is.
+tiny-skia = { version = "0.11", default-features = false }
 
 # Headless UI tests (`iced_test`): a `Simulator` renders a screen off-screen so a
 # test can find text, click controls and pin a snapshot, with no window and no

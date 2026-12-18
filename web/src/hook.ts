@@ -6,6 +6,14 @@
 
 import * as media from "./media";
 import {
+  annotationCanvasRect,
+  annotationClearViewers,
+  annotationDrawRectStroke,
+  annotationLaserSweep,
+  annotationObjects,
+  annotationSetAllow,
+  annotationToggleLayerVisible,
+  getAnnotationState,
   getRoster,
   getShareState,
   getWhiteboardState,
@@ -115,6 +123,23 @@ declare global {
         redo: () => void;
         clearMine: () => void;
         clearPage: () => void;
+      };
+      /**
+       * Screen annotation (Phase 3B): the layer's state over the shared
+       * screen, its committed objects, the presenter's allow/clear verbs and
+       * synthetic draw/laser helpers that drive the same commit paths as the
+       * pointer. `canvasRect` is the picture rect in CSS px, or null when no
+       * layer is mounted.
+       */
+      ann: {
+        state: () => ReturnType<typeof getAnnotationState>;
+        objects: () => ReturnType<typeof annotationObjects>;
+        setAllow: (v: boolean) => void;
+        clearViewers: () => void;
+        drawRectStroke: () => void;
+        laserSweep: () => void;
+        toggleLayerVisible: (visible: boolean) => void;
+        canvasRect: () => { x: number; y: number; w: number; h: number } | null;
       };
       audioStats: () => Promise<{
         outbound: Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>;
@@ -291,6 +316,17 @@ export function installHook(): void {
       redo: () => whiteboardRedo(),
       clearMine: () => whiteboardClearMine(),
       clearPage: () => whiteboardClearPage(),
+    },
+
+    ann: {
+      state: () => getAnnotationState(),
+      objects: () => annotationObjects(),
+      setAllow: (v) => annotationSetAllow(v),
+      clearViewers: () => annotationClearViewers(),
+      drawRectStroke: () => annotationDrawRectStroke(),
+      laserSweep: () => annotationLaserSweep(),
+      toggleLayerVisible: (visible) => annotationToggleLayerVisible(visible),
+      canvasRect: () => annotationCanvasRect(),
     },
 
     audioStats: async () => {

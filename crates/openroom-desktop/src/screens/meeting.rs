@@ -44,7 +44,7 @@ use crate::screens::presenter_label;
 use crate::style;
 use crate::theme::{Tokens, color, size};
 use crate::tile::{self, Fit, GalleryTile, Tile};
-use crate::whiteboard::{WbMsg, WbTool};
+use crate::whiteboard::{AnnMsg, AnnotationProgram, WbMsg, WbTool};
 
 /// Columns in the grid. 25 tiles is 5×5, so the shape is square and every tile
 /// is the same size — a ragged last row would make one tile's cost different
@@ -463,7 +463,16 @@ fn overlay_layer<'a>(
                 app.share_tabs_loading,
             ))
         }
-        _ => None,
+        // The viewer's annotation toolbar sits under the modals: a viewer of a
+        // live share sees the tools (or the view-only pill), but any open
+        // modal still owns the layer.
+        _ => {
+            if app.ann.active && !app.ann.is_presenter() && !app.wb.open {
+                Some(ann_viewer_toolbar(tokens, lang, app))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -704,6 +713,137 @@ fn whiteboard_filmstrip<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element
     container(thumbs)
         .width(Length::Fill)
         .align_x(iced::alignment::Horizontal::Center)
+        .into()
+}
+
+/// The viewer's annotation toolbar over the Stage: tool, colour and width
+/// picks, undo/redo/clear-mine, and the inline text field while the Text tool
+/// has an edit open. A viewer without drawing rights sees a "View only" pill
+/// (and any status the layer set, e.g. a mid-stroke revoke) instead of tools.
+///
+/// It reuses the whiteboard's palette, width presets and style helpers rather
+/// than the sheet's own toolbar (which is written against `WbState`); the
+/// labels are the same i18n keys, and the status line is a catalogue key the
+/// layer stores, rendered here in the current language.
+fn ann_viewer_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let ann = &app.ann;
+    let mut bar = row![].spacing(size::S1).align_y(Alignment::Center);
+    if !ann.allow_viewers {
+        bar = bar.push(
+            text(i18n::t(lang, K::WbViewOnly))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        );
+        if let Some(status) = ann.status {
+            bar = bar.push(
+                text(i18n::t(lang, status))
+                    .size(11)
+                    .color(color(tokens.text_muted)),
+            );
+        }
+        return ann_toolbar_layer(
+            container(bar)
+                .padding([size::S1, size::S2])
+                .style(move |_| style::card(tokens))
+                .into(),
+        );
+    }
+    for tool in WbTool::ALL {
+        let pressed = ann.tool == tool;
+        bar = bar.push(
+            button(text(i18n::t(lang, tool.label_key())).size(11))
+                .padding([size::S1, size::S2])
+                .on_press(Message::Ann(AnnMsg::Tool(tool)))
+                .style(move |_, status| style::segment(tokens, status, pressed)),
+        );
+    }
+    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+    for rgba in crate::whiteboard::WB_COLORS {
+        let selected = ann.color_rgba == rgba;
+        bar = bar.push(
+            button(
+                text("\u{25CF}")
+                    .size(16)
+                    .color(crate::whiteboard::color_from_rgba(rgba)),
+            )
+            .padding([0, size::S1 as u16])
+            .on_press(Message::Ann(AnnMsg::Color(rgba)))
+            .style(move |_, status| style::segment(tokens, status, selected)),
+        );
+    }
+    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+    for bp in crate::whiteboard::WIDTH_PRESETS_BP {
+        let pressed = ann.width_bp == bp;
+        bar = bar.push(
+            button(text(bp.to_string()).size(11))
+                .padding([size::S1, size::S2])
+                .on_press(Message::Ann(AnnMsg::Width(bp)))
+                .style(move |_, status| style::segment(tokens, status, pressed)),
+        );
+    }
+    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+    for (key, msg) in [
+        (K::WbUndo, AnnMsg::Undo),
+        (K::WbRedo, AnnMsg::Redo),
+        (K::WbClearMine, AnnMsg::ClearMine),
+    ] {
+        bar = bar.push(
+            button(text(i18n::t(lang, key)).size(11))
+                .padding([size::S1, size::S2])
+                .on_press(Message::Ann(msg))
+                .style(move |_, status| style::outlined(tokens, status)),
+        );
+    }
+    if let Some(edit) = &ann.text_edit {
+        bar = bar.push(
+            text_input(i18n::t(lang, K::WbTextPlaceholder), &edit.value)
+                .id(ann_text_input_id())
+                .width(Length::Fixed(180.0))
+                .padding([size::S1, size::S2])
+                .on_input(|value| Message::Ann(AnnMsg::TextInput(value)))
+                .on_submit(Message::Ann(AnnMsg::TextSubmit)),
+        );
+        bar = bar.push(
+            button(text(i18n::t(lang, K::RoomRemoveCancel)).size(11))
+                .padding([size::S1, size::S2])
+                .on_press(Message::Ann(AnnMsg::TextCancel))
+                .style(move |_, status| style::outlined(tokens, status)),
+        );
+    }
+    if let Some(status) = ann.status {
+        bar = bar.push(
+            text(i18n::t(lang, status))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        );
+    }
+    ann_toolbar_layer(
+        container(bar)
+            .padding(size::S1)
+            .style(move |_| style::card(tokens))
+            .into(),
+    )
+}
+
+/// How far above the window's bottom edge the annotation toolbar sits: the
+/// dock's height plus a margin, so the toolbar never covers the call controls
+/// (and simply floats near the bottom in the fullscreen layout, which has no
+/// dock).
+const ANN_TOOLBAR_DOCK_CLEARANCE: f32 = 96.0;
+
+/// Place an annotation toolbar card at the bottom centre of its layer.
+fn ann_toolbar_layer<'a>(card: Element<'a, Message>) -> Element<'a, Message> {
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(iced::Padding {
+            top: 0.0,
+            right: size::S3,
+            bottom: ANN_TOOLBAR_DOCK_CLEARANCE,
+            left: size::S3,
+        })
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Bottom)
         .into()
 }
 
@@ -1191,6 +1331,25 @@ fn share_stage<'a>(
             .center_y(Length::Fill)
             .style(move |_| style::stage(tokens))
             .into(),
+        };
+        // The annotation layer, exactly over the picture, when it is live and
+        // the Stage shows the whole picture (`Contain`): only then do the
+        // layer's normalised coordinates and the picture's rectangle agree.
+        // The presenter draws on the Win32 overlay, so the program ignores
+        // pointer input there but still mirrors the scene.
+        let screen: Element<'a, Message> = if crate::app::annotation_mounted(app) {
+            Stack::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .push(screen)
+                .push(
+                    canvas::Canvas::new(AnnotationProgram::from_app(app))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .into()
+        } else {
+            screen
         };
 
         let mut body = column![
@@ -3265,6 +3424,12 @@ pub(crate) fn whiteboard_sheet_id() -> iced::widget::Id {
 /// included) goes straight into the field.
 pub(crate) fn wb_text_input_id() -> iced::widget::Id {
     iced::widget::Id::from("whiteboard-text-input")
+}
+
+/// The `widget::Id` of the annotation viewer's inline text field (focused
+/// when the Text tool opens an edit on the Stage canvas).
+pub(crate) fn ann_text_input_id() -> iced::widget::Id {
+    iced::widget::Id::from("annotation-text-input")
 }
 
 /// The `widget::Id` of one whiteboard toolbar control by name (`undo`,
