@@ -16,6 +16,7 @@ unicode-general-category = { workspace = true }
 # nothing in particular.
 serde_json = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 # The layering test reads every member's manifest; the workspace already pins

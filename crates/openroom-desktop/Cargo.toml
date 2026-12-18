@@ -21,6 +21,10 @@ openroom-proto = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }
+# Streaming SHA-256 for the file-transfer worker (`src/files_worker.rs`): an
+# offered file is hashed in 64 KiB blocks, never held in memory whole. The same
+# crate the core's transfer state machine already uses, so one implementation.
+sha2 = { workspace = true }
 
 [features]
 # The real audio output device, forwarded to the media crate (M2 item 2). Off by
@@ -100,6 +104,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    # The in-meeting Attach-file picker (`src/file_dialog_win.rs`):
+    # `GetOpenFileNameW` and `OPENFILENAMEW` live under Controls/Dialogs.
+    "Win32_UI_Controls_Dialogs",
 ] }
 # tiny-skia is the overlay's software rasteriser (shapes into the layered
 # window's premultiplied pixmap). Default features are off: the overlay only

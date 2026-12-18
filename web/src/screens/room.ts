@@ -16,6 +16,7 @@ import { clearCredential, credentialFor, getMe } from "../session";
 import { setSharePolicy, startShare, stopShare } from "../api";
 import * as media from "../media";
 import * as wbcodec from "../whiteboard";
+import * as filecodec from "../files";
 import * as signal from "../signal";
 import { addTile, attachRemoteAudio, clearRemoteTiles, setTileFlags, setTileLabel } from "../components/tile";
 import { clearBanner, setBanner } from "../components/banner";
@@ -113,6 +114,7 @@ export function initRoom(): void {
   byId("b-reaction").addEventListener("click", () => toggleReactionPicker());
   initWhiteboard();
   initAnnotation();
+  initFiles();
   // Esc closes the pill first, like every other overlay in the room; dialogs
   // keep their own native Esc handling.
   document.addEventListener("keydown", (event) => {
@@ -211,6 +213,10 @@ export function initRoom(): void {
     // cast keeps the reaction contract above byte-identical.
     onCanvas: (label: string, data: ArrayBuffer) => onCanvasMessage(label, data),
     onCanvasMessage: (label: string, data: ArrayBuffer) => onCanvasMessage(label, data),
+    // File transfer (Phase 4C): validated file payloads off the data
+    // channels, and the channel-open edge that arms the offer resync.
+    onFiles: (label: string, data: ArrayBuffer) => onFilesMessage(label, data),
+    onChannelOpen: (label: string) => onFilesChannelOpen(label),
   };
   media.setMediaEvents(wbMediaEvents);
 
@@ -226,6 +232,7 @@ export function initRoom(): void {
     paintReactionPicker();
     renderChatBadge();
     renderChat();
+    renderFileCards();
     renderSharePanel();
     paintWbChrome();
     // The annotation bar is built in JS (the screen tile is dynamic), so a
@@ -289,6 +296,7 @@ export async function enterRoom(id: string): Promise<void> {
   clearReactionSurfaces();
   resetWhiteboard();
   resetAnnotation();
+  resetFiles();
   byId("tiles").replaceChildren();
   byId("stage-empty").hidden = true;
   byId("stage-head").hidden = true;
@@ -1644,6 +1652,7 @@ function leaveRoom(notice?: string): void {
   clearReactionSurfaces();
   resetWhiteboard();
   resetAnnotation();
+  resetFiles();
   // No chat, no unread, no raised hand, no speaking. The speaking poll is
   // stopped inside `media.teardown()` above, with the rest of the capture.
   chatLines = [];
@@ -4401,3 +4410,927 @@ export const annotationCanvasRect = (): { x: number; y: number; w: number; h: nu
   if (!(annRect.w > 0) || !(annRect.h > 0)) return null;
   return { x: annRect.x, y: annRect.y, w: annRect.w, h: annRect.h };
 };
+
+/* -- file transfer (Phase 4C) ----------------------------------------------- */
+
+/**
+ * The room's file layer: the offer catalog the SFU broadcasts, the transfers
+ * this page runs (downloads it receives, uploads it serves), and the cards in
+ * the chat panel.
+ *
+ * Wire truth comes only from broadcasts and unicasts: an offer is a
+ * FileOfferBroadcast, a withdrawal a FileWithdrawBroadcast, a pull/ack/abort/
+ * complete a frame the SFU stamped with the actor's id. This page's own sends
+ * are never applied optimistically except where noted (withdraw), and chunk
+ * serving is driven by the receiver's credit grants, exactly the window the
+ * Rust `OutgoingTransfer` describes.
+ */
+
+const FILE_RESYNC_MIN_MS = 2000;
+
+/** One offered file's local source, kept only on the page that offered it. */
+interface LocalFileSource {
+  name: string;
+  mime: string;
+  size: number;
+  sha256Hex: string;
+  /** In-memory bytes (hook offers); null when `file` is the source. */
+  bytes: Uint8Array | null;
+  /** A picked/dropped File, sliced on demand; null for hook offers. */
+  file: File | null;
+}
+
+interface FileOfferView {
+  fileId: bigint;
+  senderId: bigint;
+  name: string;
+  size: bigint;
+  mime: string;
+  sha256Hex: string;
+  dangerous: boolean;
+  status: "offered" | "withdrawn" | "failed";
+  withdrawReason: number | null;
+  source: LocalFileSource | null;
+  /** A catalog key shown under the status (e.g. the download cap notice). */
+  noticeKey: string | null;
+}
+
+type FileTransferStatus = "active" | "saved" | "cancelled" | "failed" | "complete";
+
+interface FileTransfer {
+  transferId: bigint;
+  role: "sender" | "receiver";
+  fileId: bigint;
+  /** The other end as the SFU stamped it (receiver id on the sender leg). */
+  peerId: bigint;
+  name: string;
+  size: bigint;
+  sha256Hex: string;
+  status: FileTransferStatus;
+  /* receiver side */
+  expectedChunk: number;
+  received: number;
+  hasher: filecodec.Sha256 | null;
+  ackCounter: number;
+  parts: Uint8Array[];
+  /* sender side */
+  credits: number;
+  nextChunk: number;
+  serving: boolean;
+  /** Pending backpressure retry for the unsent chunk, or null. */
+  retryTimer: number | null;
+  /** Retries spent since the last successful send (bounded). */
+  retries: number;
+  /** No-progress watchdog, re-armed on every chunk sent/accepted or ack. */
+  stallTimer: number | null;
+  /** Resolves the hook's download promise with the verified digest ("" on
+   *  cancel/failure). */
+  settle: ((digest: string) => void) | null;
+}
+
+let fileCatalog = new Map<string, FileOfferView>();
+let fileTransfers = new Map<string, FileTransfer>();
+/** Local sources waiting for the SFU's broadcast to bind them to a file id. */
+let filePendingSources = new Map<string, LocalFileSource[]>();
+/** Chunks this page accepted as a receiver (the E2E unicast proof). */
+let fileObservedChunkCount = 0;
+let fileLastResyncAt = 0;
+let fileLocalOfferSeq = 0;
+let fileTransferSeq = 0;
+
+function fileMe(): bigint {
+  return fnv1a64(getMe()?.participant_id ?? "");
+}
+
+function fileSenderName(senderId: bigint): string {
+  for (const person of roster) {
+    if (fnv1a64(person.participant_id) === senderId) return person.name || person.participant_id;
+  }
+  return `#${senderId.toString(16).slice(-6)}`;
+}
+
+/** A non-zero transfer id: the receiver's id for this transfer. Timestamp +
+ *  randomness + a counter, so two receivers pulling in the same millisecond
+ *  do not collide (the SFU refuses a duplicate id, and that refusal is
+ *  silent). */
+function mintFileTransferId(): bigint {
+  fileTransferSeq += 1;
+  const random = Math.floor(Math.random() * 0x100000);
+  return (BigInt(Date.now()) << 20n) | BigInt((random << 3) | (fileTransferSeq & 0x7));
+}
+
+function fileQueueSource(source: LocalFileSource): void {
+  const queue = filePendingSources.get(source.sha256Hex) ?? [];
+  queue.push(source);
+  filePendingSources.set(source.sha256Hex, queue);
+}
+
+function fileTakeSource(shaHex: string): LocalFileSource | null {
+  const queue = filePendingSources.get(shaHex);
+  if (!queue || queue.length === 0) return null;
+  const source = queue.shift() as LocalFileSource;
+  if (queue.length === 0) filePendingSources.delete(shaHex);
+  return source;
+}
+
+/** The transfer that names `fileId`, preferring a running one over history. */
+function fileTransferForOffer(fileId: bigint): FileTransfer | null {
+  let settled: FileTransfer | null = null;
+  for (const transfer of fileTransfers.values()) {
+    if (transfer.fileId !== fileId) continue;
+    if (transfer.status === "active") return transfer;
+    settled ??= transfer;
+  }
+  return settled;
+}
+
+function fileTransferProgress(transfer: FileTransfer): number {
+  if (transfer.role === "receiver") {
+    const size = Number(transfer.size);
+    return size > 0 ? Math.min(1, transfer.received / size) : 0;
+  }
+  const total = filecodec.chunkCount(transfer.size);
+  return total > 0 ? Math.min(1, transfer.nextChunk / total) : 0;
+}
+
+/** End one transfer once: status is final, buffers are dropped, the hook's
+ *  promise resolves with no digest. */
+function fileSettleTransfer(transfer: FileTransfer, status: FileTransferStatus): void {
+  if (transfer.status !== "active") return;
+  fileClearTimers(transfer);
+  transfer.status = status;
+  transfer.hasher = null;
+  transfer.parts = [];
+  const settle = transfer.settle;
+  transfer.settle = null;
+  settle?.("");
+}
+
+/** Clear a transfer's retry chain and stall watchdog. */
+function fileClearTimers(transfer: FileTransfer): void {
+  if (transfer.retryTimer !== null) {
+    window.clearTimeout(transfer.retryTimer);
+    transfer.retryTimer = null;
+  }
+  if (transfer.stallTimer !== null) {
+    window.clearTimeout(transfer.stallTimer);
+    transfer.stallTimer = null;
+  }
+}
+
+/**
+ * Arm (or re-arm) the 15 s no-progress watchdog: a transfer that neither
+ * sends/accepted a chunk nor received an ack is aborted as Timeout, its
+ * partial data is dropped, the card reads failed and the hook's wait
+ * resolves with "" instead of hanging forever.
+ */
+function fileArmStallWatchdog(transfer: FileTransfer): void {
+  if (transfer.stallTimer !== null) window.clearTimeout(transfer.stallTimer);
+  transfer.stallTimer = window.setTimeout(() => {
+    transfer.stallTimer = null;
+    if (transfer.status !== "active") return;
+    media.sendControlFiles(
+      filecodec.encodeFileAbort(transfer.transferId, 0n, filecodec.FILE_ABORT_REASON.timeout),
+    );
+    fileSettleTransfer(transfer, "failed");
+    renderFileCards();
+  }, filecodec.TRANSFER_STALL_TIMEOUT_MS);
+}
+
+/* -- panel UI ---------------------------------------------------------------- */
+
+function initFiles(): void {
+  const body = byId("panel-chat-body");
+  const form = byId("chat-form");
+  const area = h("div", { class: "files-area", id: "files-area" });
+  const tools = h("div", { class: "file-tools" });
+  const attach = h("button", {
+    type: "button",
+    class: "btn btn-secondary file-attach",
+    id: "b-attach-file",
+    text: t("file.attach"),
+    title: t("file.attach"),
+  });
+  const input = h("input", { type: "file", id: "f-attach-file", multiple: true, hidden: true });
+  input.addEventListener("change", () => {
+    const chosen = Array.from(input.files ?? []);
+    input.value = "";
+    for (const file of chosen) void fileOfferBrowserFile(file);
+  });
+  attach.addEventListener("click", () => input.click());
+  tools.append(attach, input);
+  const cards = h("div", { class: "files-cards", id: "files-cards" });
+  area.append(tools, cards);
+  body.insertBefore(area, form);
+  body.addEventListener("dragover", (event) => event.preventDefault());
+  body.addEventListener("drop", (event) => {
+    event.preventDefault();
+    for (const file of Array.from(event.dataTransfer?.files ?? [])) void fileOfferBrowserFile(file);
+  });
+}
+
+/** A small uppercase-ish label button for one card action. */
+function fileActionButton(action: string, label: string, onClick: () => void): HTMLButtonElement {
+  const btn = h("button", {
+    type: "button",
+    class: `btn btn-ghost file-action file-${action}`,
+    text: label,
+    title: label,
+  });
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
+function fileCard(offer: FileOfferView): HTMLElement {
+  const mine = offer.senderId === fileMe();
+  const transfer = fileTransferForOffer(offer.fileId);
+  const card = h("div", { class: "file-card", dataset: { fileId: offer.fileId.toString() } });
+  const head = h("div", { class: "file-card-head" });
+  head.append(h("span", { class: "file-name", text: offer.name, title: offer.name }));
+  if (offer.dangerous) {
+    head.append(h("span", { class: "badge danger file-danger", text: t("file.dangerous") }));
+  }
+  card.append(head);
+  card.append(
+    h("div", {
+      class: "file-meta",
+      text: `${fileSenderName(offer.senderId)} · ${filecodec.humanSize(offer.size)}`,
+    }),
+  );
+  const status = h("div", { class: "file-status" });
+  const actions = h("div", { class: "file-actions" });
+
+  const progress = transfer ? Math.floor(fileTransferProgress(transfer) * 100) : 0;
+  if (offer.status === "withdrawn") {
+    status.textContent =
+      offer.withdrawReason === filecodec.WITHDRAW_REASON.senderLeft ? t("file.senderLeft") : t("file.withdrawn");
+    status.classList.add("muted");
+  } else if (offer.status === "failed") {
+    status.textContent = t("file.failed");
+    status.classList.add("failed");
+  } else if (transfer && transfer.role === "receiver") {
+    if (transfer.status === "active") {
+      status.textContent = t("file.progress", { pct: progress });
+      status.classList.add("active");
+      actions.append(fileActionButton("cancel", t("file.cancel"), () => cancelFileTransfer(transfer.transferId)));
+    } else if (transfer.status === "saved") {
+      status.textContent = t("file.saved");
+      status.classList.add("saved");
+    } else if (transfer.status === "cancelled") {
+      status.textContent = t("file.cancelled");
+      status.classList.add("muted");
+    } else {
+      status.textContent = t("file.failed");
+      status.classList.add("failed");
+    }
+  } else if (transfer && transfer.role === "sender") {
+    if (transfer.status === "active") {
+      status.textContent = t("file.sending", { pct: progress });
+      status.classList.add("active");
+      actions.append(fileActionButton("cancel", t("file.cancel"), () => cancelFileTransfer(transfer.transferId)));
+    } else if (transfer.status === "complete") {
+      status.textContent = t("file.sent");
+      status.classList.add("saved");
+    } else if (transfer.status === "cancelled") {
+      status.textContent = t("file.cancelled");
+      status.classList.add("muted");
+    } else {
+      status.textContent = t("file.failed");
+      status.classList.add("failed");
+    }
+  } else if (mine) {
+    status.textContent = t("file.offered");
+    status.classList.add("muted");
+    actions.append(fileActionButton("withdraw", t("file.withdraw"), () => withdrawFile(offer.fileId)));
+  } else {
+    status.textContent = t("file.offered");
+    status.classList.add("muted");
+    actions.append(fileActionButton("download", t("file.download"), () => void downloadFile(offer.fileId)));
+  }
+
+  card.append(status, actions);
+  if (offer.noticeKey !== null) {
+    card.append(h("div", { class: "file-meta file-notice", text: t(offer.noticeKey) }));
+  }
+  return card;
+}
+
+function renderFileCards(): void {
+  const box = document.getElementById("files-cards");
+  if (!box) return;
+  const offers = [...fileCatalog.values()].sort((a, b) =>
+    a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0,
+  );
+  box.replaceChildren(...offers.map(fileCard));
+  box.hidden = offers.length === 0;
+  const attach = document.getElementById("b-attach-file");
+  if (attach) {
+    attach.textContent = t("file.attach");
+    attach.title = t("file.attach");
+  }
+}
+
+/** Forget the room's file state: entering or leaving a meeting. */
+function resetFiles(): void {
+  for (const transfer of fileTransfers.values()) {
+    // Stop any serve loop still holding a reference: a settled status is
+    // checked after every await.
+    fileClearTimers(transfer);
+    transfer.status = "cancelled";
+    transfer.hasher = null;
+    transfer.parts = [];
+    const settle = transfer.settle;
+    transfer.settle = null;
+    settle?.("");
+  }
+  fileCatalog = new Map();
+  fileTransfers = new Map();
+  filePendingSources = new Map();
+  fileObservedChunkCount = 0;
+  fileLastResyncAt = 0;
+  fileLocalOfferSeq = 0;
+  fileTransferSeq = 0;
+  renderFileCards();
+}
+
+/* -- outbound ----------------------------------------------------------------- */
+
+/** One resync request when the offer catalog is empty, at most once per 2 s
+ *  (the SFU's own per-domain budget). The stamp only moves on a write that
+ *  reached the reliable channel, so an early call on a still-opening channel
+ *  does not spend the budget. */
+function fileMaybeResync(): void {
+  if (fileCatalog.size > 0) return;
+  const now = Date.now();
+  if (now - fileLastResyncAt < FILE_RESYNC_MIN_MS) return;
+  if (media.sendControlFiles(filecodec.encodeResyncRequestFiles())) fileLastResyncAt = now;
+}
+
+/** A data channel opened (or reopened after a publisher rebuild): a late
+ *  joiner's empty catalog asks for the room's offers here. The request rides
+ *  `or-rel`, so only that channel's open edge is the trigger. */
+function onFilesChannelOpen(label: string): void {
+  if (label !== "or-rel") return;
+  fileMaybeResync();
+}
+
+/** Offer one picked/dropped file: hash it, remember its source, send 0x40. */
+async function fileOfferBrowserFile(file: File): Promise<void> {
+  if (file.size < 1 || BigInt(file.size) > filecodec.MAX_FILE_SIZE_BYTES) {
+    flashMessage(t("file.tooLarge"), "warn");
+    return;
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch {
+    flashMessage(t("file.failed"), "danger");
+    return;
+  }
+  // The wire caps a name at 120 bytes and refuses a NUL: send the same safe
+  // basename the receiver will save under.
+  const safeName = filecodec.sanitizeFilename(file.name);
+  const shaHex = filecodec.sha256Hex(bytes);
+  const source: LocalFileSource = {
+    name: safeName,
+    mime: file.type || "",
+    size: file.size,
+    sha256Hex: shaHex,
+    // The File stays the source (sliced on demand); the hash pass is not kept.
+    bytes: null,
+    file,
+  };
+  fileQueueSource(source);
+  media.sendControlFiles(
+    filecodec.encodeFileOfferSend(
+      ++fileLocalOfferSeq,
+      BigInt(file.size),
+      filecodec.FILE_CHUNK_SIZE,
+      filecodec.hexToBytes(shaHex),
+      safeName,
+      file.type || "",
+    ),
+  );
+}
+
+/** Withdraw one of this page's offers (0x42). The broadcast is the truth that
+ *  follows; the optimistic mark only keeps the card from lagging a click. */
+function withdrawFile(fileId: bigint): void {
+  const offer = fileCatalog.get(fileId.toString());
+  if (!offer || offer.senderId !== fileMe() || offer.status !== "offered") return;
+  if (!media.sendControlFiles(filecodec.encodeFileWithdraw(fileId))) return;
+  offer.status = "withdrawn";
+  offer.withdrawReason = filecodec.WITHDRAW_REASON.withdrawnBySender;
+  renderFileCards();
+}
+
+/** The receiver's pull (0x44). Resolves with the verified digest on success,
+ *  "" on cancel/failure/refusal (the hook's deterministic wait). */
+function downloadFile(fileId: bigint): Promise<string> {
+  const offer = fileCatalog.get(fileId.toString());
+  if (!offer || offer.status !== "offered" || offer.senderId === fileMe()) return Promise.resolve("");
+  if ([...fileTransfers.values()].some((tr) => tr.fileId === fileId && tr.role === "receiver" && tr.status === "active")) {
+    return Promise.resolve("");
+  }
+  // The receiver's concurrency cap is enforced locally too: the SFU refuses
+  // the fourth pull silently, which would only surface as a 15 s watchdog
+  // timeout and a dead-looking card.
+  const activeDownloads = [...fileTransfers.values()].filter(
+    (tr) => tr.role === "receiver" && tr.status === "active",
+  ).length;
+  if (activeDownloads >= filecodec.MAX_CONCURRENT_DOWNLOADS_PER_RECEIVER) {
+    offer.noticeKey = "file.busy";
+    renderFileCards();
+    return Promise.resolve("");
+  }
+  offer.noticeKey = null;
+  for (const [key, transfer] of fileTransfers) {
+    if (transfer.fileId === fileId && transfer.status !== "active") fileTransfers.delete(key);
+  }
+  const transferId = mintFileTransferId();
+  return new Promise<string>((resolve) => {
+    const transfer: FileTransfer = {
+      transferId,
+      role: "receiver",
+      fileId,
+      peerId: offer.senderId,
+      name: offer.name,
+      size: offer.size,
+      sha256Hex: offer.sha256Hex,
+      status: "active",
+      expectedChunk: 0,
+      received: 0,
+      hasher: new filecodec.Sha256(),
+      ackCounter: 0,
+      parts: [],
+      credits: 0,
+      nextChunk: 0,
+      serving: false,
+      retryTimer: null,
+      retries: 0,
+      stallTimer: null,
+      settle: resolve,
+    };
+    fileTransfers.set(transferId.toString(), transfer);
+    // The pull may be refused (busy, unknown offer) or the sender may die:
+    // without progress for 15 s the watchdog aborts and resolves this wait.
+    fileArmStallWatchdog(transfer);
+    const sent = media.sendControlFiles(
+      filecodec.encodeFilePullStart(fileId, transferId, 0n, filecodec.MAX_CREDITS_PER_TRANSFER),
+    );
+    if (!sent) {
+      fileSettleTransfer(transfer, "failed");
+    }
+    renderFileCards();
+  });
+}
+
+/** Cancel a running transfer from either end (0x46). */
+function cancelFileTransfer(transferId: bigint): void {
+  const transfer = fileTransfers.get(transferId.toString());
+  if (!transfer || transfer.status !== "active") return;
+  media.sendControlFiles(
+    filecodec.encodeFileAbort(transferId, 0n, filecodec.FILE_ABORT_REASON.cancelled),
+  );
+  fileSettleTransfer(transfer, "cancelled");
+  renderFileCards();
+}
+
+/** One chunk of a source, sliced on demand so a large picked file is never
+ *  held whole in memory. */
+async function readFileSourceChunk(source: LocalFileSource, index: number): Promise<Uint8Array | null> {
+  const start = index * filecodec.FILE_CHUNK_SIZE;
+  const end = Math.min(start + filecodec.FILE_CHUNK_SIZE, source.size);
+  if (start >= end) return null;
+  if (source.bytes) return source.bytes.subarray(start, end);
+  if (source.file) {
+    try {
+      return new Uint8Array(await source.file.slice(start, end).arrayBuffer());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** How long the backpressure retry chain waits between attempts. */
+const FILE_SEND_RETRY_MS = 150;
+/** Most retries before the transfer is abandoned (about 12 s, under the 15 s
+ *  stall watchdog). */
+const FILE_SEND_RETRY_MAX = 80;
+
+/**
+ * A chunk send was refused (channel not open, or past its backpressure
+ * ceiling). Nothing was written, so the chunk index is unchanged: the retry
+ * chain re-reads and re-sends exactly that chunk, keeping one in-flight
+ * chunk and wire order. Bounded, and cleared by any successful send or by
+ * the transfer settling; when the budget runs out the transfer is aborted
+ * as Backpressure so the peer's wait ends too.
+ */
+function fileScheduleSendRetry(transfer: FileTransfer, source: LocalFileSource): void {
+  if (transfer.status !== "active" || transfer.retryTimer !== null) return;
+  // No credit: the next ack (or the peer) is the only thing that can move it.
+  if (transfer.credits <= 0) {
+    transfer.retries = 0;
+    return;
+  }
+  if (transfer.retries >= FILE_SEND_RETRY_MAX) {
+    media.sendControlFiles(
+      filecodec.encodeFileAbort(transfer.transferId, transfer.peerId, filecodec.FILE_ABORT_REASON.backpressure),
+    );
+    fileSettleTransfer(transfer, "failed");
+    renderFileCards();
+    return;
+  }
+  transfer.retries += 1;
+  transfer.retryTimer = window.setTimeout(() => {
+    transfer.retryTimer = null;
+    if (transfer.status !== "active" || transfer.credits <= 0) return;
+    void serveFileChunks(transfer, source);
+  }, FILE_SEND_RETRY_MS);
+}
+
+/** Serve chunks while credits allow: each chunk spends one, an ack grants
+ *  more, and a send refused by backpressure is retried by a bounded timer
+ *  chain instead of waiting for an ack that may never come. */
+async function serveFileChunks(transfer: FileTransfer, source: LocalFileSource | null): Promise<void> {
+  if (transfer.serving || transfer.role !== "sender" || transfer.status !== "active" || !source) return;
+  transfer.serving = true;
+  try {
+    const totalChunks = filecodec.chunkCount(transfer.size);
+    while (transfer.credits > 0 && transfer.nextChunk < totalChunks && transfer.status === "active") {
+      const index = transfer.nextChunk;
+      const data = await readFileSourceChunk(source, index);
+      if (!data) {
+        media.sendControlFiles(
+          filecodec.encodeFileAbort(transfer.transferId, transfer.peerId, filecodec.FILE_ABORT_REASON.ioError),
+        );
+        fileSettleTransfer(transfer, "failed");
+        return;
+      }
+      // An ack or abort may have landed while the slice was read.
+      if (transfer.credits <= 0 || transfer.status !== "active") return;
+      const isFinal = index + 1 >= totalChunks;
+      const frame = filecodec.encodeFileChunk(transfer.transferId, transfer.peerId, index, isFinal, data);
+      if (!media.sendFiles(frame)) {
+        fileScheduleSendRetry(transfer, source);
+        return;
+      }
+      transfer.credits -= 1;
+      transfer.nextChunk += 1;
+      transfer.retries = 0;
+      if (transfer.retryTimer !== null) {
+        window.clearTimeout(transfer.retryTimer);
+        transfer.retryTimer = null;
+      }
+      fileArmStallWatchdog(transfer);
+    }
+  } finally {
+    transfer.serving = false;
+    renderFileCards();
+  }
+}
+
+function fileSourceFor(transfer: FileTransfer): LocalFileSource | null {
+  return fileCatalog.get(transfer.fileId.toString())?.source ?? null;
+}
+
+function saveFileBlob(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.rel = "noopener";
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** The last chunk landed: verify the digest, save the Blob, tell the sender. */
+function fileFinalizeIncoming(transfer: FileTransfer): void {
+  if (transfer.received !== Number(transfer.size)) {
+    media.sendControlFiles(
+      filecodec.encodeFileAbort(transfer.transferId, 0n, filecodec.FILE_ABORT_REASON.protocolError),
+    );
+    fileSettleTransfer(transfer, "failed");
+    return;
+  }
+  const digest = transfer.hasher?.digestHex() ?? "";
+  if (digest.length !== 64) {
+    media.sendControlFiles(
+      filecodec.encodeFileAbort(transfer.transferId, 0n, filecodec.FILE_ABORT_REASON.protocolError),
+    );
+    fileSettleTransfer(transfer, "failed");
+    return;
+  }
+  const unknown = /^0{64}$/.test(transfer.sha256Hex);
+  if (!unknown && digest !== transfer.sha256Hex) {
+    media.sendControlFiles(
+      filecodec.encodeFileAbort(transfer.transferId, 0n, filecodec.FILE_ABORT_REASON.hashMismatch),
+    );
+    fileSettleTransfer(transfer, "failed");
+    return;
+  }
+  const offer = fileCatalog.get(transfer.fileId.toString());
+  const blob = new Blob(transfer.parts as BlobPart[], { type: offer?.mime || "application/octet-stream" });
+  const safeName = filecodec.sanitizeFilename(offer?.name ?? transfer.name);
+  saveFileBlob(blob, safeName);
+  media.sendControlFiles(
+    filecodec.encodeFileComplete(transfer.transferId, 0n, filecodec.hexToBytes(digest)),
+  );
+  fileClearTimers(transfer);
+  transfer.status = "saved";
+  transfer.hasher = null;
+  transfer.parts = [];
+  const settle = transfer.settle;
+  transfer.settle = null;
+  settle?.(digest);
+}
+
+/* -- inbound ------------------------------------------------------------------ */
+
+/** One file payload off a data channel; the codec already validated it. */
+function onFilesMessage(label: string, data: ArrayBuffer): void {
+  if (label !== "or-rel" && label !== "or-files") return;
+  const decoded = filecodec.decodeFileMessage(label, data);
+  if (!decoded.ok) return;
+  applyFileMsg(decoded.msg);
+}
+
+function applyFileMsg(msg: filecodec.FileMsg): void {
+  switch (msg.type) {
+    case "fileOfferBroadcast": {
+      const key = msg.fileId.toString();
+      const shaHex = filecodec.bytesToHex(msg.sha256);
+      const existing = fileCatalog.get(key);
+      if (existing) {
+        // A resync replay refreshes the metadata but never rewinds the
+        // local status (a withdrawn offer cannot reappear).
+        existing.name = msg.name;
+        existing.size = msg.sizeBytes;
+        existing.mime = msg.mime;
+        existing.sha256Hex = shaHex;
+        existing.dangerous = filecodec.isDangerousExtension(msg.name);
+        existing.source ??= msg.senderId === fileMe() ? fileTakeSource(shaHex) : null;
+      } else {
+        fileCatalog.set(key, {
+          fileId: msg.fileId,
+          senderId: msg.senderId,
+          name: msg.name,
+          size: msg.sizeBytes,
+          mime: msg.mime,
+          sha256Hex: shaHex,
+          dangerous: filecodec.isDangerousExtension(msg.name),
+          status: "offered",
+          withdrawReason: null,
+          source: msg.senderId === fileMe() ? fileTakeSource(shaHex) : null,
+          noticeKey: null,
+        });
+      }
+      renderFileCards();
+      return;
+    }
+    case "fileWithdrawBroadcast": {
+      const offer = fileCatalog.get(msg.fileId.toString());
+      if (offer) {
+        offer.status = "withdrawn";
+        offer.withdrawReason = msg.reason;
+      }
+      for (const transfer of [...fileTransfers.values()]) {
+        if (transfer.fileId !== msg.fileId) continue;
+        fileSettleTransfer(
+          transfer,
+          msg.reason === filecodec.WITHDRAW_REASON.senderLeft ? "failed" : "cancelled",
+        );
+      }
+      renderFileCards();
+      return;
+    }
+    case "filePullStart": {
+      // The sender leg: the SFU forwarded a receiver's pull here.
+      const offer = fileCatalog.get(msg.fileId.toString());
+      if (!offer || offer.status !== "offered" || offer.senderId !== fileMe() || !offer.source) {
+        media.sendControlFiles(
+          filecodec.encodeFileAbort(
+            msg.transferId,
+            msg.peerId,
+            offer ? filecodec.FILE_ABORT_REASON.ioError : filecodec.FILE_ABORT_REASON.offerNotFound,
+          ),
+        );
+        return;
+      }
+      if (fileTransfers.has(msg.transferId.toString())) return;
+      const transfer: FileTransfer = {
+        transferId: msg.transferId,
+        role: "sender",
+        fileId: msg.fileId,
+        peerId: msg.peerId,
+        name: offer.name,
+        size: offer.size,
+        sha256Hex: offer.sha256Hex,
+        status: "active",
+        expectedChunk: 0,
+        received: 0,
+        hasher: null,
+        ackCounter: 0,
+        parts: [],
+        credits: Math.min(msg.initialCredits, filecodec.MAX_CREDITS_PER_TRANSFER),
+        nextChunk: 0,
+        serving: false,
+        retryTimer: null,
+        retries: 0,
+        stallTimer: null,
+        settle: null,
+      };
+      fileTransfers.set(msg.transferId.toString(), transfer);
+      fileArmStallWatchdog(transfer);
+      void serveFileChunks(transfer, offer.source);
+      renderFileCards();
+      return;
+    }
+    case "fileAck": {
+      const transfer = fileTransfers.get(msg.transferId.toString());
+      if (!transfer || transfer.role !== "sender" || transfer.status !== "active") return;
+      transfer.credits = Math.min(
+        filecodec.MAX_CREDITS_PER_TRANSFER,
+        transfer.credits + msg.grantCredits,
+      );
+      // The ack is progress: the peer is alive and the window moved.
+      fileArmStallWatchdog(transfer);
+      void serveFileChunks(transfer, fileSourceFor(transfer));
+      return;
+    }
+    case "fileAbort": {
+      const transfer = fileTransfers.get(msg.transferId.toString());
+      if (!transfer) return;
+      fileSettleTransfer(
+        transfer,
+        msg.reason === filecodec.FILE_ABORT_REASON.cancelled ? "cancelled" : "failed",
+      );
+      renderFileCards();
+      return;
+    }
+    case "fileComplete": {
+      // The sender leg's end: the receiver verified the digest.
+      const transfer = fileTransfers.get(msg.transferId.toString());
+      if (!transfer || transfer.role !== "sender" || transfer.status !== "active") return;
+      fileClearTimers(transfer);
+      transfer.status = "complete";
+      transfer.settle?.("");
+      transfer.settle = null;
+      renderFileCards();
+      return;
+    }
+    case "fileChunk": {
+      // Every chunk frame this page received, accepted or not: the E2E
+      // unicast proof is that a non-receiver observes none at all.
+      fileObservedChunkCount += 1;
+      const transfer = fileTransfers.get(msg.transferId.toString());
+      if (!transfer || transfer.role !== "receiver" || transfer.status !== "active") return;
+      // Only this receiver's own chunks: the SFU relays to the registered
+      // destination, and a mismatched id is a stale frame.
+      if (msg.destPeerId !== fileMe()) return;
+      if (msg.chunkIdx !== transfer.expectedChunk) return;
+      if (transfer.received + msg.data.length > Number(transfer.size)) return;
+      transfer.parts.push(msg.data);
+      transfer.hasher?.update(msg.data);
+      transfer.received += msg.data.length;
+      transfer.expectedChunk += 1;
+      transfer.ackCounter += 1;
+      // An accepted chunk is progress: push the stall deadline out.
+      fileArmStallWatchdog(transfer);
+      if (transfer.ackCounter >= filecodec.ACK_EVERY_CHUNKS) {
+        transfer.ackCounter = 0;
+        media.sendControlFiles(
+          filecodec.encodeFileAck(
+            transfer.transferId,
+            0n,
+            transfer.expectedChunk,
+            filecodec.ACK_GRANT,
+          ),
+        );
+      }
+      if (msg.isFinal) fileFinalizeIncoming(transfer);
+      renderFileCards();
+      return;
+    }
+    default:
+      // Client-to-SFU forms (offer send, withdraw, ...) are never room truth
+      // inbound; the SFU's broadcasts and unicasts are.
+      return;
+  }
+}
+
+/* -- hook surface (window.__or.files, via hook.ts) --------------------------- */
+
+export interface FileOfferHookView {
+  fileId: string;
+  name: string;
+  size: number;
+  senderId: string;
+  status: string;
+  transferId: string | null;
+  progress: number;
+}
+
+/** Coerce the hook's byte input: numbers are bytes; strings are hex pairs
+ *  (`"0a"`) or single characters (their low byte). Null on anything else. */
+function fileHookBytes(input: ArrayLike<number> | Array<string>): Uint8Array | null {
+  const out: number[] = [];
+  const mixed = input as ArrayLike<number | string>;
+  for (let i = 0; i < mixed.length; i++) {
+    const value = mixed[i];
+    if (typeof value === "string") {
+      if (/^[0-9a-fA-F]{2}$/.test(value)) out.push(parseInt(value, 16));
+      else if (value.length === 1) out.push(value.charCodeAt(0) & 0xff);
+      else return null;
+    } else if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 255) {
+      out.push(value);
+    } else {
+      return null;
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+/** Offer in-memory bytes (the E2E driver's sender). Returns the SHA-256 hex,
+ *  or "" when the input is invalid or no channel is open. */
+export function fileOfferFromHook(name: string, bytes: ArrayLike<number> | Array<string>): string {
+  const data = fileHookBytes(bytes);
+  if (!data || data.length < 1 || BigInt(data.length) > filecodec.MAX_FILE_SIZE_BYTES) return "";
+  // Same rule as the picker path: the wire caps a name at 120 bytes and
+  // refuses a NUL, so offer the sanitised basename the receiver will save.
+  const safeName = filecodec.sanitizeFilename(name);
+  const shaHex = filecodec.sha256Hex(data);
+  fileQueueSource({
+    name: safeName,
+    mime: "",
+    size: data.length,
+    sha256Hex: shaHex,
+    bytes: data,
+    file: null,
+  });
+  const sent = media.sendControlFiles(
+    filecodec.encodeFileOfferSend(
+      ++fileLocalOfferSeq,
+      BigInt(data.length),
+      filecodec.FILE_CHUNK_SIZE,
+      filecodec.hexToBytes(shaHex),
+      safeName,
+      "",
+    ),
+  );
+  return sent ? shaHex : "";
+}
+
+export const fileListOffers = (): FileOfferHookView[] =>
+  [...fileCatalog.values()]
+    .sort((a, b) => (a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0))
+    .map((offer) => {
+      const transfer = fileTransferForOffer(offer.fileId);
+      let status: string = offer.status;
+      if (offer.status === "offered" && transfer) {
+        if (transfer.status === "active") {
+          status = transfer.role === "receiver" ? "downloading" : "sending";
+        } else {
+          status = transfer.status;
+        }
+      }
+      return {
+        fileId: offer.fileId.toString(),
+        name: offer.name,
+        size: Number(offer.size),
+        senderId: offer.senderId.toString(),
+        status,
+        transferId: transfer ? transfer.transferId.toString() : null,
+        progress: transfer ? fileTransferProgress(transfer) : 0,
+      };
+    });
+
+/** Start a download; the promise resolves with the verified digest, or ""
+ *  when the transfer is cancelled or fails. */
+export const fileDownload = (fileId: string): Promise<string> => {
+  try {
+    return downloadFile(BigInt(fileId));
+  } catch {
+    return Promise.resolve("");
+  }
+};
+
+export const fileCancel = (transferId: string): void => {
+  try {
+    cancelFileTransfer(BigInt(transferId));
+  } catch {
+    /* malformed id: nothing to cancel */
+  }
+};
+
+export const fileChunkCount = (fileId: string): number => {
+  const offer = fileCatalog.get(fileId);
+  return offer ? filecodec.chunkCount(offer.size) : 0;
+};
+
+export const fileObservedChunks = (): number => fileObservedChunkCount;
+
+export const fileSha256Hex = (bytes: ArrayLike<number>): string => filecodec.sha256Hex(bytes);

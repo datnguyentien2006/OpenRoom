@@ -12,6 +12,9 @@
 //! - [`screens`] — welcome, share, pre-join, meeting; pure functions of the model.
 //! - [`net`] — the signalling worker thread and the channel it answers on.
 //! - [`media`] — the meeting's media thread: subscribe, decode, mix, publish.
+//! - [`files_worker`] — the file-transfer worker thread: hash an offer, serve
+//!   its chunks, and write a download's `.part` to disk before renaming it in.
+//! - [`file_dialog_win`] — the native Attach-file picker and Show-in-folder.
 //! - [`camera`] — the meeting's camera: one supervisor on its own thread, with
 //!   release-on-off and a bounded shutdown, and the source policy around it.
 //! - [`signal`] — the abrupt-exit paths (Ctrl-C, window close) that must still
@@ -39,6 +42,8 @@ mod app;
 mod camera;
 #[cfg(test)]
 mod e2e;
+mod file_dialog_win;
+mod files_worker;
 mod gpu;
 mod grid;
 mod i18n;

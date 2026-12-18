@@ -23,6 +23,10 @@ use openroom_proto::canvas::{
 use openroom_proto::datachannel::{
     DataChannelKind, DataChannelMsg, ReactionKind, encode_reaction_send, sender_id_for_participant,
 };
+use openroom_proto::files::{
+    FILE_CHUNK_SIZE, FileAbortReason, FileMsg, WithdrawReason, decode as decode_file,
+    encode_file_chunk, encode_file_complete, encode_file_offer_send, encode_file_pull_start,
+};
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::format::Codec;
 use str0m::media::{
@@ -3997,4 +4001,970 @@ async fn annotation_laser_relay_counted() {
         handle.stats().canvas_laser_relayed
     );
     assert!(peers.iter().all(|p| p.connected));
+}
+
+// ---------------------------------------------------------------------------
+// File-transfer tests: the SFU's file catalog and chunk relay, driven over the
+// same real loopback peers as the whiteboard tests above. Control messages
+// (offer / pull / abort / complete) ride `or-rel`, chunk data rides
+// `or-files`, and every peer is a publisher leg -- the only leg the SFU writes
+// data to.
+// ---------------------------------------------------------------------------
+
+/// Every file payload this peer received on `label`, decoded with that
+/// channel's kind (chunks are legal only on `or-files`, the rest only on
+/// `or-rel`). A payload that does not decode is not a file message the SFU
+/// relayed, so it does not count here.
+fn file_msgs(peer: &Peer, label: &str) -> Vec<FileMsg> {
+    let kind = if label == "or-files" {
+        DataChannelKind::Files
+    } else {
+        DataChannelKind::Reliable
+    };
+    peer.received_dcs
+        .iter()
+        .filter(|(l, _)| l == label)
+        .filter_map(|(_, data)| decode_file(kind, data).ok())
+        .collect()
+}
+
+/// The SFU's offer broadcasts this peer received on `or-rel`.
+fn offer_broadcasts(peer: &Peer) -> Vec<FileMsg> {
+    file_msgs(peer, "or-rel")
+        .into_iter()
+        .filter(|m| matches!(m, FileMsg::FileOfferBroadcast { .. }))
+        .collect()
+}
+
+/// The first offer broadcast this peer holds, as `(file_id, sender_id)`.
+fn first_offer(peer: &Peer) -> Option<(u64, u64)> {
+    offer_broadcasts(peer).into_iter().find_map(|m| match m {
+        FileMsg::FileOfferBroadcast {
+            file_id, sender_id, ..
+        } => Some((file_id, sender_id)),
+        _ => None,
+    })
+}
+
+/// The file chunks this peer received on `or-files`, as
+/// `(chunk_idx, is_final, data)` in arrival order.
+fn chunks_received(peer: &Peer) -> Vec<(u32, bool, Vec<u8>)> {
+    file_msgs(peer, "or-files")
+        .into_iter()
+        .filter_map(|m| match m {
+            FileMsg::FileChunk {
+                chunk_idx,
+                is_final,
+                data,
+                ..
+            } => Some((chunk_idx, is_final, data)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Inventory of a peer's raw `or-files` traffic for failure messages:
+/// `(payload_len, decodes_as_chunk)` per payload. A relayed frame the peer
+/// could not decode shows up as a length with `false`, which is told apart
+/// from no traffic at all (empty) -- the difference between an SFU that drops
+/// a chunk and one that relays bytes the client cannot parse.
+fn files_inventory(peer: &Peer) -> Vec<(usize, bool)> {
+    peer.received_dcs
+        .iter()
+        .filter(|(label, _)| label == "or-files")
+        .map(|(_, data)| {
+            (
+                data.len(),
+                matches!(
+                    decode_file(DataChannelKind::Files, data),
+                    Ok(FileMsg::FileChunk { .. })
+                ),
+            )
+        })
+        .collect()
+}
+
+/// A deterministic `len`-byte payload (an LCG), so a run is repeatable and
+/// neighbouring chunks carry distinct data.
+fn ft_payload(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed;
+    while out.len() < len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// SHA-256 of `data` (FIPS 180-4). Local to the test file: `openroom-media`
+/// has no hash dependency, and the file protocol treats the digest as opaque
+/// bytes, so the end-to-end test is the only place a real one is computed. It
+/// is pinned to the published `"abc"` vector inside that test before its
+/// verdict is trusted.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = (*slot).wrapping_add(value);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Lowercase hex of a 32-byte digest, for pinning [`sha256`] to a published
+/// vector.
+fn hex32(bytes: [u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// End-to-end unicast: three peers in one room, A offers a 1 MiB file, B pulls
+/// it, and A streams all 32 chunks back. Only B receives file data -- C's
+/// `or-files` channel stays empty even though C is seated and saw the offer,
+/// proving the relay is targeted, not fanned out. The pull the sender sees is
+/// stamped with B's authenticated id (not the payload's `peer_id: 0`), the
+/// reassembled bytes equal the payload and hash to the offered digest, and B's
+/// completion comes back to A stamped with B's id. The SFU's file counters
+/// account for the whole run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_transfer_unicast_isolation_and_sha256_end_to_end() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "ft-unicast-room";
+    let rel_files = [DataChannelKind::Reliable, DataChannelKind::Files];
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "fa", ROOM, &rel_files).await,
+        connect_dc_retrying(&handle, "fb", ROOM, &rel_files).await,
+        connect_dc_retrying(&handle, "fc", ROOM, &rel_files).await,
+    ];
+    wait_dc_open(&mut peers, &["or-rel", "or-files"], Duration::from_secs(20));
+    let a_id = sender_id_for_participant("fa");
+    let b_id = sender_id_for_participant("fb");
+
+    // The digest helper is local, so pin it to the published FIPS 180-4
+    // vector before trusting its verdict below: a wrong helper must fail here
+    // instead of quietly agreeing with itself.
+    assert_eq!(
+        hex32(sha256(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "the local SHA-256 does not match the FIPS 180-4 vector for \"abc\""
+    );
+
+    // A 1 MiB payload: exactly 32 chunks of FILE_CHUNK_SIZE.
+    let payload = ft_payload(1024 * 1024, 0x5eed);
+    let digest = sha256(&payload);
+    let chunk = FILE_CHUNK_SIZE as usize;
+    let total = payload.len().div_ceil(chunk);
+    assert_eq!(total, 32);
+
+    assert!(
+        peers[0].send_dc(
+            "or-rel",
+            &encode_file_offer_send(
+                1,
+                payload.len() as u64,
+                FILE_CHUNK_SIZE,
+                digest,
+                "t.bin",
+                "application/octet-stream",
+            )
+        ),
+        "A could not write the offer"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter().all(|p| !offer_broadcasts(p).is_empty())
+        }),
+        "every peer in the room must decode the offer broadcast"
+    );
+
+    // The SFU minted the id and stamped A's authenticated sender id; every
+    // peer saw the same broadcast.
+    let (file_id, sender_id) = first_offer(&peers[0]).expect("A's own offer broadcast");
+    assert_eq!(sender_id, a_id);
+    assert_ne!(file_id, 0, "the SFU minted the reserved no-file id");
+    for p in &peers[1..] {
+        assert_eq!(
+            first_offer(p),
+            Some((file_id, a_id)),
+            "{} decoded a different offer broadcast",
+            p.label
+        );
+    }
+
+    // B pulls. The payload names peer_id 0 (a client that trusts nothing);
+    // the SFU stamps the authenticated id of the puller.
+    assert!(
+        peers[1].send_dc("or-rel", &encode_file_pull_start(file_id, 7, 0, 8)),
+        "B could not write the pull"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            file_msgs(&ps[0], "or-rel").iter().any(|m| matches!(
+                m,
+                FileMsg::FilePullStart { file_id: f, transfer_id: 7, peer_id, initial_credits: 8 }
+                    if *f == file_id && *peer_id == b_id
+            ))
+        }),
+        "A never received B's pull stamped with B's id: {:?}",
+        file_msgs(&peers[0], "or-rel")
+    );
+
+    // A streams every chunk back on or-files. One in flight at a time keeps
+    // the receiver's channel under its high-water mark, so no chunk is lost
+    // to backpressure.
+    for idx in 0..total {
+        let start = idx * chunk;
+        let end = (start + chunk).min(payload.len());
+        assert!(
+            peers[0].send_dc(
+                "or-files",
+                &encode_file_chunk(7, b_id, idx as u32, idx + 1 == total, &payload[start..end])
+            ),
+            "A could not write chunk {idx}"
+        );
+        assert!(
+            pump_until(&mut peers, Duration::from_secs(10), |ps| {
+                chunks_received(&ps[1]).len() > idx
+            }),
+            "B received {} of {} chunks; raw or-files at B: {:?}; \
+             SFU ft_chunks_relayed={} ft_bytes_relayed={} ft_unauthorized_chunks_dropped={}",
+            chunks_received(&peers[1]).len(),
+            idx + 1,
+            files_inventory(&peers[1]),
+            handle.stats().ft_chunks_relayed,
+            handle.stats().ft_bytes_relayed,
+            handle.stats().ft_unauthorized_chunks_dropped
+        );
+    }
+
+    // Unicast isolation: C is in the room and saw the offer, but not one
+    // file-channel payload may reach it.
+    assert!(
+        peers[2]
+            .received_dcs
+            .iter()
+            .all(|(label, _)| label != "or-files"),
+        "C received file-channel payloads it was never a destination of"
+    );
+
+    // Reassemble and verify against the offered bytes and digest.
+    let mut got = chunks_received(&peers[1]);
+    got.sort_by_key(|(idx, _, _)| *idx);
+    assert_eq!(got.len(), total, "B received {} chunks", got.len());
+    for (i, (idx, is_final, data)) in got.iter().enumerate() {
+        assert_eq!(*idx, i as u32, "chunk {i} arrived out of order");
+        assert_eq!(*is_final, i + 1 == total, "wrong final flag on chunk {i}");
+        assert_eq!(
+            data.as_slice(),
+            &payload[i * chunk..(i + 1) * chunk],
+            "chunk {i} data differs from the payload"
+        );
+    }
+    let assembled: Vec<u8> = got
+        .iter()
+        .flat_map(|(_, _, data)| data.iter().copied())
+        .collect();
+    assert_eq!(
+        assembled, payload,
+        "reassembled bytes differ from what was offered"
+    );
+    assert_eq!(
+        sha256(&assembled),
+        digest,
+        "reassembled bytes do not hash to the offered digest"
+    );
+
+    // B completes: the SFU forwards it to A stamped with B's authoritative id.
+    assert!(
+        peers[1].send_dc("or-rel", &encode_file_complete(7, 0, digest)),
+        "B could not write the completion"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            file_msgs(&ps[0], "or-rel").iter().any(|m| {
+                matches!(
+                    m,
+                    FileMsg::FileComplete { transfer_id: 7, peer_id, verified_sha256 }
+                        if *peer_id == b_id && *verified_sha256 == digest
+                )
+            })
+        }),
+        "A never received B's completion stamped with B's id: {:?}",
+        file_msgs(&peers[0], "or-rel")
+    );
+
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.ft_offers >= 1
+                && s.ft_pulls >= 1
+                && s.ft_chunks_relayed >= total as u64
+                && s.ft_bytes_relayed >= payload.len() as u64
+        }),
+        "file counters missed the run: offers={} pulls={} chunks={} bytes={}",
+        handle.stats().ft_offers,
+        handle.stats().ft_pulls,
+        handle.stats().ft_chunks_relayed,
+        handle.stats().ft_bytes_relayed
+    );
+    assert!(
+        peers.iter().all(|p| p.connected),
+        "a file op took a session down"
+    );
+}
+
+/// Late join plus sender departure. A offers a file; D joins afterwards and the
+/// join drain replays the outstanding offer to it (the catalog, not the live
+/// broadcast, is what a late joiner syncs from). B pulls and receives some
+/// chunks; then A leaves the room for good (`drop_label`, the room-level
+/// departure -- `drop_role` deliberately keeps file state for a transport
+/// reconnect), which withdraws the offer as `SenderLeft` to the room and
+/// aborts B's running transfer with a `SenderLeft` abort stamped with A's id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_transfer_late_joiner_catalog_and_sender_leave_withdraw() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "ft-leave-room";
+    let rel_files = [DataChannelKind::Reliable, DataChannelKind::Files];
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "la", ROOM, &rel_files).await,
+        connect_dc_retrying(&handle, "lb", ROOM, &rel_files).await,
+    ];
+    wait_dc_open(&mut peers, &["or-rel", "or-files"], Duration::from_secs(20));
+    let a_id = sender_id_for_participant("la");
+    let b_id = sender_id_for_participant("lb");
+
+    let payload = ft_payload(256 * 1024, 0xbeef);
+    let digest = sha256(&payload);
+    let chunk = FILE_CHUNK_SIZE as usize;
+
+    assert!(
+        peers[0].send_dc(
+            "or-rel",
+            &encode_file_offer_send(
+                1,
+                payload.len() as u64,
+                FILE_CHUNK_SIZE,
+                digest,
+                "late.bin",
+                "application/octet-stream",
+            )
+        ),
+        "A could not write the offer"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter().all(|p| !offer_broadcasts(p).is_empty())
+        }),
+        "the seated peers never decoded the offer broadcast"
+    );
+    let (file_id, _) = first_offer(&peers[0]).expect("the offer broadcast");
+
+    // D joins after the offer exists. Opening its reliable channel is the
+    // join trigger: the SFU replays every outstanding offer on it.
+    peers.push(connect_dc_retrying(&handle, "ld", ROOM, &rel_files).await);
+    wait_dc_open(
+        &mut peers[2..],
+        &["or-rel", "or-files"],
+        Duration::from_secs(20),
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            first_offer(&ps[2]) == Some((file_id, a_id))
+        }),
+        "the late joiner never received the outstanding offer: {:?}",
+        file_msgs(&peers[2], "or-rel")
+    );
+
+    // B starts a download and receives the first few chunks.
+    assert!(
+        peers[1].send_dc("or-rel", &encode_file_pull_start(file_id, 7, 0, 4)),
+        "B could not write the pull"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            file_msgs(&ps[0], "or-rel").iter().any(|m| {
+                matches!(
+                    m,
+                    FileMsg::FilePullStart { file_id: f, transfer_id: 7, peer_id, .. }
+                        if *f == file_id && *peer_id == b_id
+                )
+            })
+        }),
+        "A never received B's pull: {:?}",
+        file_msgs(&peers[0], "or-rel")
+    );
+    for idx in 0..4usize {
+        let start = idx * chunk;
+        assert!(
+            peers[0].send_dc(
+                "or-files",
+                &encode_file_chunk(7, b_id, idx as u32, false, &payload[start..start + chunk])
+            ),
+            "A could not write chunk {idx}"
+        );
+        assert!(
+            pump_until(&mut peers, Duration::from_secs(10), |ps| {
+                chunks_received(&ps[1]).len() > idx
+            }),
+            "B received {} of {} chunks; raw or-files at B: {:?}; \
+             SFU ft_chunks_relayed={} ft_bytes_relayed={} ft_unauthorized_chunks_dropped={}",
+            chunks_received(&peers[1]).len(),
+            idx + 1,
+            files_inventory(&peers[1]),
+            handle.stats().ft_chunks_relayed,
+            handle.stats().ft_bytes_relayed,
+            handle.stats().ft_unauthorized_chunks_dropped
+        );
+    }
+
+    // A leaves the room for good: the SFU settles its file state immediately.
+    handle.drop_label("la");
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            let b = file_msgs(&ps[1], "or-rel");
+            let aborted = b.iter().any(|m| matches!(
+                m,
+                FileMsg::FileAbort { transfer_id: 7, peer_id, reason: FileAbortReason::SenderLeft }
+                    if *peer_id == a_id
+            ));
+            let withdrawn = b.iter().any(|m| matches!(
+                m,
+                FileMsg::FileWithdrawBroadcast { file_id: f, sender_id, reason: WithdrawReason::SenderLeft }
+                    if *f == file_id && *sender_id == a_id
+            ));
+            aborted && withdrawn
+        }),
+        "B missed the abort/withdraw after A left: {:?}",
+        file_msgs(&peers[1], "or-rel")
+    );
+    // The withdrawal is room-wide: the late joiner hears it too.
+    assert!(
+        file_msgs(&peers[2], "or-rel").iter().any(|m| matches!(
+            m,
+            FileMsg::FileWithdrawBroadcast { file_id: f, sender_id, reason: WithdrawReason::SenderLeft }
+                if *f == file_id && *sender_id == a_id
+        )),
+        "the late joiner missed the room-wide withdrawal: {:?}",
+        file_msgs(&peers[2], "or-rel")
+    );
+}
+
+/// The concurrency caps and the chunk triple. A offers one file; B, C and D
+/// each pull it (the sender's 3-upload cap is now full); E's fourth pull is
+/// refused as `Busy` before registration, so A never receives a fourth pull and
+/// E receives nothing back (the refusal is counted on the SFU's cap counter).
+/// Then C sends a chunk naming B's transfer and B as destination -- but C is
+/// the authenticated sender, so the catalog's `(sender, dest, transfer)` triple
+/// refuses it: B receives nothing and the SFU counts the drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_transfer_concurrent_slot_cap_and_unauthorized_chunk_dropped() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "ft-cap-room";
+
+    // Five seats connected one at a time with the seated peers kept pumped:
+    // the handshake retry helper's job, and the ICE consent of the first
+    // seat must survive the four connects after it.
+    let mut peers = connect_storm_seats(
+        &handle,
+        "cap",
+        ROOM,
+        5,
+        &[DataChannelKind::Reliable, DataChannelKind::Files],
+    )
+    .await;
+    wait_dc_open(&mut peers, &["or-rel", "or-files"], Duration::from_secs(30));
+    let b_id = sender_id_for_participant("cap1");
+
+    let payload = ft_payload(64 * 1024, 0xcafe);
+    let digest = sha256(&payload);
+
+    assert!(
+        peers[0].send_dc(
+            "or-rel",
+            &encode_file_offer_send(
+                1,
+                payload.len() as u64,
+                FILE_CHUNK_SIZE,
+                digest,
+                "cap.bin",
+                "",
+            )
+        ),
+        "A could not write the offer"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter().all(|p| !offer_broadcasts(p).is_empty())
+        }),
+        "the offer broadcast never reached every peer"
+    );
+    let (file_id, _) = first_offer(&peers[0]).expect("the offer broadcast");
+
+    // Three downloads, each with its own receiver-chosen transfer id.
+    for (i, transfer_id) in [(1usize, 7u64), (2, 8), (3, 9)] {
+        assert!(
+            peers[i].send_dc(
+                "or-rel",
+                &encode_file_pull_start(file_id, transfer_id, 0, 2)
+            ),
+            "peer {i} could not write its pull"
+        );
+    }
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            file_msgs(&ps[0], "or-rel")
+                .iter()
+                .filter(|m| matches!(m, FileMsg::FilePullStart { .. }))
+                .count()
+                == 3
+        }),
+        "A did not receive all three pulls: {:?}",
+        file_msgs(&peers[0], "or-rel")
+    );
+
+    // E's fourth pull hits the sender's 3-upload cap: refused as Busy before
+    // registration, so no frame reaches A and E gets nothing back.
+    assert!(
+        peers[4].send_dc("or-rel", &encode_file_pull_start(file_id, 10, 0, 2)),
+        "E could not write its pull"
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.wb_rejected_cap >= 1
+        }),
+        "the Busy refusal was not counted: wb_rejected_cap={}",
+        handle.stats().wb_rejected_cap
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(300));
+    assert_eq!(
+        file_msgs(&peers[0], "or-rel")
+            .iter()
+            .filter(|m| matches!(m, FileMsg::FilePullStart { .. }))
+            .count(),
+        3,
+        "the over-cap pull was registered and forwarded"
+    );
+    assert!(
+        file_msgs(&peers[4], "or-rel")
+            .iter()
+            .all(|m| !matches!(m, FileMsg::FileAbort { .. } | FileMsg::FilePullStart { .. })),
+        "the refused puller received a file frame: {:?}",
+        file_msgs(&peers[4], "or-rel")
+    );
+
+    // C names B's transfer (7) and B as the destination, but C is the
+    // authenticated sender: the triple check refuses it, nothing is relayed
+    // to B, and the drop is counted.
+    let b_chunks = chunks_received(&peers[1]).len();
+    assert!(
+        peers[2].send_dc(
+            "or-files",
+            &encode_file_chunk(7, b_id, 0, false, &payload[..1024])
+        ),
+        "C could not write the spoofed chunk"
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.ft_unauthorized_chunks_dropped >= 1
+        }),
+        "the unauthorized chunk was not counted: ft_unauthorized_chunks_dropped={}",
+        handle.stats().ft_unauthorized_chunks_dropped
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(300));
+    assert_eq!(
+        chunks_received(&peers[1]).len(),
+        b_chunks,
+        "B received a chunk C injected into its transfer"
+    );
+
+    // Positive control: the registered sender's next chunk still relays.
+    assert!(
+        peers[0].send_dc(
+            "or-files",
+            &encode_file_chunk(7, b_id, 0, false, &payload[..FILE_CHUNK_SIZE as usize])
+        ),
+        "A could not write its chunk"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            chunks_received(&ps[1]).len() == b_chunks + 1
+        }),
+        "the legitimate chunk after the drop was not relayed; raw or-files at B: {:?}; \
+         SFU ft_chunks_relayed={} ft_unauthorized_chunks_dropped={}",
+        files_inventory(&peers[1]),
+        handle.stats().ft_chunks_relayed,
+        handle.stats().ft_unauthorized_chunks_dropped
+    );
+}
+
+/// No head-of-line blocking. While A streams a 2 MiB file to B on `or-files`
+/// (chunks in batches, pumped across many iterations), reaction, laser and
+/// object-commit traffic on `or-rel`/`or-rt` keeps arriving at B well before
+/// the file completes: the channels are separate SCTP streams, so bulk data
+/// cannot stall the interactive planes. The transfer also finishes intact --
+/// every chunk, the exact bytes -- with no backpressure abort and no session
+/// lost.
+///
+/// "Time went backwards" is a server-side str0m clock property that a
+/// client-side test cannot observe, and the SFU stats expose no such counter,
+/// so it is not asserted here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_transfer_zero_hol_blocking_with_reactions_and_canvas() {
+    let _serial = serial().await;
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "ft-hol-room";
+    let all = [
+        DataChannelKind::Realtime,
+        DataChannelKind::Reliable,
+        DataChannelKind::Files,
+    ];
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "ha", ROOM, &all).await,
+        connect_dc_retrying(&handle, "hb", ROOM, &all).await,
+    ];
+    wait_dc_open(
+        &mut peers,
+        &["or-rt", "or-rel", "or-files"],
+        Duration::from_secs(20),
+    );
+    let a_id = sender_id_for_participant("ha");
+    let b_id = sender_id_for_participant("hb");
+
+    // A board must exist for laser and commit ops to be accepted.
+    assert!(
+        peers[0].send_dc("or-rel", &encode_board_control(BoardAction::Open)),
+        "A could not open the board"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            canvas_msgs(&ps[1], "or-rel")
+                .iter()
+                .any(|m| matches!(m, CanvasMsg::BoardStateBroadcast { open: true, .. }))
+        }),
+        "the board never opened"
+    );
+
+    let payload = ft_payload(2 * 1024 * 1024, 0xd00d);
+    let digest = sha256(&payload);
+    let chunk = FILE_CHUNK_SIZE as usize;
+    let total = payload.len().div_ceil(chunk);
+    assert_eq!(total, 64);
+
+    assert!(
+        peers[0].send_dc(
+            "or-rel",
+            &encode_file_offer_send(
+                1,
+                payload.len() as u64,
+                FILE_CHUNK_SIZE,
+                digest,
+                "stream.bin",
+                "application/octet-stream",
+            )
+        ),
+        "A could not write the offer"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            ps.iter().all(|p| !offer_broadcasts(p).is_empty())
+        }),
+        "the offer broadcast never reached both peers"
+    );
+    let (file_id, _) = first_offer(&peers[0]).expect("the offer broadcast");
+
+    assert!(
+        peers[1].send_dc("or-rel", &encode_file_pull_start(file_id, 7, 0, 8)),
+        "B could not write the pull"
+    );
+    assert!(
+        pump_until(&mut peers, Duration::from_secs(10), |ps| {
+            file_msgs(&ps[0], "or-rel")
+                .iter()
+                .any(|m| matches!(m, FileMsg::FilePullStart { transfer_id: 7, .. }))
+        }),
+        "A never received B's pull"
+    );
+
+    // The chunk count at which each interactive message first reached B.
+    // The file stream is still in flight at each of those points (a message is
+    // only sent in the middle of the loop, and the checks run before the next
+    // batch), so each `Some(n)` with n < total is the no-HOL-blocking proof.
+    let mut first_seen: [Option<usize>; 3] = [None; 3];
+    let mut next_chunk = 0usize;
+    let mut commit_seq = 0u32;
+    while next_chunk < total {
+        for _ in 0..4 {
+            if next_chunk >= total {
+                break;
+            }
+            let start = next_chunk * chunk;
+            assert!(
+                peers[0].send_dc(
+                    "or-files",
+                    &encode_file_chunk(
+                        7,
+                        b_id,
+                        next_chunk as u32,
+                        next_chunk + 1 == total,
+                        &payload[start..start + chunk]
+                    )
+                ),
+                "A could not write chunk {next_chunk}"
+            );
+            for p in peers.iter_mut() {
+                let _ = p.pump();
+            }
+            next_chunk += 1;
+        }
+        if next_chunk == 8 || next_chunk == 24 || next_chunk == 44 {
+            assert!(
+                peers[0].send_dc("or-rel", &encode_reaction_send(ReactionKind::Heart)),
+                "A could not write the reaction"
+            );
+            assert!(
+                peers[0].send_dc(
+                    "or-rt",
+                    &encode_laser_move(wb_scope(0), (next_chunk * 7) as u16, 5678)
+                ),
+                "A could not write the laser"
+            );
+            commit_seq += 1;
+            assert!(
+                peers[0].send_dc(
+                    "or-rel",
+                    &encode_object_commit(wb_scope(0), commit_seq, &wb_rect(10))
+                ),
+                "A could not write the commit"
+            );
+        }
+        // Drain until B holds every chunk sent so far.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while chunks_received(&peers[1]).len() < next_chunk && Instant::now() < deadline {
+            for p in peers.iter_mut() {
+                let _ = p.pump();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let have = chunks_received(&peers[1]).len();
+        assert!(
+            have >= next_chunk,
+            "B received {have} of {next_chunk} chunks sent; raw or-files at B: {:?}; \
+             SFU ft_chunks_relayed={} ft_aborts_backpressure={}",
+            files_inventory(&peers[1]),
+            handle.stats().ft_chunks_relayed,
+            handle.stats().ft_aborts_backpressure
+        );
+
+        let reactions = peers[1].dc_broadcasts();
+        if first_seen[0].is_none()
+            && reactions
+                .iter()
+                .any(|m| matches!(m, DataChannelMsg::ReactionBroadcast { sender_id, .. } if *sender_id == a_id))
+        {
+            first_seen[0] = Some(have);
+        }
+        if first_seen[1].is_none()
+            && laser_broadcasts(&peers[1])
+                .iter()
+                .any(|(scope, sender, ..)| *scope == wb_scope(0) && *sender == a_id)
+        {
+            first_seen[1] = Some(have);
+        }
+        if first_seen[2].is_none()
+            && canvas_msgs(&peers[1], "or-rel").iter().any(
+                |m| matches!(m, CanvasMsg::ObjectCommitBroadcast { author, .. } if *author == a_id),
+            )
+        {
+            first_seen[2] = Some(have);
+        }
+    }
+
+    for (i, name) in ["reaction", "laser", "object commit"].iter().enumerate() {
+        match first_seen[i] {
+            Some(at) => assert!(
+                at < total,
+                "{name} arrived only after all {total} chunks ({at})"
+            ),
+            None => panic!("{name} never reached B during the transfer"),
+        }
+    }
+
+    // Every chunk arrived and reassembles to the offered bytes.
+    let mut got = chunks_received(&peers[1]);
+    got.sort_by_key(|(idx, _, _)| *idx);
+    assert_eq!(
+        got.len(),
+        total,
+        "B received {} of {total} chunks",
+        got.len()
+    );
+    let assembled: Vec<u8> = got
+        .iter()
+        .flat_map(|(_, _, data)| data.iter().copied())
+        .collect();
+    assert_eq!(
+        assembled, payload,
+        "the streamed file reassembled differently"
+    );
+    assert_eq!(sha256(&assembled), digest);
+
+    // No backpressure abort: the receiver kept draining, so nothing was
+    // dropped or aborted on the way.
+    assert!(
+        file_msgs(&peers[1], "or-rel")
+            .iter()
+            .all(|m| !matches!(m, FileMsg::FileAbort { .. })),
+        "B received an abort during the stream: {:?}",
+        file_msgs(&peers[1], "or-rel")
+    );
+    assert!(
+        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+            s.ft_chunks_relayed >= total as u64
+        }),
+        "the file counters missed the stream: chunks={}",
+        handle.stats().ft_chunks_relayed
+    );
+    let stats = handle.stats();
+    assert_eq!(
+        stats.ft_aborts_backpressure, 0,
+        "the stream was aborted for backpressure"
+    );
+    assert_eq!(
+        stats.dc_files_dropped_backpressure, 0,
+        "a file chunk was dropped for backpressure"
+    );
+    assert!(
+        peers.iter().all(|p| p.connected),
+        "the stream took a session down"
+    );
 }

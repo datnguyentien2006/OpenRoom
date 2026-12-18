@@ -51,6 +51,7 @@ use openroom_proto::canvas::{
     MAX_SNAPSHOT_CHUNKS, MAX_WHITEBOARD_PAGES, ObjectId, RESYNC_DOMAIN_SCREEN_ANNOTATION,
     encode_board_state_broadcast, encode_object_commit_broadcast,
 };
+use openroom_proto::files::RESYNC_DOMAIN_FILES;
 
 /// Why a whiteboard op was refused. The SFU maps each variant to a DEBUG
 /// line and a counter; none of them disconnects the peer.
@@ -507,8 +508,9 @@ fn whiteboard_page(scope: CanvasScope) -> Result<u8, WbReject> {
 ///
 /// Rates are the brief's: realtime (laser move, stroke delta) 60/s burst 15;
 /// reliable (commit, erase, clear, board control) 20/s burst 10; resync
-/// 1 per 2 s burst 1 per domain (whiteboard and screen annotation have a
-/// bucket each, so re-requesting both streams is not self-defeating).
+/// 1 per 2 s burst 1 per domain (whiteboard, screen annotation and file
+/// offers have a bucket each, so re-requesting one stream never spends
+/// another's token).
 /// Refusal spends nothing (hammering digs no deeper
 /// hole), and a backwards `now` earns nothing and moves nothing, the same
 /// monotonic discipline as `ReactionRateLimiter`.
@@ -523,6 +525,9 @@ pub struct WbPeerLimiters {
     /// fail re-requests both, and one shared token would silently drop the
     /// second.
     resync_ann: TokenBucket,
+    /// Resync requests for the file-offer list (domain 3): a re-request of
+    /// the room's offers must not spend the canvas streams' tokens either.
+    resync_files: TokenBucket,
     /// Late-joiner snapshots, charged apart from explicit resyncs so a
     /// join's automatic snapshot never spends the client's one resync
     /// token (and a join loop still cannot amplify snapshot work).
@@ -551,6 +556,7 @@ impl WbPeerLimiters {
             // 1 token per 2 s (500 milli-tokens/s), burst 1, per domain.
             resync_wb: TokenBucket::new(1, 500),
             resync_ann: TokenBucket::new(1, 500),
+            resync_files: TokenBucket::new(1, 500),
             snapshot: TokenBucket::new(1, 500),
             laser_seq: 0,
             laser_logged_ms: 0,
@@ -568,14 +574,15 @@ impl WbPeerLimiters {
     }
 
     /// Snapshot resync requests for `domain` at `now`: one per 2 s, per
-    /// domain. The whiteboard and the screen-annotation stream are separate
-    /// snapshots a client may need independently (a failed stream is
-    /// re-requested per domain), so a shared token would silently drop the
-    /// second request.
+    /// domain. The whiteboard, the screen-annotation stream and the file
+    /// offers are separate snapshots a client may need independently (a
+    /// failed stream is re-requested per domain), so a shared token would
+    /// silently drop the second request.
     pub fn allow_resync(&mut self, domain: u8, now: Instant) -> bool {
         match domain {
             RESYNC_DOMAIN_SCREEN_ANNOTATION => self.resync_ann.allow(now),
-            // Decode accepts only the two domains; anything else is charged
+            RESYNC_DOMAIN_FILES => self.resync_files.allow(now),
+            // Decode accepts only the three domains; anything else is charged
             // to the whiteboard bucket so the signature stays total.
             _ => self.resync_wb.allow(now),
         }
@@ -1007,6 +1014,27 @@ mod tests {
         assert!(l2.allow_resync(RESYNC_DOMAIN_SCREEN_ANNOTATION, t0));
         assert!(!l2.allow_resync(RESYNC_DOMAIN_SCREEN_ANNOTATION, t0));
         assert!(l2.allow_resync(RESYNC_DOMAIN_WHITEBOARD, t0));
+    }
+
+    #[test]
+    fn file_resync_bucket_is_independent_of_the_canvas_domains() {
+        let t0 = Instant::now();
+        let mut l = WbPeerLimiters::new();
+        // One token per domain: draining the file bucket leaves the two
+        // canvas streams theirs, and vice versa.
+        assert!(l.allow_resync(RESYNC_DOMAIN_FILES, t0));
+        assert!(!l.allow_resync(RESYNC_DOMAIN_FILES, t0));
+        assert!(l.allow_resync(RESYNC_DOMAIN_WHITEBOARD, t0));
+        assert!(l.allow_resync(RESYNC_DOMAIN_SCREEN_ANNOTATION, t0));
+        // The file bucket refills on its own 2 s clock.
+        assert!(!l.allow_resync(
+            RESYNC_DOMAIN_FILES,
+            t0 + std::time::Duration::from_millis(1_999)
+        ));
+        assert!(l.allow_resync(
+            RESYNC_DOMAIN_FILES,
+            t0 + std::time::Duration::from_millis(2_000)
+        ));
     }
 
     #[test]

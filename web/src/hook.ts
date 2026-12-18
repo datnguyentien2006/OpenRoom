@@ -13,6 +13,13 @@ import {
   annotationObjects,
   annotationSetAllow,
   annotationToggleLayerVisible,
+  fileCancel,
+  fileChunkCount,
+  fileDownload,
+  fileListOffers,
+  fileObservedChunks,
+  fileOfferFromHook,
+  fileSha256Hex,
   getAnnotationState,
   getRoster,
   getShareState,
@@ -140,6 +147,22 @@ declare global {
         laserSweep: () => void;
         toggleLayerVisible: (visible: boolean) => void;
         canvasRect: () => { x: number; y: number; w: number; h: number } | null;
+      };
+      /**
+       * File transfer (Phase 4C): offer in-memory bytes, list the room's
+       * offers with their transfer status, start a download (the promise
+       * resolves with the verified SHA-256, "" on cancel/failure), cancel a
+       * transfer, hash bytes, count chunks, and count the chunks this page
+       * received (the unicast proof).
+       */
+      files: {
+        offerFile: (name: string, bytes: ArrayLike<number> | Array<string>) => string;
+        listOffers: () => ReturnType<typeof fileListOffers>;
+        download: (fileId: string) => Promise<string>;
+        cancel: (transferId: string) => void;
+        sha256Hex: (bytes: ArrayLike<number>) => string;
+        chunkCount: (fileId: string) => number;
+        observedChunks: () => number;
       };
       audioStats: () => Promise<{
         outbound: Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>;
@@ -327,6 +350,16 @@ export function installHook(): void {
       laserSweep: () => annotationLaserSweep(),
       toggleLayerVisible: (visible) => annotationToggleLayerVisible(visible),
       canvasRect: () => annotationCanvasRect(),
+    },
+
+    files: {
+      offerFile: (name, bytes) => fileOfferFromHook(name, bytes),
+      listOffers: () => fileListOffers(),
+      download: (fileId) => fileDownload(fileId),
+      cancel: (transferId) => fileCancel(transferId),
+      sha256Hex: (bytes) => fileSha256Hex(bytes),
+      chunkCount: (fileId) => fileChunkCount(fileId),
+      observedChunks: () => fileObservedChunks(),
     },
 
     audioStats: async () => {

@@ -614,6 +614,19 @@ impl Sender {
         channel.write(true, payload).is_ok()
     }
 
+    /// The bytes queued on `kind`'s channel and not yet handed to the wire, or
+    /// `None` when this session did not offer `kind` or the channel is gone
+    /// (closed, or never opened). The outbound file pacer reads this to decide
+    /// whether the next chunk fits: [`Self::write_data`] refuses once the
+    /// buffered amount passes the kind's high-water ceiling
+    /// ([`channel_high_water`]), so this is the figure that says how close a
+    /// write is to that refusal.
+    pub fn buffered_amount(&mut self, kind: DataChannelKind) -> Option<usize> {
+        let &id = self.dc_offered.get(&kind)?;
+        let mut channel = self.rtc.channel(id)?;
+        Some(channel.buffered_amount())
+    }
+
     /// Send this participant's reaction: the proto send payload on the
     /// reliable channel. False exactly when [`Self::write_data`] refuses.
     pub fn send_reaction(&mut self, kind: ReactionKind) -> bool {
@@ -1177,6 +1190,40 @@ mod tests {
                 ticks_at(audio_wrap_ms + 1, freq, per_ms) - ticks_at(audio_wrap_ms, freq, per_ms),
                 per_ms
             );
+        }
+    }
+
+    /// A Sender whose channel maps are empty, built from its fields rather
+    /// than through `offer`: the offer path needs a real answer exchange, and
+    /// this test only pins the unoffered lookup. Nothing here pumps, writes or
+    /// reads the socket.
+    #[test]
+    fn buffered_amount_is_none_for_a_kind_this_session_did_not_offer() {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("a loopback socket");
+        let local = socket.local_addr().expect("a bound address");
+        let mut sender = Sender {
+            rtc: Rtc::builder().build(),
+            socket,
+            local,
+            audio: None,
+            video: None,
+            screen: None,
+            connected: false,
+            disconnected_at: None,
+            pending: Vec::new(),
+            stats: SendStats::default(),
+            transport: Arc::new(Mutex::new(TransportStats::default())),
+            peer_egress_loss: None,
+            peer_rtt_ms: None,
+            egress_media: HashMap::new(),
+            dc_offered: HashMap::new(),
+            dc_by_id: HashMap::new(),
+            channel_events: Vec::new(),
+        };
+        // No channel was offered, so every kind has none to report on - and
+        // the lookup says so instead of inventing a zero.
+        for kind in DATA_CHANNEL_KINDS {
+            assert_eq!(sender.buffered_amount(kind), None, "{kind:?}");
         }
     }
 }

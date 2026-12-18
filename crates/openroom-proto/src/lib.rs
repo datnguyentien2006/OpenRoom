@@ -24,6 +24,7 @@
 pub mod api;
 pub mod canvas;
 pub mod datachannel;
+pub mod files;
 pub mod ws;
 
 /// Unix seconds, as the wire carries them. A newtype would add nothing a client
