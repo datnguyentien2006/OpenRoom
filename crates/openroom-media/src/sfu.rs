@@ -5303,6 +5303,11 @@ fn media_loop(
         let _ = sock.set_read_timeout(Some(wait));
 
         let mut got = 0usize;
+        // Every poll_all in this outer iteration is timed into this one sum:
+        // note_loop is called once per iteration, so counting only the final
+        // poll would under-report poll_avg_us and let send_share (send time
+        // over poll time) exceed 1.
+        let mut poll_ns = 0u64;
         if let Ok((n, src)) = sock.recv_from(&mut buf) {
             sfu.handle_datagram(&buf[..n], src);
             got += 1;
@@ -5318,13 +5323,15 @@ fn media_loop(
                         got += 1;
                         // The DTLS record queue holds only 30 records and is
                         // drained by poll_output, which otherwise runs once
-                        // per batch: one fragmented 32 KiB SCTP message is
-                        // ~28 records, so a long batch can overflow the queue
-                        // (a 32-bit SCTP message overruns it on its own).
-                        // Polling every 16 datagrams keeps the queue far from
-                        // the cap without paying a poll per packet.
+                        // per batch: a single 32 KiB SCTP message (~30
+                        // records) already fills the 30-record queue, so a
+                        // long batch can overflow it. Polling every 16
+                        // datagrams keeps the queue far from the cap without
+                        // paying a poll per packet.
                         if got.is_multiple_of(16) {
+                            let t = Instant::now();
                             next_wake = next_wake.min(sfu.poll_all());
+                            poll_ns += t.elapsed().as_nanos() as u64;
                         }
                         if got.is_multiple_of(32) && Instant::now() >= batch_deadline {
                             break;
@@ -5339,7 +5346,8 @@ fn media_loop(
         if got > 0 || Instant::now() >= next_wake {
             let t = Instant::now();
             next_wake = sfu.poll_all();
-            sfu.note_loop(t.elapsed().as_nanos() as u64, got);
+            poll_ns += t.elapsed().as_nanos() as u64;
+            sfu.note_loop(poll_ns, got);
         }
 
         if last_stats.elapsed() >= Duration::from_millis(500) {
