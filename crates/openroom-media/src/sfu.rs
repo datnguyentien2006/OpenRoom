@@ -5316,6 +5316,16 @@ fn media_loop(
                     Ok((n, src)) => {
                         sfu.handle_datagram(&buf[..n], src);
                         got += 1;
+                        // The DTLS record queue holds only 30 records and is
+                        // drained by poll_output, which otherwise runs once
+                        // per batch: one fragmented 32 KiB SCTP message is
+                        // ~28 records, so a long batch can overflow the queue
+                        // (a 32-bit SCTP message overruns it on its own).
+                        // Polling every 16 datagrams keeps the queue far from
+                        // the cap without paying a poll per packet.
+                        if got.is_multiple_of(16) {
+                            next_wake = next_wake.min(sfu.poll_all());
+                        }
                         if got.is_multiple_of(32) && Instant::now() >= batch_deadline {
                             break;
                         }
