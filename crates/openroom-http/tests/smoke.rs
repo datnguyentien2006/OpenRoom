@@ -86,15 +86,28 @@ async fn spawn_with_rate(rate: RateLimitConfig) -> TestServer {
 }
 
 async fn spawn_with(mode: AuthMode, rate: RateLimitConfig, rate_clock: Clock) -> TestServer {
+    spawn_with_cap(mode, rate, rate_clock, 10, None).await
+}
+
+/// The same harness with the plan's participant cap and meeting deadline
+/// chosen by the test: the meeting-tree tests seat a whole tree past the
+/// default cap, and the breakout clamp test needs a parent with a deadline.
+async fn spawn_with_cap(
+    mode: AuthMode,
+    rate: RateLimitConfig,
+    rate_clock: Clock,
+    cap: u32,
+    meeting_duration: Option<Duration>,
+) -> TestServer {
     // Real limits from a constructed table — the test configures them exactly
     // like openroomd does; no service-side defaults exist to lean on.
     let table = Entitlements::new(
         vec![Plan {
             id: PlanId::new("free"),
             limits: Limits {
-                max_room_participants: 10,
+                max_room_participants: cap,
                 max_live_rooms_per_user: 2,
-                max_meeting_duration: None,
+                max_meeting_duration: meeting_duration,
             },
         }],
         PlanId::new("free"),
@@ -1290,6 +1303,11 @@ async fn hand_speaking_and_chat_travel_over_the_socket() {
     // The presence flags ride the roster, down and silent by default.
     assert_eq!(joined["you"]["hand_raised"], false);
     assert_eq!(joined["you"]["speaking"], false);
+    // The breakout snapshot follows the join ack: this room's place in the
+    // meeting tree, inactive for a plain room.
+    let breakout = next_json(&mut host_ws).await;
+    assert_eq!(breakout["type"], "breakout_snapshot");
+    assert_eq!(breakout["snapshot"]["active"], false);
     // A joiner is always handed the room's chat, even when it is empty, so a
     // client knows it holds the whole of the history.
     let history = next_json(&mut host_ws).await;
@@ -1299,6 +1317,7 @@ async fn hand_speaking_and_chat_travel_over_the_socket() {
     let guest = join_room(base, "lounge", "guestuser", "", None).await;
     let mut guest_ws = connect_ws(&ws_url, &guest.token).await.unwrap();
     assert_eq!(next_json(&mut guest_ws).await["you"]["role"], "guest");
+    let _ = next_json(&mut guest_ws).await; // breakout_snapshot
     let _ = next_json(&mut guest_ws).await; // chat_history (empty)
     next_of_type(&mut host_ws, "peer_joined").await;
 
@@ -1804,4 +1823,517 @@ fn role_in<'a>(frame: &'a serde_json::Value, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no entry named {name:?} in {frame}"))["role"]
         .as_str()
         .unwrap_or_else(|| panic!("role is not a string in {frame}"))
+}
+
+// -- breakout rooms -----------------------------------------------------------
+
+/// The socket type every smoke test drives.
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Attach a seat: the WS upgrade is what turns a join ticket into membership.
+async fn seat_ws(base: &str, room: &str, token: &str) -> Ws {
+    let url = format!("{}/api/rooms/{room}/ws", base.replace("http", "ws"));
+    connect_ws(&url, token).await.expect("the room socket")
+}
+
+/// Drain up to `max` frames for one of the wanted `type`. Breakout broadcasts
+/// put many unrelated frames in front of the one under test, so the bound is
+/// the caller's, not a fixed ten.
+async fn next_of_type_within(ws: &mut Ws, wanted: &str, max: usize) -> serde_json::Value {
+    for _ in 0..max {
+        let frame = next_json(ws).await;
+        if frame["type"] == wanted {
+            return frame;
+        }
+    }
+    panic!("no {wanted:?} frame in {max} frames");
+}
+
+/// Assert no frame whose body contains `needle` arrives within `ms`.
+async fn no_matching_frame_within(ws: &mut Ws, ms: u64, needle: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(left, futures_util::StreamExt::next(ws)).await {
+            Err(_) | Ok(None) => return,
+            Ok(Some(Ok(Message::Text(text)))) => {
+                assert!(
+                    !text.contains(needle),
+                    "cross-room leak of {needle:?}: {text}"
+                );
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => panic!("socket error while watching for leaks: {e}"),
+        }
+    }
+}
+
+/// One breakout control-plane call as `token`'s participant. `action` is empty
+/// for the GET status call.
+async fn breakout_call(
+    base: &str,
+    room: &str,
+    action: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> reqwest::Response {
+    let path = if action.is_empty() {
+        format!("{base}/api/rooms/{room}/breakout")
+    } else {
+        format!("{base}/api/rooms/{room}/breakout/{action}")
+    };
+    let mut request = if action.is_empty() {
+        client().get(path)
+    } else {
+        client().post(path)
+    };
+    request = request.header("authorization", format!("Bearer {token}"));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    request.send().await.unwrap()
+}
+
+/// Enter `target` with a move directive's transition token, returning the
+/// issued credential (the server transfers the seat atomically).
+async fn transition_join(
+    base: &str,
+    target: &str,
+    token: &str,
+    transition_token: &str,
+    name: &str,
+) -> serde_json::Value {
+    let res = client()
+        .post(format!("{base}/api/rooms/{target}/join"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "display_name": name,
+            "passcode": "",
+            "transition_token": transition_token,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status();
+    let body: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
+    assert_eq!(status, 200, "transition join into {target} failed: {body}");
+    body
+}
+
+/// The meeting tree is one seat budget: Main and every active breakout
+/// together are capped, an outsider is refused at every door, and a seated
+/// member's transition neither double-counts nor false-403s. Closing returns
+/// everyone and the child rooms stop admitting.
+#[tokio::test]
+async fn breakout_tree_cap_transitions_and_return() {
+    const CAP: u32 = 50;
+    let server = spawn_with_cap(
+        AuthMode::Anonymous,
+        RateLimitConfig {
+            failed_joins_per_room_per_minute: 0,
+            join_attempts_per_address_per_minute: 0,
+            create_per_minute: 0,
+        },
+        Clock::system(),
+        CAP,
+        None,
+    )
+    .await;
+    let base = &server.base;
+    let host = create_room(&server, "treecap", "host", "", None).await;
+    let mut host_ws = seat_ws(base, "treecap", &host.token).await;
+    next_of_type_within(&mut host_ws, "joined", 5).await;
+
+    // Fill the tree: the host plus 49 seated members.
+    let mut members = Vec::new();
+    for i in 0..(CAP - 1) {
+        let name = format!("m{i:02}");
+        let cred = join_room(base, "treecap", &name, "", None).await;
+        let ws = seat_ws(base, "treecap", &cred.token).await;
+        members.push((name, cred, ws));
+    }
+
+    // Outsider #51: the join ticket is minted, but the seat is refused. The
+    // seat is the socket attach, so the refusal is the failed WS upgrade with
+    // the room's own sentence (before a breakout session exists the tree cap
+    // is the room's seat cap, enforced at attach).
+    let outsider = join_room(base, "treecap", "outsider", "", None).await;
+    let ws_url = format!("{}/api/rooms/treecap/ws", base.replace("http", "ws"));
+    let refused = connect_ws(&ws_url, &outsider.token).await;
+    assert!(refused.is_err(), "the 51st seat must be refused");
+
+    // The host opens two rooms; every non-host is assigned away from Main.
+    let opened = breakout_call(
+        base,
+        "treecap",
+        "open",
+        &host.token,
+        Some(json!({
+            "room_count": 2,
+            "mode": "auto",
+            "duration_secs": 120,
+            "countdown_secs": 5,
+        })),
+    )
+    .await;
+    assert_eq!(opened.status(), 200, "open: {}", opened.status());
+    let snapshot: serde_json::Value = opened.json().await.unwrap();
+    assert_eq!(snapshot["is_host"], true);
+    let child1 = snapshot["rooms"][0]["room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child2 = snapshot["rooms"][1]["room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Every member redeems its own directive: 49 transitions, 0 false 403s.
+    let mut moved = Vec::new();
+    for (name, cred, mut ws) in members {
+        let directive = next_of_type_within(&mut ws, "breakout_move", 3_000).await;
+        let target = directive["directive"]["target_room_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(target == child1 || target == child2, "{target}");
+        let token = directive["directive"]["transition_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let issued = transition_join(base, &target, &cred.token, &token, &name).await;
+        let child_token = issued["token"].as_str().unwrap().to_string();
+        // Keep the moved seat alive in its room so the tree count holds.
+        let child_ws = seat_ws(base, &target, &child_token).await;
+        moved.push((child_ws, child_token));
+    }
+
+    // Still 50 unique people: the outsider is refused on Main and on the
+    // child room's own door (a breakout is never a direct join).
+    let outsider = client()
+        .post(format!("{base}/api/rooms/treecap/join"))
+        .json(&json!({ "display_name": "outsider" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(outsider.status(), 403);
+    let direct = client()
+        .post(format!("{base}/api/rooms/{child1}/join"))
+        .json(&json!({ "display_name": "outsider" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), 403);
+
+    // Close with a zero countdown: the server hands every breakout member a
+    // return directive at once.
+    let closed = breakout_call(
+        base,
+        "treecap",
+        "close",
+        &host.token,
+        Some(json!({ "countdown_secs": 0 })),
+    )
+    .await;
+    assert_eq!(closed.status(), 200);
+    for (mut ws, token) in moved {
+        let directive = next_of_type_within(&mut ws, "breakout_move", 3_000).await;
+        assert_eq!(directive["directive"]["target_room_index"], 0);
+        assert_eq!(directive["directive"]["target_room_id"], "treecap");
+        let grant = directive["directive"]["transition_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        transition_join(base, "treecap", &token, &grant, "back").await;
+    }
+
+    let status = breakout_call(base, "treecap", "", &host.token, None).await;
+    assert_eq!(status.status(), 200);
+    let snapshot: serde_json::Value = status.json().await.unwrap();
+    assert_eq!(snapshot["active"], false);
+    // The child room is in its reap grace and no longer admits anyone.
+    let direct = client()
+        .post(format!("{base}/api/rooms/{child1}/join"))
+        .json(&json!({ "display_name": "late" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), 403);
+}
+
+/// Two members in two breakout rooms are two rooms: chat, help and broadcast
+/// each land where the tree says, and the host keeps its powers from wherever
+/// it sits.
+#[tokio::test]
+async fn breakout_isolation_and_host_controls() {
+    let server = spawn_server().await;
+    let base = &server.base;
+    let host = create_room(&server, "isorooms", "host", "", None).await;
+    let mut host_ws = seat_ws(base, "isorooms", &host.token).await;
+    next_of_type_within(&mut host_ws, "joined", 5).await;
+
+    let alice = join_room(base, "isorooms", "alice", "", None).await;
+    let mut alice_ws = seat_ws(base, "isorooms", &alice.token).await;
+    let bob = join_room(base, "isorooms", "bob", "", None).await;
+    let mut bob_ws = seat_ws(base, "isorooms", &bob.token).await;
+
+    let opened = breakout_call(
+        base,
+        "isorooms",
+        "open",
+        &host.token,
+        Some(json!({
+            "room_count": 2,
+            "mode": "manual",
+            "duration_secs": 120,
+            "countdown_secs": 5,
+            "assignments": [
+                { "participant_id": alice.participant_id, "room_index": 1 },
+                { "participant_id": bob.participant_id, "room_index": 2 },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(opened.status(), 200);
+    let snapshot: serde_json::Value = opened.json().await.unwrap();
+    let child1 = snapshot["rooms"][0]["room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child2 = snapshot["rooms"][1]["room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(child1, child2, "two rooms are two rooms");
+
+    // Both members move into their rooms.
+    let mut alice_child = None;
+    let mut bob_child = None;
+    for (ws, cred, name, slot) in [
+        (&mut alice_ws, &alice, "alice", 1u8),
+        (&mut bob_ws, &bob, "bob", 2u8),
+    ] {
+        let directive = next_of_type_within(ws, "breakout_move", 300).await;
+        assert_eq!(directive["directive"]["target_room_index"], slot);
+        let target = directive["directive"]["target_room_id"].as_str().unwrap();
+        let token = directive["directive"]["transition_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let issued = transition_join(base, target, &cred.token, &token, name).await;
+        let child = seat_ws(base, target, issued["token"].as_str().unwrap()).await;
+        if slot == 1 {
+            alice_child = Some((
+                child,
+                issued["token"].as_str().unwrap().to_string(),
+                target.to_string(),
+            ));
+        } else {
+            bob_child = Some((
+                child,
+                issued["token"].as_str().unwrap().to_string(),
+                target.to_string(),
+            ));
+        }
+    }
+    let (mut alice_ws, _alice_token, _) = alice_child.unwrap();
+    let (mut bob_ws, bob_token, bob_room) = bob_child.unwrap();
+
+    // A chat line in Room 1 never reaches Room 2.
+    alice_ws
+        .send(Message::text(
+            json!({ "type": "chat_send", "text": "R1-only" }).to_string(),
+        ))
+        .await
+        .unwrap();
+    next_of_type_within(&mut alice_ws, "chat", 50).await;
+    no_matching_frame_within(&mut bob_ws, 700, "R1-only").await;
+
+    // Bob's help request reaches the host, who is sitting in Main. It is
+    // addressed to the room Bob sits in: the service resolves the tree from
+    // any member room, not only Main.
+    let help = breakout_call(base, &bob_room, "help", &bob_token, None).await;
+    assert_eq!(help.status(), 200);
+    let alert = next_of_type_within(&mut host_ws, "breakout_help", 300).await;
+    assert_eq!(alert["room_index"], 2);
+    assert_eq!(alert["requester_name"], "bob");
+
+    // One host mute/announce fans to every room in the tree.
+    let announce = breakout_call(
+        base,
+        "isorooms",
+        "announce",
+        &host.token,
+        Some(json!({ "text": "check-in" })),
+    )
+    .await;
+    assert_eq!(announce.status(), 200);
+    for ws in [&mut alice_ws, &mut bob_ws] {
+        let toast = next_of_type_within(ws, "breakout_announcement", 300).await;
+        assert_eq!(toast["text"], "check-in");
+    }
+
+    // A member may not announce: the host rule is checked against the tree.
+    let denied = breakout_call(
+        base,
+        "isorooms",
+        "announce",
+        &bob_token,
+        Some(json!({ "text": "nope" })),
+    )
+    .await;
+    assert_eq!(denied.status(), 403);
+
+    // Extend answers with the new tree state.
+    let extended = breakout_call(
+        base,
+        "isorooms",
+        "extend",
+        &host.token,
+        Some(json!({ "added_secs": 60 })),
+    )
+    .await;
+    assert_eq!(extended.status(), 200);
+    let tree: serde_json::Value = extended.json().await.unwrap();
+    assert!(tree["remaining_secs"].as_u64().unwrap() >= 170, "{tree}");
+
+    // The host hops into Room 2: its own Main socket gets the directive.
+    let hop = breakout_call(
+        base,
+        "isorooms",
+        "join",
+        &host.token,
+        Some(json!({ "room_index": 2 })),
+    )
+    .await;
+    assert_eq!(hop.status(), 200);
+    let directive = next_of_type_within(&mut host_ws, "breakout_move", 300).await;
+    assert_eq!(directive["directive"]["target_room_index"], 2);
+    let grant = directive["directive"]["transition_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let issued = transition_join(base, &child2, &host.token, &grant, "host").await;
+    let host_child_token = issued["token"].as_str().unwrap().to_string();
+    let host_child_ws = seat_ws(base, &child2, &host_child_token).await;
+    // The host keeps its powers from inside a child: the call is addressed to
+    // the child room and still resolves to the session.
+    let from_child = breakout_call(
+        base,
+        &child2,
+        "announce",
+        &host_child_token,
+        Some(json!({ "text": "from room 2" })),
+    )
+    .await;
+    assert_eq!(from_child.status(), 200);
+    drop(host_child_ws);
+}
+
+/// A breakout never outlives its parent: a 30-minute session requested in a
+/// room with one minute left is clamped to the parent's deadline.
+#[tokio::test]
+async fn breakout_is_clamped_to_the_parents_deadline() {
+    let server = spawn_with_cap(
+        AuthMode::Anonymous,
+        RateLimitConfig {
+            failed_joins_per_room_per_minute: 0,
+            join_attempts_per_address_per_minute: 0,
+            create_per_minute: 0,
+        },
+        Clock::system(),
+        10,
+        Some(Duration::from_secs(60)),
+    )
+    .await;
+    let base = &server.base;
+    let host = create_room(&server, "clamp1", "host", "", None).await;
+    let mut host_ws = seat_ws(base, "clamp1", &host.token).await;
+    next_of_type_within(&mut host_ws, "joined", 5).await;
+
+    let opened = breakout_call(
+        base,
+        "clamp1",
+        "open",
+        &host.token,
+        Some(json!({
+            "room_count": 2,
+            "mode": "auto",
+            "duration_secs": 1800,
+            "countdown_secs": 5,
+        })),
+    )
+    .await;
+    assert_eq!(opened.status(), 200);
+    let snapshot: serde_json::Value = opened.json().await.unwrap();
+    let remaining = snapshot["remaining_secs"].as_u64().unwrap();
+    assert!(
+        remaining <= 60,
+        "the 30-minute request must be clamped to the parent's deadline, got {remaining}"
+    );
+}
+
+/// A member who drops inside a breakout and comes back to Main is handed its
+/// assignment and a fresh grant, not stranded.
+#[tokio::test]
+async fn breakout_reconnect_affinity() {
+    let server = spawn_server().await;
+    let base = &server.base;
+    let host = create_room(&server, "affinity", "host", "", None).await;
+    let mut host_ws = seat_ws(base, "affinity", &host.token).await;
+    next_of_type_within(&mut host_ws, "joined", 5).await;
+    let guest = join_room(base, "affinity", "guest", "", None).await;
+    let mut guest_ws = seat_ws(base, "affinity", &guest.token).await;
+
+    let opened = breakout_call(
+        base,
+        "affinity",
+        "open",
+        &host.token,
+        Some(json!({
+            "room_count": 2,
+            "mode": "auto",
+            "duration_secs": 120,
+            "countdown_secs": 5,
+        })),
+    )
+    .await;
+    assert_eq!(opened.status(), 200);
+    let directive = next_of_type_within(&mut guest_ws, "breakout_move", 300).await;
+    let target = directive["directive"]["target_room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let token = directive["directive"]["transition_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let issued = transition_join(base, &target, &guest.token, &token, "guest").await;
+    let child_token = issued["token"].as_str().unwrap().to_string();
+
+    // The member's socket dies inside the breakout; the seat goes with it.
+    let child_ws = seat_ws(base, &target, &child_token).await;
+    drop(child_ws);
+    drop(guest_ws);
+
+    // Rejoining Main with the old credential is recognised, and the answer
+    // carries the way back to the assigned room.
+    let res = client()
+        .post(format!("{base}/api/rooms/affinity/join"))
+        .header("authorization", format!("Bearer {child_token}"))
+        .json(&json!({ "display_name": "guest", "token": child_token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let issued: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(issued["participant_id"], guest.participant_id);
+    let transition = &issued["transition"];
+    assert_eq!(transition["target_room_id"], target.as_str());
+    assert!(!transition["transition_token"].as_str().unwrap().is_empty());
+    let _ = seat_ws(base, "affinity", issued["token"].as_str().unwrap()).await;
 }

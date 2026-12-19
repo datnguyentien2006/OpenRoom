@@ -153,6 +153,41 @@ pub enum ServerMsg {
     ChatHistory {
         lines: Vec<ChatLine>,
     },
+    /// The authoritative breakout snapshot, sent once right after `Joined`
+    /// (the meeting tree this room belongs to, its phase and clocks, and the
+    /// caller's own room) and again after every control-plane mutation. A
+    /// client that was mid-handshake or reconnecting reads this instead of
+    /// having to have caught a datagram.
+    BreakoutSnapshot {
+        snapshot: crate::breakout::BreakoutSnapshot,
+    },
+    /// An individual move directive. Only the target participant receives it,
+    /// and it carries the short-lived transition token — the one breakout
+    /// value that must never ride a room-wide channel.
+    BreakoutMove {
+        directive: crate::breakout::BreakoutMoveDirective,
+    },
+    /// The tree-wide breakout state, fanned out to every room in the tree on
+    /// every mutation (phase, revision, clocks and the room list).
+    BreakoutTree {
+        tree: crate::breakout::BreakoutTreeState,
+    },
+    /// A host announcement, fanned out to every room in the tree. `seq` is
+    /// monotonic per session so a client applies one delivery once.
+    BreakoutAnnouncement {
+        session_id: u32,
+        seq: u32,
+        sender_id: u64,
+        text: String,
+    },
+    /// A breakout member asked the host for help. Delivered only to the host,
+    /// wherever in the tree the host is sitting.
+    BreakoutHelp {
+        session_id: u32,
+        room_index: u8,
+        requester_id: u64,
+        requester_name: String,
+    },
     /// Host or co-host locked/unlocked the room.
     RoomLocked {
         locked: bool,

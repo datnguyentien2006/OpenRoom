@@ -46,6 +46,9 @@ import {
   whiteboardSetAllowDraw,
   whiteboardSetTool,
   whiteboardUndo,
+  breakoutHelpQueue,
+  breakoutLastEvent,
+  getBreakoutState,
 } from "./screens/room";
 import { addTile, removeTile, setTileFlags, setTileLabel } from "./components/tile";
 
@@ -163,6 +166,16 @@ declare global {
         sha256Hex: (bytes: ArrayLike<number>) => string;
         chunkCount: (fileId: string) => number;
         observedChunks: () => number;
+      };
+      /**
+       * Breakout rooms: the live state this seat renders, the last decoded
+       * breakout event (a move, a notice, an announcement) and the host's
+       * pending help alerts.
+       */
+      breakout: {
+        state: () => ReturnType<typeof getBreakoutState>;
+        lastEvent: () => string;
+        helpQueue: () => ReturnType<typeof breakoutHelpQueue>;
       };
       audioStats: () => Promise<{
         outbound: Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>;
@@ -360,6 +373,12 @@ export function installHook(): void {
       sha256Hex: (bytes) => fileSha256Hex(bytes),
       chunkCount: (fileId) => fileChunkCount(fileId),
       observedChunks: () => fileObservedChunks(),
+    },
+
+    breakout: {
+      state: () => getBreakoutState(),
+      lastEvent: () => breakoutLastEvent(),
+      helpQueue: () => breakoutHelpQueue(),
     },
 
     audioStats: async () => {

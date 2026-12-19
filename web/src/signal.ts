@@ -7,6 +7,8 @@
 // offered first so the handshake stays valid, and the server answers with it â€”
 // it never echoes the credential back.
 
+import type { BreakoutMoveDirective, BreakoutSnapshot, BreakoutTreeState } from "./breakout";
+
 /** The protocol family this client speaks; the server selects it. */
 const PROTOCOL = "or.v1";
 
@@ -78,6 +80,17 @@ export type ServerMsg =
   | { type: "speaking"; participant_id: string; speaking: boolean }
   | { type: "chat"; line: ChatLine }
   | { type: "chat_history"; lines: ChatLine[] }
+  | { type: "breakout_snapshot"; snapshot: BreakoutSnapshot }
+  | { type: "breakout_move"; directive: BreakoutMoveDirective }
+  | { type: "breakout_tree"; tree: BreakoutTreeState }
+  | { type: "breakout_announcement"; session_id: number; seq: number; sender_id: number; text: string }
+  | {
+      type: "breakout_help";
+      session_id: number;
+      room_index: number;
+      requester_id: number;
+      requester_name: string;
+    }
   | { type: "error"; code: string; message: string }
   | { type: "pong" };
 

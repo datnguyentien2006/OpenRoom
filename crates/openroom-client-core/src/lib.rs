@@ -25,6 +25,7 @@
 //! the shape of the type: [`secret::Secret`] implements no `Display`, no
 //! `Serialize`, and a redacting `Debug`.
 
+pub mod breakout;
 pub mod canvas;
 pub mod files;
 pub mod http;

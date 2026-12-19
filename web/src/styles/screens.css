@@ -1732,3 +1732,226 @@
   color: #111827;
   font-size: 0.95rem;
 }
+/* -- breakout rooms --------------------------------------------------------- */
+
+/* The member HUD sits between the room header and the stage: which room this
+   seat is in, the shared clock, and the two member verbs. */
+.breakout-hud {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding: var(--sp-2) var(--sp-4);
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.breakout-hud-room {
+  font-weight: 700;
+}
+
+.breakout-hud .spacer {
+  flex: 1 1 auto;
+}
+
+/* The one clock face: mono digits so a ticking timer does not reflow. */
+.breakout-time {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
+
+.breakout-time.amber {
+  color: var(--warn);
+}
+
+.breakout-time.danger {
+  color: var(--danger);
+}
+
+/* Host broadcast: a floating strip over the stage, dismissable. */
+.breakout-toast {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 var(--sp-4);
+  margin-top: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-1);
+  font-size: 0.9rem;
+}
+
+.breakout-toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The manager: wider than the other dialogs because a live room list and the
+   setup grid do not fit in 440 px. */
+.breakout-card {
+  width: min(680px, calc(100vw - 32px));
+}
+
+.breakout-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-4);
+}
+
+.breakout-head h2 {
+  margin: 0;
+}
+
+.breakout-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0 var(--sp-4);
+}
+
+.breakout-titles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0 var(--sp-3);
+}
+
+.breakout-assignments {
+  max-height: 220px;
+  overflow-y: auto;
+  margin: 0 0 var(--sp-3);
+}
+
+.breakout-assign-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 4px 0;
+}
+
+.breakout-assign-row .who {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.breakout-assign-row select {
+  width: 130px;
+}
+
+.breakout-clock {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+
+.breakout-rooms li {
+  flex-wrap: wrap;
+}
+
+.breakout-rooms .breakout-room-title {
+  font-weight: 700;
+}
+
+.breakout-rooms .breakout-room-members {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.breakout-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.breakout-inline select,
+.breakout-inline input {
+  width: auto;
+  min-width: 90px;
+}
+
+.breakout-inline input[type="number"] {
+  width: 76px;
+  min-height: 36px;
+  padding: 0 8px;
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.breakout-help {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+}
+
+.breakout-help h3 {
+  margin: 0 0 var(--sp-2);
+  color: var(--warn);
+}
+
+.breakout-move {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  margin: var(--sp-3) 0;
+}
+
+.breakout-announce {
+  display: flex;
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0;
+}
+
+.breakout-announce input {
+  flex: 1 1 auto;
+}
+
+.breakout-actions {
+  align-items: center;
+}
+
+/* The transition cover: the old room drains behind it, then the target joins. */
+.breakout-transition {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--overlay);
+}
+
+.breakout-transition-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: min(420px, calc(100vw - 48px));
+  padding: var(--sp-5);
+  border: 2px solid var(--border-dark);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text);
+  text-align: center;
+  box-shadow: var(--shadow-3);
+}
+
+.breakout-transition-card h2 {
+  margin: 0;
+}

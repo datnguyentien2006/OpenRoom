@@ -472,6 +472,10 @@ pub struct Room {
     /// The last chat id assigned in this room. Monotonic, so two lines never
     /// share an id even as the ring drops the oldest.
     chat_seq: u64,
+    /// This room is a breakout child of a live session. Children are ephemeral
+    /// (their session state is memory-only), so the room store never persists
+    /// one: a restored child would be an ordinary room admitting direct joins.
+    breakout_child: bool,
 }
 
 /// Everything needed to rebuild a room after a restart. A plain domain value:
@@ -576,6 +580,66 @@ impl Room {
             presenter: None,
             chat: VecDeque::new(),
             chat_seq: 0,
+            breakout_child: false,
+        }
+    }
+
+    /// Create a child breakout room: open for entry only through a transition
+    /// grant, with no seat pre-filled. The parent host's identity and digest
+    /// are remembered for role checks, but the host is seated only when they
+    /// actually move into the room. `cap` and `deadline` are already clamped to
+    /// the parent's, so a child can never outgrow or outlive its meeting.
+    pub fn create_child(
+        id: RoomId,
+        host: HostSeat,
+        cap: u32,
+        deadline: Option<SystemTime>,
+        mute_mode: MuteMode,
+        now: SystemTime,
+    ) -> Self {
+        Self {
+            id,
+            host: host.id,
+            host_token: host.token,
+            passcode: None,
+            participants: Vec::new(),
+            state: RoomState::Active,
+            created_at: now,
+            deadline,
+            cap,
+            mute_mode,
+            locked: false,
+            removed: Vec::new(),
+            created_by: None,
+            ended_by: None,
+            // Not idle-abandoned: the breakout session owns this room's life.
+            empty_since: None,
+            share_policy: SharePolicy::All,
+            presenter: None,
+            chat: VecDeque::new(),
+            chat_seq: 0,
+            breakout_child: true,
+        }
+    }
+
+    /// Whether this room is a breakout child (see [`Room::create_child`]).
+    pub fn is_breakout_child(&self) -> bool {
+        self.breakout_child
+    }
+
+    /// Re-anchor a child room's deadline after the host extends the session
+    /// (already clamped to the parent deadline by the caller).
+    pub fn set_deadline(&mut self, deadline: Option<SystemTime>) {
+        self.deadline = deadline;
+    }
+
+    /// End the room from the server clock or parent teardown, independent of a
+    /// host credential (a child room is closed by the meeting tree, not by a
+    /// participant presenting a token).
+    pub fn end_by_server(&mut self, reason: EndReason) {
+        if self.state == RoomState::Active {
+            self.state = RoomState::Ended;
+            self.ended_by = Some(reason);
         }
     }
 
@@ -901,6 +965,13 @@ impl Room {
             joined_at: now,
         });
         Ok(self.participants.last().expect("just pushed"))
+    }
+
+    /// Re-anchor the host credential to a freshly minted token for the same
+    /// host identity. Breakout transitions issue a new token; without this the
+    /// returning host would be seated as a guest in its own room.
+    pub fn adopt_host_token(&mut self, token: TokenHash) {
+        self.host_token = token;
     }
 
     /// Give up a seat. The last seat leaving marks the room empty, which is
@@ -1356,6 +1427,9 @@ impl Room {
             presenter: s.presenter,
             chat: s.chat,
             chat_seq: s.chat_seq,
+            // A snapshot never carries a breakout child (they are not
+            // persisted); a restored room is an ordinary one.
+            breakout_child: false,
         };
         // The single-presenter invariant is a *domain* rule, not a store detail:
         // a snapshot that names a presenter who is no longer seated (a hand-edited

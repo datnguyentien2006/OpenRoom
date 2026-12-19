@@ -20,6 +20,9 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length, Task};
 
+use openroom_client_core::breakout::transition::{
+    TimerTone, countdown_tone, format_mmss, toast_alive,
+};
 use openroom_client_core::files::{FileOffer, OfferStatus, human_size};
 use openroom_client_core::join::Role;
 use openroom_client_core::reactions::ReactionOverlayState;
@@ -29,11 +32,13 @@ use openroom_client_media::device_select::{
 use openroom_client_media::screen_source::{CaptureTarget, TargetLabel};
 use openroom_client_media::window_tabs::BrowserTabInfo;
 use openroom_proto::api::SharePolicy;
+use openroom_proto::breakout::AssignmentMode;
 use openroom_proto::datachannel::{ReactionKind, sender_id_for_participant};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::app::{App, Message};
+use crate::breakout_ui::BreakoutMsg;
 use crate::i18n::{self, K, Lang};
 use crate::net;
 use crate::net_quality::{NetQuality, metrics_suffix};
@@ -442,6 +447,12 @@ fn overlay_layer<'a>(
     app: &'a App,
     audio_available: bool,
 ) -> Option<Element<'a, Message>> {
+    // The room switch owns the screen while it runs: nothing behind it may be
+    // pressed (the message handlers guard the controls too), and the manager
+    // is meaningless mid-move.
+    if app.breakout.overlay_visible() {
+        return Some(breakout_transition_overlay(tokens, lang, app));
+    }
     if app.settings_open {
         return Some(crate::screens::settings::view(app, tokens));
     }
@@ -467,9 +478,13 @@ fn overlay_layer<'a>(
         }
         // The viewer's annotation toolbar sits under the modals: a viewer of a
         // live share sees the tools (or the view-only pill), but any open
-        // modal still owns the layer.
+        // modal still owns the layer. The breakout manager is one of those
+        // modals, drawn here so Settings/Devices opened from the manager's
+        // header still win.
         _ => {
-            if app.ann.active && !app.ann.is_presenter() && !app.wb.open {
+            if app.breakout.manager_open {
+                Some(breakout_manager(tokens, lang, app))
+            } else if app.ann.active && !app.ann.is_presenter() && !app.wb.open {
                 Some(ann_viewer_toolbar(tokens, lang, app))
             } else {
                 None
@@ -1132,10 +1147,19 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         }
     }
 
-    let mut room = column![head, stage(tokens, lang, app, meeting, false, local),]
+    let mut room = column![head]
         .spacing(size::S4)
         .width(Length::Fill)
         .height(Length::Fill);
+    // The in-breakout HUD and the host's broadcast toast read above the stage,
+    // never over the controls: non-blocking by construction.
+    if let Some(hud) = breakout_hud(tokens, lang, app) {
+        room = room.push(hud);
+    }
+    if let Some(toast) = breakout_toast(tokens, app) {
+        room = room.push(toast);
+    }
+    room = room.push(stage(tokens, lang, app, meeting, false, local));
     // The overflow lane sits between the stage and the dock: reactions from
     // senders with no anchored tile read above the controls, never over them.
     if let Some(lane) = reaction_lane(tokens, app) {
@@ -1157,6 +1181,8 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             &app.share_target,
             app.wb.open,
             crate::whiteboard::open_blocked(app),
+            app.breakout.dock_visible(app),
+            app.breakout.manager_open,
         ))
         .into();
 
@@ -2365,6 +2391,11 @@ fn dock<'a>(
     // `crate::whiteboard::open_blocked`).
     wb_open: bool,
     wb_blocked: bool,
+    // Breakout rooms: whether the control is drawn at all (a host always; a
+    // member only while the session lets them act) and whether the manager
+    // panel is open.
+    breakout_visible: bool,
+    breakout_open: bool,
 ) -> Element<'a, Message> {
     let mic = match meeting.mic {
         Some(mic) => {
@@ -2485,6 +2516,19 @@ fn dock<'a>(
             press = press.on_press(Message::Whiteboard(WbMsg::Toggle));
         }
         container(press).id(dock_control_id("whiteboard"))
+    });
+    // The Breakout Rooms control: present for a host from the moment a room is
+    // live (it is the way to open a session at all), and for a member only
+    // while a session is active and lets them act. Text-labelled like every
+    // dock control.
+    let breakout = breakout_visible.then(|| {
+        container(
+            button(text(i18n::t(lang, K::BreakoutDock)).size(14))
+                .padding([size::S2, size::S6])
+                .on_press(Message::Breakout(BreakoutMsg::ToggleManager))
+                .style(move |_, status| style::dock_button(tokens, status, breakout_open)),
+        )
+        .id(dock_control_id("breakout"))
     });
     // The screen-share control, the third of the dock's publisher switches.
     // Present whenever the media thread reports a share state: pressable when a
@@ -2687,9 +2731,11 @@ fn dock<'a>(
         None
     };
 
-    let controls = row![mic, cam, hand, reactions, whiteboard, share, leave]
-        .spacing(size::S2)
-        .align_y(Alignment::Center);
+    let controls = row![
+        mic, cam, hand, reactions, whiteboard, breakout, share, leave
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center);
 
     let mut bar = row![text(&meeting.name).size(13), echo_off]
         .spacing(size::S3)
@@ -3737,6 +3783,11 @@ pub(crate) fn dock_share_audio_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-dock-share-audio")
 }
 
+/// The breakout manager panel, for the headless layout tests.
+pub(crate) fn breakout_panel_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-breakout-panel")
+}
+
 /// The `widget::Id` of the in-meeting side drawer, so a test can measure the
 /// panel and prove it sits inside the window beside the stage rather than over
 /// it.
@@ -4076,6 +4127,569 @@ fn device_notice_text(lang: Lang, kind: DeviceKind, reason: FallbackReason) -> S
             ("kind", kind_label.to_string()),
             ("reason", reason_label.to_string()),
         ],
+    )
+}
+
+// -- breakout rooms ----------------------------------------------------------
+
+/// A small segmented-style control shared by the breakout manager and HUD.
+/// `press` is `None` for a disabled control, matching how the dock omits
+/// `on_press` rather than styling a live button as dead.
+fn breakout_small_button<'a>(
+    tokens: Tokens,
+    label: String,
+    press: Option<Message>,
+    active: bool,
+) -> Element<'a, Message> {
+    let mut control = button(text(label).size(11))
+        .padding([size::S1, size::S2])
+        .style(move |_, status| style::segment(tokens, status, active));
+    if let Some(message) = press {
+        control = control.on_press(message);
+    }
+    control.into()
+}
+
+/// A muted section heading inside the manager.
+fn breakout_section<'a>(tokens: Tokens, lang: Lang, key: K) -> Element<'a, Message> {
+    text(i18n::t(lang, key))
+        .size(11)
+        .color(color(tokens.text_muted))
+        .into()
+}
+
+/// "Main room" or "Room k", the one label every assignment control reuses.
+fn breakout_room_label(lang: Lang, index: u8) -> String {
+    if index == 0 {
+        i18n::t(lang, K::BreakoutUnassigned).to_string()
+    } else {
+        i18n::fill(
+            i18n::t(lang, K::BreakoutRoomShort),
+            &[("k", index.to_string())],
+        )
+    }
+}
+
+/// One person with a disclosure that opens the room choices. `moving` picks
+/// the live-session action (Move) over the setup one (Assign); both are host
+/// calls on the same root room.
+#[allow(clippy::too_many_arguments)] // one value per control the row exposes
+fn breakout_disclosure_row<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    participant_id: &str,
+    label: &str,
+    current: u8,
+    rooms: u8,
+    open: bool,
+    moving: bool,
+) -> Element<'a, Message> {
+    let id = participant_id.to_string();
+    let mut body = column![].spacing(size::S1);
+    body = body.push(
+        row![
+            text(label.to_string()).size(11),
+            iced::widget::Space::new().width(Length::Fill),
+            breakout_small_button(
+                tokens,
+                breakout_room_label(lang, current),
+                Some(Message::Breakout(BreakoutMsg::AssignOpen(id.clone()))),
+                open,
+            ),
+        ]
+        .spacing(size::S2)
+        .align_y(Alignment::Center),
+    );
+    if open {
+        let mut choices = row![].spacing(size::S1);
+        for room in 0..=rooms {
+            let pick = if moving {
+                Message::Breakout(BreakoutMsg::MoveParticipant(id.clone(), room))
+            } else {
+                Message::Breakout(BreakoutMsg::Assign(id.clone(), room))
+            };
+            choices = choices.push(breakout_small_button(
+                tokens,
+                breakout_room_label(lang, room),
+                Some(pick),
+                room == current,
+            ));
+        }
+        body = body.push(choices);
+    }
+    body.into()
+}
+
+/// The host's setup form, drawn while no session is active.
+fn breakout_setup_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let setup = &app.breakout.setup;
+    let mut body = column![].spacing(size::S2).width(Length::Fill);
+
+    body = body.push(breakout_section(tokens, lang, K::BreakoutRooms));
+    body = body.push(
+        row![
+            breakout_small_button(
+                tokens,
+                i18n::t(lang, K::BreakoutFewer).to_string(),
+                Some(Message::Breakout(BreakoutMsg::RoomsDelta(-1))),
+                false,
+            ),
+            text(setup.rooms.to_string()).size(13),
+            breakout_small_button(
+                tokens,
+                i18n::t(lang, K::BreakoutMore).to_string(),
+                Some(Message::Breakout(BreakoutMsg::RoomsDelta(1))),
+                false,
+            ),
+        ]
+        .spacing(size::S2)
+        .align_y(Alignment::Center),
+    );
+
+    body = body.push(breakout_section(tokens, lang, K::BreakoutMode));
+    let mut modes = row![].spacing(size::S1);
+    for (mode, key) in [
+        (AssignmentMode::Auto, K::BreakoutModeAuto),
+        (AssignmentMode::Manual, K::BreakoutModeManual),
+        (AssignmentMode::SelfSelect, K::BreakoutModeSelf),
+    ] {
+        modes = modes.push(breakout_small_button(
+            tokens,
+            i18n::t(lang, key).to_string(),
+            Some(Message::Breakout(BreakoutMsg::SetMode(mode))),
+            setup.mode == mode,
+        ));
+    }
+    body = body.push(modes);
+
+    body = body.push(breakout_section(tokens, lang, K::BreakoutDuration));
+    let mut durations = row![].spacing(size::S1).align_y(Alignment::Center);
+    for minutes in [5u32, 10, 15, 30] {
+        let secs = minutes * 60;
+        durations = durations.push(breakout_small_button(
+            tokens,
+            i18n::fill(
+                i18n::t(lang, K::BreakoutMinutes),
+                &[("n", minutes.to_string())],
+            ),
+            Some(Message::Breakout(BreakoutMsg::SetDuration(secs))),
+            setup.duration_secs == secs,
+        ));
+    }
+    durations = durations.push(
+        text_input(
+            i18n::t(lang, K::BreakoutCustomMinutes),
+            &setup.custom_minutes,
+        )
+        .width(Length::Fixed(130.0))
+        .padding([size::S1, size::S2])
+        .on_input(|value| Message::Breakout(BreakoutMsg::CustomMinutes(value)))
+        .on_submit(Message::Breakout(BreakoutMsg::CustomMinutesSubmit))
+        .style(move |_, status| style::field(tokens, status)),
+    );
+    durations = durations.push(breakout_small_button(
+        tokens,
+        i18n::t(lang, K::BreakoutSetDuration).to_string(),
+        Some(Message::Breakout(BreakoutMsg::CustomMinutesSubmit)),
+        false,
+    ));
+    body = body.push(durations);
+
+    body = body.push(breakout_section(tokens, lang, K::BreakoutCountdown));
+    let mut countdowns = row![].spacing(size::S1);
+    for secs in [15u16, 30, 60] {
+        countdowns = countdowns.push(breakout_small_button(
+            tokens,
+            i18n::fill(
+                i18n::t(lang, K::BreakoutSeconds),
+                &[("n", secs.to_string())],
+            ),
+            Some(Message::Breakout(BreakoutMsg::SetCountdown(secs))),
+            setup.countdown_secs == secs,
+        ));
+    }
+    body = body.push(countdowns);
+
+    for k in 1..=setup.rooms {
+        body = body.push(
+            row![
+                text(i18n::fill(
+                    i18n::t(lang, K::BreakoutRoomTitle),
+                    &[("k", k.to_string())],
+                ))
+                .size(11)
+                .width(Length::Fixed(120.0)),
+                text_input("", setup.title(k))
+                    .width(Length::Fill)
+                    .padding([size::S1, size::S2])
+                    .on_input(move |value| Message::Breakout(BreakoutMsg::TitleInput(k, value)))
+                    .style(move |_, status| style::field(tokens, status)),
+            ]
+            .spacing(size::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    if setup.mode == AssignmentMode::Manual {
+        body = body.push(breakout_section(tokens, lang, K::BreakoutAssignments));
+        for entry in &app.roster {
+            body = body.push(breakout_disclosure_row(
+                tokens,
+                lang,
+                &entry.participant_id,
+                &entry.name,
+                setup.assignment(&entry.participant_id),
+                setup.rooms,
+                app.breakout.move_open.as_deref() == Some(entry.participant_id.as_str()),
+                false,
+            ));
+        }
+    }
+
+    body = body.push(breakout_small_button(
+        tokens,
+        i18n::t(lang, K::BreakoutOpen).to_string(),
+        Some(Message::Breakout(BreakoutMsg::OpenSession)),
+        false,
+    ));
+    body.into()
+}
+
+/// The host's live-session view: per-room rosters, Move disclosures, the
+/// broadcast composer and the session-wide controls.
+fn breakout_active_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let ui = &app.breakout;
+    let now = crate::app::reaction_now_ms();
+    let remaining = ui.remaining_secs(now);
+    let rooms = ui.tree.rooms.len().min(usize::from(u8::MAX)) as u8;
+    let mut body = column![].spacing(size::S2).width(Length::Fill);
+
+    body = body.push(
+        text(i18n::fill(
+            i18n::t(lang, K::BreakoutSessionInfo),
+            &[
+                ("n", ui.tree.rooms.len().to_string()),
+                ("time", format_mmss(remaining)),
+            ],
+        ))
+        .size(11)
+        .color(color(tokens.text_muted)),
+    );
+
+    for room in &ui.tree.rooms {
+        let members = ui
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.rooms.iter().find(|view| view.index == room.index));
+        let mut card = column![
+            row![
+                text(room.title.as_str()).size(13),
+                text(breakout_room_label(lang, room.index))
+                    .size(10)
+                    .color(color(tokens.text_muted)),
+                iced::widget::Space::new().width(Length::Fill),
+                text(i18n::fill(
+                    i18n::t(lang, K::BreakoutPeopleCount),
+                    &[("n", room.member_count.to_string())],
+                ))
+                .size(11)
+                .color(color(tokens.text_muted)),
+                breakout_small_button(
+                    tokens,
+                    i18n::t(lang, K::BreakoutJoin).to_string(),
+                    Some(Message::Breakout(BreakoutMsg::JoinRoom(room.index))),
+                    false,
+                ),
+            ]
+            .spacing(size::S2)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(size::S1);
+        if let Some(view) = members {
+            for member in &view.members {
+                card = card.push(breakout_disclosure_row(
+                    tokens,
+                    lang,
+                    &member.participant_id,
+                    &member.name,
+                    view.index,
+                    rooms,
+                    ui.move_open.as_deref() == Some(member.participant_id.as_str()),
+                    true,
+                ));
+            }
+        }
+        body = body.push(
+            container(card)
+                .padding(size::S2)
+                .width(Length::Fill)
+                .style(move |_| style::inset(tokens)),
+        );
+    }
+
+    body = body.push(
+        text_input(i18n::t(lang, K::BreakoutBroadcast), &ui.announce_text)
+            .padding([size::S1, size::S2])
+            .on_input(|value| Message::Breakout(BreakoutMsg::AnnounceInput(value)))
+            .on_submit(Message::Breakout(BreakoutMsg::SendAnnouncement))
+            .style(move |_, status| style::field(tokens, status)),
+    );
+    body = body.push(
+        row![
+            breakout_small_button(
+                tokens,
+                i18n::t(lang, K::BreakoutSend).to_string(),
+                Some(Message::Breakout(BreakoutMsg::SendAnnouncement)),
+                false,
+            ),
+            breakout_small_button(
+                tokens,
+                i18n::t(lang, K::BreakoutExtend).to_string(),
+                Some(Message::Breakout(BreakoutMsg::Extend)),
+                false,
+            ),
+            breakout_small_button(
+                tokens,
+                i18n::t(lang, K::BreakoutCloseAll).to_string(),
+                Some(Message::Breakout(BreakoutMsg::CloseAll)),
+                false,
+            ),
+        ]
+        .spacing(size::S1),
+    );
+    if ui.snapshot.is_none() {
+        body = body.push(
+            text(i18n::t(lang, K::BreakoutNoState))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        );
+    }
+    body.into()
+}
+
+/// The help requests the host has not answered yet.
+fn breakout_help_alerts<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    app: &'a App,
+) -> Option<Element<'a, Message>> {
+    if app.breakout.help.is_empty() {
+        return None;
+    }
+    let mut list = column![
+        text(i18n::t(lang, K::BreakoutHelpTitle))
+            .size(11)
+            .color(color(tokens.text_muted))
+    ]
+    .spacing(size::S1);
+    for alert in app.breakout.help.iter() {
+        list = list.push(
+            row![
+                text(i18n::fill(
+                    i18n::t(lang, K::BreakoutHelpAlert),
+                    &[
+                        ("k", alert.room_index.to_string()),
+                        ("name", alert.requester_name.clone()),
+                    ],
+                ))
+                .size(11),
+                breakout_small_button(
+                    tokens,
+                    i18n::fill(
+                        i18n::t(lang, K::BreakoutJoinHelp),
+                        &[("k", alert.room_index.to_string())],
+                    ),
+                    Some(Message::Breakout(BreakoutMsg::HelpRoom(alert.room_index))),
+                    false,
+                ),
+            ]
+            .spacing(size::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    Some(list.into())
+}
+
+/// The host/member breakout manager, a modal card over the meeting.
+fn breakout_manager<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let ui = &app.breakout;
+    let header = row![
+        text(i18n::t(lang, K::BreakoutTitle)).size(14),
+        text(if ui.tree.active {
+            i18n::t(lang, K::BreakoutActive)
+        } else {
+            i18n::t(lang, K::BreakoutSetup)
+        })
+        .size(11)
+        .color(color(tokens.text_muted)),
+        iced::widget::Space::new().width(Length::Fill),
+        button(text(i18n::t(lang, K::CommonClose)).size(12))
+            .padding([size::S1, size::S2])
+            .on_press(Message::Breakout(BreakoutMsg::CloseManager))
+            .style(move |_, status| style::outlined(tokens, status)),
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let mut panel = column![header].spacing(size::S2).width(Length::Fill);
+    if let Some(notice) = &ui.notice {
+        panel = panel.push(
+            row![
+                text(notice.as_str()).size(11).color(color(tokens.danger)),
+                breakout_small_button(
+                    tokens,
+                    i18n::t(lang, K::CommonDismiss).to_string(),
+                    Some(Message::Breakout(BreakoutMsg::DismissNotice)),
+                    false,
+                ),
+            ]
+            .spacing(size::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    panel = panel.push(if ui.tree.active {
+        breakout_active_body(tokens, lang, app)
+    } else {
+        breakout_setup_body(tokens, lang, app)
+    });
+    if let Some(alerts) = breakout_help_alerts(tokens, lang, app) {
+        panel = panel.push(alerts);
+    }
+
+    let panel = container(panel)
+        .width(Length::Fixed(560.0))
+        .padding(size::S4)
+        .style(move |_| style::inset(tokens))
+        .id(breakout_panel_id());
+    container(panel)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+}
+
+/// The room-switch overlay: covers the meeting while the old room drains and
+/// the target joins, so a stale control is never offered (the handlers guard
+/// them as well).
+fn breakout_transition_overlay<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    app: &'a App,
+) -> Element<'a, Message> {
+    let ui = &app.breakout;
+    let sentence = if ui.pending_fallback {
+        i18n::t(lang, K::BreakoutMovingMain).to_string()
+    } else {
+        match ui.transition_room() {
+            Some(0) => i18n::t(lang, K::BreakoutMovingMain).to_string(),
+            Some(k) => i18n::fill(i18n::t(lang, K::BreakoutMoving), &[("k", k.to_string())]),
+            None => i18n::t(lang, K::BreakoutReconnecting).to_string(),
+        }
+    };
+    let card = container(
+        column![
+            text(sentence).size(16),
+            text(i18n::t(lang, K::BreakoutPleaseWait))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        ]
+        .spacing(size::S2),
+    )
+    .padding(size::S5)
+    .style(move |_| style::card(tokens));
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+}
+
+/// The compact in-breakout bar: the room and its clock, the help request with
+/// its cooldown, and the way back to Main.
+fn breakout_hud<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Option<Element<'a, Message>> {
+    let ui = &app.breakout;
+    if !ui.in_breakout() {
+        return None;
+    }
+    let now = crate::app::reaction_now_ms();
+    let remaining = ui.remaining_secs(now);
+    let ink = match countdown_tone(ui.is_closing(), remaining) {
+        TimerTone::Normal | TimerTone::Amber => tokens.text,
+        // The palette is monochrome; the final warning step is the one that
+        // spends the danger token.
+        TimerTone::Danger => tokens.danger,
+    };
+    let pill = container(
+        text(i18n::fill(
+            i18n::t(lang, K::BreakoutRoomPill),
+            &[
+                ("k", ui.my_room_index().to_string()),
+                ("time", format_mmss(remaining)),
+            ],
+        ))
+        .size(13)
+        .color(color(ink)),
+    )
+    .padding([size::S1, size::S3])
+    .style(move |_| style::badge(tokens));
+
+    let cooldown = ui.help_cooldown_secs(now);
+    let help_label = if cooldown > 0 {
+        i18n::fill(
+            i18n::t(lang, K::BreakoutHelpCooldown),
+            &[("n", cooldown.to_string())],
+        )
+    } else {
+        i18n::t(lang, K::BreakoutAskHelp).to_string()
+    };
+    let help = breakout_small_button(
+        tokens,
+        help_label,
+        (cooldown == 0).then_some(Message::Breakout(BreakoutMsg::AskHelp)),
+        false,
+    );
+    let back = breakout_small_button(
+        tokens,
+        i18n::t(lang, K::BreakoutReturnMain).to_string(),
+        Some(Message::Breakout(BreakoutMsg::ReturnToMain)),
+        false,
+    );
+    Some(
+        container(
+            row![pill, help, back]
+                .spacing(size::S2)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .into(),
+    )
+}
+
+/// The host broadcast, above the stage and out of the controls' way.
+fn breakout_toast<'a>(tokens: Tokens, app: &'a App) -> Option<Element<'a, Message>> {
+    let toast = app.breakout.toast.as_ref()?;
+    if !toast_alive(toast.started_ms, crate::app::reaction_now_ms()) {
+        return None;
+    }
+    let line = row![
+        text(toast.text.as_str()).size(12),
+        iced::widget::Space::new().width(Length::Fill),
+        button(text(i18n::t(app.lang, K::CommonClose)).size(11))
+            .padding([size::S1, size::S2])
+            .on_press(Message::Breakout(BreakoutMsg::DismissToast))
+            .style(move |_, status| style::quiet(tokens, status)),
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+    Some(
+        container(line)
+            .padding([size::S1, size::S3])
+            .style(move |_| style::badge(tokens))
+            .into(),
     )
 }
 

@@ -5,6 +5,17 @@
 // for this room...") rather than a generic failure.
 
 import { credentialFor } from "./session";
+import type {
+  BreakoutAnnounceRequest,
+  BreakoutCloseRequest,
+  BreakoutExtendRequest,
+  BreakoutJoinRequest,
+  BreakoutMoveRequest,
+  BreakoutOpenRequest,
+  BreakoutSnapshot,
+  BreakoutTreeState,
+  TransitionGrant,
+} from "./breakout";
 
 export type AuthMode = "anonymous" | "accounts";
 
@@ -58,6 +69,12 @@ export type Issued = {
   participant_id: string;
   token: string;
   has_passcode: boolean;
+  /**
+   * A breakout transition this credential must take (reconnect affinity:
+   * seated in Main while the breakout still holds an assignment). The room
+   * snapshot repeats it, so the client follows it from there.
+   */
+  transition?: TransitionGrant | null;
 };
 
 export async function api<T>(path: string, body?: unknown, token?: string): Promise<T> {
@@ -122,7 +139,13 @@ export async function createRoom(input: {
 /** Mint (or re-attach) the credential for a room. */
 export async function joinRoom(
   room: string,
-  input: { display_name: string; passcode?: string; token?: string },
+  input: {
+    display_name: string;
+    passcode?: string;
+    token?: string;
+    /** The short-lived grant a breakout move handed this client. */
+    transition_token?: string;
+  },
 ): Promise<Issued> {
   return api<Issued>(`/api/rooms/${encodeURIComponent(room)}/join`, {
     ...input,
@@ -226,4 +249,84 @@ export async function setSharePolicy(
 ): Promise<{ ok: boolean; status: number; error: string }> {
   const r = await participantPost(room, "share-policy", { policy });
   return { ok: r.ok, status: r.status, error: r.error };
+}
+
+/* -- breakout rooms -------------------------------------------------------- */
+
+/**
+ * The participant credential for a breakout call. The room in the path may be
+ * any room in the meeting tree (the server locates the token in the tree), so
+ * the caller may pass the token it holds even when the path names Main.
+ */
+function breakoutToken(room: string, token?: string): string | undefined {
+  return token ?? credentialFor(room)?.token;
+}
+
+function breakoutPath(room: string, verb: string): string {
+  return `/api/rooms/${encodeURIComponent(room)}/breakout${verb ? `/${verb}` : ""}`;
+}
+
+/** `GET /api/rooms/{id}/breakout` — the authoritative snapshot for the caller. */
+export async function breakoutStatus(room: string, token?: string): Promise<BreakoutSnapshot> {
+  return api<BreakoutSnapshot>(breakoutPath(room, ""), undefined, breakoutToken(room, token));
+}
+
+/** `POST /api/rooms/{id}/breakout/open` (host only). */
+export async function breakoutOpen(
+  room: string,
+  req: BreakoutOpenRequest,
+  token?: string,
+): Promise<BreakoutSnapshot> {
+  return api<BreakoutSnapshot>(breakoutPath(room, "open"), req, breakoutToken(room, token));
+}
+
+/** `POST /api/rooms/{id}/breakout/move` (host only). */
+export async function breakoutMove(
+  room: string,
+  req: BreakoutMoveRequest,
+  token?: string,
+): Promise<BreakoutTreeState | null> {
+  return api<BreakoutTreeState | null>(breakoutPath(room, "move"), req, breakoutToken(room, token));
+}
+
+/** `POST /api/rooms/{id}/breakout/join` (self-select, return, host hop). */
+export async function breakoutJoin(
+  room: string,
+  req: BreakoutJoinRequest,
+  token?: string,
+): Promise<BreakoutTreeState | null> {
+  return api<BreakoutTreeState | null>(breakoutPath(room, "join"), req, breakoutToken(room, token));
+}
+
+/** `POST /api/rooms/{id}/breakout/announce` (host only). */
+export async function breakoutAnnounce(
+  room: string,
+  req: BreakoutAnnounceRequest,
+  token?: string,
+): Promise<{ sent: boolean }> {
+  return api<{ sent: boolean }>(breakoutPath(room, "announce"), req, breakoutToken(room, token));
+}
+
+/** `POST /api/rooms/{id}/breakout/help` (a member seated in a breakout). */
+export async function breakoutHelp(room: string, token?: string): Promise<{ sent: boolean }> {
+  // The endpoint takes no body; `{}` keeps the shared helper on POST.
+  return api<{ sent: boolean }>(breakoutPath(room, "help"), {}, breakoutToken(room, token));
+}
+
+/** `POST /api/rooms/{id}/breakout/extend` (host only). */
+export async function breakoutExtend(
+  room: string,
+  req: BreakoutExtendRequest,
+  token?: string,
+): Promise<BreakoutTreeState | null> {
+  return api<BreakoutTreeState | null>(breakoutPath(room, "extend"), req, breakoutToken(room, token));
+}
+
+/** `POST /api/rooms/{id}/breakout/close` (host only). */
+export async function breakoutClose(
+  room: string,
+  req: BreakoutCloseRequest,
+  token?: string,
+): Promise<BreakoutTreeState | null> {
+  return api<BreakoutTreeState | null>(breakoutPath(room, "close"), req, breakoutToken(room, token));
 }

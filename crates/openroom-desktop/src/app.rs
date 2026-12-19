@@ -447,6 +447,11 @@ pub struct App {
     /// credit state machines of every running upload and download (see
     /// [`FilesState`]). Reset with the presence on every teardown.
     pub files: FilesState,
+    /// Breakout rooms: the tree/snapshot the socket reports, the transition
+    /// barrier that drains one room before joining the next, the help queue,
+    /// the broadcast toast and the host manager's draft (see
+    /// [`crate::breakout_ui`]). Reset with the presence on every teardown.
+    pub breakout: crate::breakout_ui::BreakoutUi,
 }
 
 impl App {
@@ -571,6 +576,7 @@ impl App {
             wb: WbState::default(),
             ann: AnnState::default(),
             files: FilesState::start(),
+            breakout: crate::breakout_ui::BreakoutUi::default(),
         };
 
         // The persisted settings seed the device picks the lobby and the
@@ -760,7 +766,7 @@ impl App {
     /// The pre-join lobby's preview is released first: its camera and microphone
     /// handles are closed, bounded, before the media thread opens them, which is
     /// the one stop-before-start order in the build ([lobby::handoff]).
-    fn enter_meeting(&mut self, name: &str, cam_on: bool, mic_on: bool) {
+    pub(crate) fn enter_meeting(&mut self, name: &str, cam_on: bool, mic_on: bool) {
         // The previous room's presence is over; the new one starts with an empty
         // drawer, no hand up, and no unread.
         clear_presence(self);
@@ -902,6 +908,10 @@ impl App {
     /// stops the thread; there is no "stop" message to forget. The media thread
     /// is told first, so a leave does not wait for its next pump.
     fn leave_meeting(&mut self) -> Task<Message> {
+        // A join reply still in flight (the breakout fallback is the one join
+        // that can be outstanding while the meeting screen is up) must never
+        // resurrect the meeting after this leave.
+        bump_join_seq(self);
         if let Some(meeting) = &mut self.meeting {
             meeting.grid.close();
             if let Some(live) = &meeting.live {
@@ -1053,7 +1063,7 @@ impl FilesState {
     /// End the meeting's file state: cancel every running transfer in the
     /// worker, forget the catalog and the pending offers. The worker itself
     /// survives for the next meeting.
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         for transfer_id in self.outgoing.keys().copied().collect::<Vec<_>>() {
             self.worker
                 .send(files_worker::Command::CancelUpload { transfer_id });
@@ -1100,7 +1110,7 @@ fn selection_from_stored(id: Option<&str>) -> DeviceSelection {
 /// value) and whenever the user abandons a join (PrejoinBack, Esc,
 /// ShareDone), so a late answer can never yank the user out of the
 /// screen they moved to.
-fn bump_join_seq(app: &mut App) {
+pub(crate) fn bump_join_seq(app: &mut App) {
     app.join_seq = app.join_seq.wrapping_add(1);
     if app.join_seq == 0 {
         app.join_seq = 1;
@@ -1123,7 +1133,7 @@ fn allocate_share_start(app: &mut App) -> u64 {
 /// End any in-flight share start: clear the active id and bump the
 /// counter past it, so a late chain reply carrying the old id can never
 /// match a future start either.
-fn invalidate_share_start(app: &mut App) {
+pub(crate) fn invalidate_share_start(app: &mut App) {
     app.active_share_start_id = None;
     app.share_start_id = app.share_start_id.wrapping_add(1);
     if app.share_start_id == 0 {
@@ -1144,7 +1154,7 @@ fn share_start_is_current(app: &App, id: u64) -> bool {
 /// the failure/end paths the meeting stays on screen over the synthetic
 /// grid, so its ticker and frames must survive — closing them there
 /// would leave the retained grid with no frames to tick.
-fn teardown_meeting_state(app: &mut App, close_grid: bool) {
+pub(crate) fn teardown_meeting_state(app: &mut App, close_grid: bool) {
     if close_grid && let Some(meeting) = &mut app.meeting {
         meeting.grid.close();
     }
@@ -1170,6 +1180,7 @@ fn teardown_meeting_state(app: &mut App, close_grid: bool) {
     app.reconnect_failed = false;
     app.net_jitter_p95_ms = 0.0;
     clear_presence(app);
+    app.breakout = crate::breakout_ui::BreakoutUi::default();
     app.panel = None;
 }
 
@@ -1460,6 +1471,9 @@ pub enum Message {
     /// immediate exit) so leaving — and the bounded camera shutdown on the way
     /// out — runs first; see `main.rs` and F8.
     CloseRequested,
+    /// The breakout-rooms UI: the dock control, the host manager, the member
+    /// HUD and the transition barrier's timer (see [`crate::breakout_ui`]).
+    Breakout(crate::breakout_ui::BreakoutMsg),
 }
 
 /// The Stage slot and the generation of the picture it currently shows, if any.
@@ -1512,11 +1526,18 @@ fn dock_mic_level(meeting: Option<&Meeting>) -> f32 {
 }
 
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
+    // A room switch in flight owns the meeting: the old room's dock actions
+    // (mic, share, chat, files, stage) would address a session that is
+    // already draining. Leave and the window close stay live.
+    if crate::breakout_ui::blocks_controls(app, &message) {
+        return Task::none();
+    }
     match message {
         Message::Net(event) => on_net(app, event),
         Message::Media(event) => return on_media(app, event),
         Message::FilesWorker(event) => return on_files_worker(app, event),
         Message::Lobby(event) => on_lobby(app, event),
+        Message::Breakout(msg) => return crate::breakout_ui::on_msg(app, msg),
         Message::Tick => {
             // The dock's meter is a display, not a signal: sample the capture
             // level once per frame-clock tick. `dock_mic_level` refuses a level
@@ -1589,6 +1610,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // deadline a transfer is aborted and its part file cancelled,
             // rather than left running forever.
             files_tick(app, reaction_now_ms());
+            // Breakout toast expiry and a barrier tick that the jitter Delay
+            // may have missed; a no-op outside a session.
+            crate::breakout_ui::on_tick(app);
         }
         Message::Presented(at) => {
             if let Some(probe) = &app.probe {
@@ -2034,6 +2058,16 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if let Some((_, delay)) = &app.copy {
         subs.push(delay.subscription().map(|_| Message::CopyExpired));
     }
+    if let Some(delay) = &app.breakout.jitter {
+        // The anti-herd wait is a one-shot sleep, not a busy loop: the
+        // barrier's connect is driven when this fires (and on the tick, if
+        // it fires late).
+        subs.push(
+            delay
+                .subscription()
+                .map(|_| Message::Breakout(crate::breakout_ui::BreakoutMsg::JitterElapsed)),
+        );
+    }
     if let Some(ticker) = &app.reaction_ticker {
         subs.push(ticker.subscription().map(|_| Message::ReactionTick));
     }
@@ -2101,20 +2135,29 @@ fn on_net(app: &mut App, event: net::Event) {
                 app.screen = Screen::Welcome;
             }
         },
-        net::Event::Joined(_, result) => match result {
-            Ok(issued) => {
-                let name = app.form.name.trim().to_string();
-                app.phase = JoinPhase::Seated(seat(&issued, Role::Guest, &name));
-                let cam = app.prejoin.cam;
-                let mic = app.prejoin.mic;
-                app.enter_meeting(&name, cam, mic);
+        net::Event::Joined(_, result) => {
+            // A join sent by the breakout transition (the target room, or the
+            // fallback to Main) is answered by the breakout module: it owns the
+            // seat swap and the barrier's acknowledgement.
+            if crate::breakout_ui::wants_join_reply(app) {
+                crate::breakout_ui::on_join_reply(app, result);
+                return;
             }
-            Err(error) => {
-                app.phase = JoinPhase::Failed(net::describe(&error));
-                app.notice = Some(notice_for_api(app.lang, &error));
-                app.screen = Screen::Prejoin;
+            match result {
+                Ok(issued) => {
+                    let name = app.form.name.trim().to_string();
+                    app.phase = JoinPhase::Seated(seat(&issued, Role::Guest, &name));
+                    let cam = app.prejoin.cam;
+                    let mic = app.prejoin.mic;
+                    app.enter_meeting(&name, cam, mic);
+                }
+                Err(error) => {
+                    app.phase = JoinPhase::Failed(net::describe(&error));
+                    app.notice = Some(notice_for_api(app.lang, &error));
+                    app.screen = Screen::Prejoin;
+                }
             }
-        },
+        }
         net::Event::Moderated(result) => {
             // A refusal is shown to the moderator on the meeting screen, with the
             // server's own reason; a success needs no UI here, because the room
@@ -2426,20 +2469,16 @@ fn whiteboard_redo(app: &mut App) {
 }
 
 /// Stop this client's own screen share at once — the toggle-share live
-/// branch's own sequence — so the whiteboard can take the stage. The
-/// server closing the board on a share start is the mirror rule owned by
-/// `start_share`.
-fn stop_own_share_for_whiteboard(app: &mut App) {
-    let Some(meeting) = &app.meeting else {
-        return;
-    };
-    let Some(live) = &meeting.live else {
-        return;
-    };
-    live.handle.send(media::Command::SetScreen {
-        on: false,
-        target: app.share_target.clone(),
-    });
+/// branch's own sequence. The whiteboard calls it to take the stage; a room
+/// switch calls it to drain the old room. The intent fields are cleared even
+/// with no live thread, so a late capture reply cannot re-arm a start.
+pub(crate) fn stop_own_share_for_whiteboard(app: &mut App) {
+    if let Some(handle) = media_handle(app) {
+        handle.send(media::Command::SetScreen {
+            on: false,
+            target: app.share_target.clone(),
+        });
+    }
     app.share_capture_intent = false;
     app.pending_capture_target = None;
     invalidate_share_start(app);
@@ -4812,7 +4851,7 @@ fn clear_presence(app: &mut App) {
 /// Close the share picker and forget any tab scan still in flight for it:
 /// a late ShareTabsReady landing after the close clears no loading line
 /// over a closed panel.
-fn close_share_picker(app: &mut App) {
+pub(crate) fn close_share_picker(app: &mut App) {
     app.share_picker_open = false;
     app.share_tabs_loading = false;
     app.share_tabs_gen = app.share_tabs_gen.wrapping_add(1);
@@ -4964,7 +5003,7 @@ fn toggle_share_audio(app: &mut App) -> Task<Message> {
 
 /// The live meeting's media handle, cloned so a caller can send a command
 /// without holding a borrow of `app`.
-fn media_handle(app: &App) -> Option<media::Handle> {
+pub(crate) fn media_handle(app: &App) -> Option<media::Handle> {
     app.meeting
         .as_ref()?
         .live
@@ -5621,6 +5660,12 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 | media::Event::Canvas(_)
                 | media::Event::Files(_)
                 | media::Event::DataChannelsReady { .. }
+                | media::Event::BreakoutSnapshot(_)
+                | media::Event::BreakoutTree(_)
+                | media::Event::BreakoutMove(_)
+                | media::Event::BreakoutAnnouncement { .. }
+                | media::Event::BreakoutHelp { .. }
+                | media::Event::BreakoutError(_)
                 | media::Event::Failed(_)
         )
     {
@@ -5771,6 +5816,37 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
         }
         media::Event::Canvas(msg) => handle_canvas_msg(app, msg),
         media::Event::Files(msg) => handle_file_msg(app, msg),
+        // The breakout state lands here; the breakout UI module owns what
+        // each frame means (the snapshot, the tree clock, the move barrier,
+        // announcements and help alerts).
+        media::Event::BreakoutSnapshot(snapshot) => {
+            crate::breakout_ui::on_breakout_snapshot(app, snapshot)
+        }
+        media::Event::BreakoutTree(tree) => crate::breakout_ui::on_breakout_tree(app, tree),
+        media::Event::BreakoutMove(directive) => {
+            crate::breakout_ui::on_breakout_move(app, directive)
+        }
+        media::Event::BreakoutAnnouncement {
+            session_id,
+            seq,
+            sender_id,
+            text,
+        } => crate::breakout_ui::on_breakout_announcement(app, session_id, seq, sender_id, text),
+        media::Event::BreakoutHelp {
+            session_id,
+            room_index,
+            requester_id,
+            requester_name,
+        } => crate::breakout_ui::on_breakout_help(
+            app,
+            session_id,
+            room_index,
+            requester_id,
+            requester_name,
+        ),
+        media::Event::BreakoutError(sentence) => {
+            crate::breakout_ui::on_breakout_error(app, sentence);
+        }
         media::Event::Mic(mic) => {
             if let Some(meeting) = &mut app.meeting {
                 meeting.mic = Some(mic);
@@ -5957,14 +6033,14 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
         }
 
         media::Event::Failed(message) => {
-            // Guarded like Ended/Removed: a failure for a session that is
-            // not live (already ended, or never started) must not overwrite
-            // whatever the user has moved on to. The window restore below
-            // runs either way, mirroring Removed/Ended.
-            if app
-                .meeting
-                .as_ref()
-                .is_some_and(|meeting| meeting.live.is_some())
+            // A failure while a breakout transition drains the old room is
+            // that room's media fact (a dead thread is what the drain waits
+            // for), not a reason to tear the meeting down mid-switch.
+            if !crate::breakout_ui::absorb_failed(app, &message)
+                && app
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|meeting| meeting.live.is_some())
             {
                 tracing::warn!(error = %message, "the media session reported a failure");
                 if let Some(meeting) = &mut app.meeting {
@@ -6012,10 +6088,14 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
         }
 
         media::Event::Ended => {
-            if app
-                .meeting
-                .as_ref()
-                .is_some_and(|meeting| meeting.live.is_some())
+            // While a breakout transition drains the old room, this Ended is
+            // the barrier's media fact, not the meeting's end: the room switch
+            // continues instead of tearing the meeting down.
+            if !crate::breakout_ui::absorb_ended(app)
+                && app
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|meeting| meeting.live.is_some())
             {
                 if let Some(meeting) = &mut app.meeting {
                     meeting.live = None;
@@ -6497,6 +6577,12 @@ fn on_fullscreen_toggle_key(app: &mut App) -> Task<Message> {
 /// call is the dock's Leave button alone. The decision itself is
 /// [`escape_action`]'s; this only carries it out.
 fn on_escape(app: &mut App) -> Task<Message> {
+    // The breakout manager is a modal like the others: Esc closes it before
+    // anything behind it. The transition overlay is not dismissible.
+    if app.breakout.manager_open {
+        app.breakout.manager_open = false;
+        return Task::none();
+    }
     match escape_action(
         app.screen,
         app.settings_open,
@@ -6640,6 +6726,7 @@ fn join_now(app: &mut App) {
             display_name: app.form.name.trim().to_string(),
             passcode: app.prejoin.passcode.clone(),
             token: None,
+            transition_token: None,
         },
     });
 }
@@ -6785,7 +6872,7 @@ fn offline_notice(lang: Lang) -> Notice {
 
 /// The seat a successful create or join produced. `name` is what the user
 /// typed; the token is the server's, kept inside a [`Secret`].
-fn seat(issued: &Issued, role: Role, name: &str) -> Seated {
+pub(crate) fn seat(issued: &Issued, role: Role, name: &str) -> Seated {
     Seated {
         room_id: issued.room_id.clone(),
         participant_id: issued.participant_id.clone(),
@@ -6893,6 +6980,7 @@ pub(crate) fn test_model(screen: Screen) -> App {
         reaction_ticker: None,
         data_channels_ready: (false, false, false),
         files: FilesState::for_tests(),
+        breakout: crate::breakout_ui::BreakoutUi::default(),
     }
 }
 
@@ -6983,6 +7071,7 @@ mod tests {
             wb: WbState::default(),
             ann: AnnState::default(),
             files: FilesState::for_tests(),
+            breakout: crate::breakout_ui::BreakoutUi::default(),
         }
     }
 
@@ -10470,6 +10559,7 @@ mod tests {
             participant_id: "p-1".into(),
             token: "tok_secret".into(),
             has_passcode: false,
+            transition: None,
         };
         let host = seat(&issued, Role::Host, "An");
         let guest = seat(&issued, Role::Guest, "An");
@@ -10548,6 +10638,7 @@ mod tests {
                 participant_id: "me".into(),
                 token: "tok_secret".into(),
                 has_passcode: false,
+                transition: None,
             },
             Role::Host,
             "An",
@@ -11142,6 +11233,7 @@ mod tests {
             participant_id: "p-1".into(),
             token: "tok_late".into(),
             has_passcode: false,
+            transition: None,
         };
 
         // Late Ok: must not yank the user out of Welcome into a meeting.
@@ -11541,6 +11633,7 @@ mod tests {
                 participant_id: "me".into(),
                 token: "tok_secret".into(),
                 has_passcode: false,
+                transition: None,
             },
             Role::Host,
             "An",
@@ -12105,6 +12198,7 @@ mod tests {
                 participant_id: "me".into(),
                 token: "tok_test".into(),
                 has_passcode: false,
+                transition: None,
             },
             Role::Guest,
             "An",

@@ -29,6 +29,10 @@ use openroom_proto::api::{
     CoHostBody, CreateRoom, Issued, JoinRoom, LockBody, Mode, Roster, SharePolicy, SharePolicyBody,
     StopShareBody, TargetBody, VideoKind,
 };
+use openroom_proto::breakout::{
+    BreakoutAnnounceRequest, BreakoutCloseRequest, BreakoutExtendRequest, BreakoutJoinRequest,
+    BreakoutMoveRequest, BreakoutOpenRequest, BreakoutSnapshot, BreakoutTreeState,
+};
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -634,6 +638,170 @@ impl<T: Transport> Api<T> {
         self.moderate(room_id, "share-policy", body, token)
     }
 
+    // -- breakout rooms -------------------------------------------------------
+
+    /// `GET /api/rooms/{id}/breakout` - the caller's authoritative breakout
+    /// snapshot for the room (or its meeting tree) they are seated in.
+    pub fn breakout_status(
+        &self,
+        room_id: &str,
+        token: &Secret,
+    ) -> Result<BreakoutSnapshot, ApiError> {
+        self.authed_json(
+            "GET",
+            &format!("/api/rooms/{}/breakout", encode_segment(room_id)),
+            None::<&()>,
+            token,
+        )
+    }
+
+    /// `POST /api/rooms/{id}/breakout/open` (host only) - open the breakout
+    /// session and answer with the caller's snapshot.
+    pub fn breakout_open(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        request: &BreakoutOpenRequest,
+    ) -> Result<BreakoutSnapshot, ApiError> {
+        self.authed_json(
+            "POST",
+            &format!("/api/rooms/{}/breakout/open", encode_segment(room_id)),
+            Some(request),
+            token,
+        )
+    }
+
+    /// `POST /api/rooms/{id}/breakout/move` (host only) - move one participant
+    /// between Main and a breakout room.
+    pub fn breakout_move(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        request: &BreakoutMoveRequest,
+    ) -> Result<Option<BreakoutTreeState>, ApiError> {
+        self.authed_json(
+            "POST",
+            &format!("/api/rooms/{}/breakout/move", encode_segment(room_id)),
+            Some(request),
+            token,
+        )
+    }
+
+    /// `POST /api/rooms/{id}/breakout/join` - self-select into a room, return
+    /// to Main, or the host hopping.
+    pub fn breakout_join(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        request: &BreakoutJoinRequest,
+    ) -> Result<Option<BreakoutTreeState>, ApiError> {
+        self.authed_json(
+            "POST",
+            &format!("/api/rooms/{}/breakout/join", encode_segment(room_id)),
+            Some(request),
+            token,
+        )
+    }
+
+    /// `POST /api/rooms/{id}/breakout/announce` (host only).
+    pub fn breakout_announce(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        text: &str,
+    ) -> Result<(), ApiError> {
+        let request = BreakoutAnnounceRequest {
+            text: text.to_string(),
+        };
+        self.authed_no_body(
+            &format!("/api/rooms/{}/breakout/announce", encode_segment(room_id)),
+            &request,
+            token,
+        )
+    }
+
+    /// `POST /api/rooms/{id}/breakout/help` - a member inside a breakout asks
+    /// the host for help (the server enforces the per-room cooldown).
+    pub fn breakout_help(&self, room_id: &str, token: &Secret) -> Result<(), ApiError> {
+        self.exchange_no_body(Request {
+            method: "POST",
+            path: format!("/api/rooms/{}/breakout/help", encode_segment(room_id)),
+            body: None,
+            bearer: Some(token.expose().to_string()),
+        })
+    }
+
+    /// `POST /api/rooms/{id}/breakout/extend` (host only).
+    pub fn breakout_extend(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        added_secs: u32,
+    ) -> Result<Option<BreakoutTreeState>, ApiError> {
+        self.authed_json(
+            "POST",
+            &format!("/api/rooms/{}/breakout/extend", encode_segment(room_id)),
+            Some(&BreakoutExtendRequest { added_secs }),
+            token,
+        )
+    }
+
+    /// `POST /api/rooms/{id}/breakout/close` (host only) - start the closing
+    /// countdown (or close at once with a zero countdown).
+    pub fn breakout_close(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        countdown_secs: u16,
+    ) -> Result<Option<BreakoutTreeState>, ApiError> {
+        self.authed_json(
+            "POST",
+            &format!("/api/rooms/{}/breakout/close", encode_segment(room_id)),
+            Some(&BreakoutCloseRequest { countdown_secs }),
+            token,
+        )
+    }
+
+    /// One authenticated JSON call: optional body in, JSON answer out.
+    fn authed_json<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<&B>,
+        token: &Secret,
+    ) -> Result<R, ApiError> {
+        let encoded = match body {
+            Some(body) => Some(
+                serde_json::to_vec(body)
+                    .map_err(|e| ApiError::Decode(format!("cannot encode {path}: {e}")))?,
+            ),
+            None => None,
+        };
+        self.exchange(Request {
+            method,
+            path: path.to_string(),
+            body: encoded,
+            bearer: Some(token.expose().to_string()),
+        })
+    }
+
+    /// An authenticated POST whose success body the caller does not need.
+    fn authed_no_body<B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+        token: &Secret,
+    ) -> Result<(), ApiError> {
+        let encoded = serde_json::to_vec(body)
+            .map_err(|e| ApiError::Decode(format!("cannot encode {path}: {e}")))?;
+        self.exchange_no_body(Request {
+            method: "POST",
+            path: path.to_string(),
+            body: Some(encoded),
+            bearer: Some(token.expose().to_string()),
+        })
+    }
+
     /// A moderation call that names one participant ([`TargetBody`]): mute,
     /// release, remove and host-transfer all share this shape.
     fn target_post(
@@ -793,6 +961,7 @@ mod tests {
                 display_name: "An".into(),
                 passcode: String::new(),
                 token: None,
+                transition_token: None,
             },
         )
         .unwrap();
@@ -1032,6 +1201,7 @@ mod tests {
                     display_name: "An".into(),
                     passcode: String::new(),
                     token: None,
+                    transition_token: None,
                 },
             )
             .unwrap_err();

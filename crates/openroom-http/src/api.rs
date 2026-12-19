@@ -60,6 +60,38 @@ pub fn router(app: AppShared) -> Router {
         .route("/api/rooms/{room_id}/share", post(start_share))
         .route("/api/rooms/{room_id}/stop-share", post(stop_share))
         .route("/api/rooms/{room_id}/share-policy", post(set_share_policy))
+        .route(
+            "/api/rooms/{room_id}/breakout",
+            get(crate::breakout::breakout_status),
+        )
+        .route(
+            "/api/rooms/{room_id}/breakout/open",
+            post(crate::breakout::breakout_open),
+        )
+        .route(
+            "/api/rooms/{room_id}/breakout/move",
+            post(crate::breakout::breakout_move),
+        )
+        .route(
+            "/api/rooms/{room_id}/breakout/join",
+            post(crate::breakout::breakout_join),
+        )
+        .route(
+            "/api/rooms/{room_id}/breakout/announce",
+            post(crate::breakout::breakout_announce),
+        )
+        .route(
+            "/api/rooms/{room_id}/breakout/help",
+            post(crate::breakout::breakout_help),
+        )
+        .route(
+            "/api/rooms/{room_id}/breakout/extend",
+            post(crate::breakout::breakout_extend),
+        )
+        .route(
+            "/api/rooms/{room_id}/breakout/close",
+            post(crate::breakout::breakout_close),
+        )
         .route("/api/media/stats", get(media_stats))
         .route("/api/mode", get(mode))
         .route("/healthz", get(|| async { "ok" }));
@@ -161,7 +193,7 @@ fn auth_error_status(e: &AuthError) -> StatusCode {
     }
 }
 
-fn json_error(status: StatusCode, msg: impl std::fmt::Display) -> Response {
+pub(crate) fn json_error(status: StatusCode, msg: impl std::fmt::Display) -> Response {
     (
         status,
         Json(serde_json::json!({ "error": msg.to_string() })),
@@ -219,10 +251,27 @@ fn room_error_status(e: &RoomServiceError) -> StatusCode {
             StatusCode::NOT_FOUND
         }
         RoomServiceError::Domain(_) => StatusCode::FORBIDDEN,
+        RoomServiceError::Breakout(e) => match e {
+            openroom_domain::breakout::BreakoutError::NotHost
+            | openroom_domain::breakout::BreakoutError::NotPermitted => StatusCode::FORBIDDEN,
+            openroom_domain::breakout::BreakoutError::HelpCooldown { .. } => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+            openroom_domain::breakout::BreakoutError::AlreadyOpen
+            | openroom_domain::breakout::BreakoutError::NotOpen
+            | openroom_domain::breakout::BreakoutError::ParentEnded => StatusCode::CONFLICT,
+            openroom_domain::breakout::BreakoutError::NoSuchRoom(_)
+            | openroom_domain::breakout::BreakoutError::RoomIndex(_)
+            | openroom_domain::breakout::BreakoutError::UnknownParticipant
+            | openroom_domain::breakout::BreakoutError::NotSeated => StatusCode::NOT_FOUND,
+            _ => StatusCode::UNPROCESSABLE_ENTITY,
+        },
+        RoomServiceError::BreakoutEntryRequired => StatusCode::FORBIDDEN,
+        RoomServiceError::TreeFull { .. } => StatusCode::FORBIDDEN,
     }
 }
 
-fn room_error(e: RoomServiceError) -> Response {
+pub(crate) fn room_error(e: RoomServiceError) -> Response {
     json_error(room_error_status(&e), e)
 }
 
@@ -422,6 +471,7 @@ async fn create_room(
             participant_id: creation.participant_id.as_str().to_string(),
             token: creation.token.expose().to_string(),
             has_passcode: passcode.is_some(),
+            transition: None,
         })
         .into_response(),
         Err(e) => room_error(e),
@@ -471,15 +521,22 @@ async fn join_room(
     } else {
         Some(c.passcode.as_str())
     };
-    match app
-        .rooms
-        .issue(&room_id, name, passcode, presented.as_ref(), now)
-    {
+    let ticket = match c.transition_token.as_deref() {
+        Some(tt) if !tt.is_empty() => {
+            app.rooms
+                .issue_breakout(&room_id, name, presented.as_ref(), tt, now)
+        }
+        _ => app
+            .rooms
+            .issue(&room_id, name, passcode, presented.as_ref(), now),
+    };
+    match ticket {
         Ok(ticket) => Json(Issued {
             room_id: room_id.clone(),
             participant_id: ticket.participant_id.as_str().to_string(),
             token: ticket.token.expose().to_string(),
             has_passcode: false,
+            transition: ticket.transition,
         })
         .into_response(),
         Err(e) => {

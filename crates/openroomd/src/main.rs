@@ -406,6 +406,7 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
     // of this function, before anything could read the time.
 
     spawn_meeting_clock(&app, &cfg.meetings);
+    spawn_breakout_clock(&app);
 
     tracing::info!(%listen, "openroomd up (http + ws + media)");
     let router = openroom_http::api::router(app);
@@ -528,6 +529,28 @@ fn spawn_meeting_clock(app: &Arc<App>, cfg: &MeetingsCfg) {
                     }
                     _ => {}
                 }
+            }
+        }
+    });
+}
+
+/// The server-side breakout clock: one-second granularity so open -> closing
+/// and closing -> hard-closed transitions happen on schedule even when the
+/// host has disconnected or no request arrives. Child-room reap runs here too.
+fn spawn_breakout_clock(app: &Arc<App>) {
+    let app = Arc::clone(app);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let effects = app.rooms.tick_breakouts(openroom_http::clock::now());
+            if effects.tree.is_some()
+                || !effects.moves.is_empty()
+                || !effects.ended_rooms.is_empty()
+                || !effects.binary.is_empty()
+            {
+                openroom_http::breakout::fanout_effects(&app, effects);
             }
         }
     });

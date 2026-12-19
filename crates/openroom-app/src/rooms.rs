@@ -68,6 +68,17 @@ pub enum RoomServiceError {
     ServerAtCapacity {
         max: u32,
     },
+    /// A breakout-room action was refused by the meeting-tree rules.
+    Breakout(openroom_domain::breakout::BreakoutError),
+    /// A breakout child room may only be entered through a valid transition
+    /// grant; a direct join (or an expired/reused token) is refused.
+    BreakoutEntryRequired,
+    /// The meeting tree (Main + active breakouts) is full: no new unique
+    /// participant may enter until someone leaves. Transfers of seated
+    /// participants never take this path.
+    TreeFull {
+        cap: u32,
+    },
     Store(String),
 }
 
@@ -83,6 +94,11 @@ impl std::fmt::Display for RoomServiceError {
             Self::ServerAtCapacity { max } => {
                 write!(f, "server at capacity ({max} live rooms); try again later")
             }
+            Self::Breakout(e) => write!(f, "{e}"),
+            Self::BreakoutEntryRequired => f.write_str(
+                "a breakout room can only be entered through a transition from the meeting",
+            ),
+            Self::TreeFull { cap } => write!(f, "room is full (cap {cap})"),
             Self::Store(e) => write!(f, "{e}"),
         }
     }
@@ -93,6 +109,12 @@ impl std::error::Error for RoomServiceError {}
 impl From<RoomError> for RoomServiceError {
     fn from(e: RoomError) -> Self {
         Self::Domain(e)
+    }
+}
+
+impl From<openroom_domain::breakout::BreakoutError> for RoomServiceError {
+    fn from(e: openroom_domain::breakout::BreakoutError) -> Self {
+        Self::Breakout(e)
     }
 }
 
@@ -223,19 +245,30 @@ pub struct RoomCreation {
 pub struct JoinTicket {
     pub participant_id: ParticipantId,
     pub token: ParticipantToken,
+    /// Set when a reconnect to the parent while a breakout session is open
+    /// finds an active assignment: the client follows this grant into its
+    /// child room instead of sitting in Main.
+    pub transition: Option<openroom_proto::breakout::TransitionGrant>,
 }
 
 /// How long an issued credential may wait for its socket. Long enough to
 /// survive a slow page load, short enough that abandoned tickets cannot pile
 /// up: the ticket is the only thing in this service that holds plaintext, and
 /// it only exists until the socket arrives.
-const TICKET_TTL: Duration = Duration::from_secs(120);
+pub(crate) const TICKET_TTL: Duration = Duration::from_secs(120);
 
-struct Ticket {
-    room_id: String,
-    participant_id: ParticipantId,
-    name: DisplayName,
-    issued_at: SystemTime,
+pub(crate) struct Ticket {
+    pub(crate) room_id: String,
+    pub(crate) participant_id: ParticipantId,
+    pub(crate) name: DisplayName,
+    pub(crate) issued_at: SystemTime,
+    /// True when redeeming a breakout transition grant: `attach` transfers the
+    /// participant's seat from wherever they sat to the ticket's room.
+    pub(crate) transfer: bool,
+    /// True when the credential was recognised as an identity already in the
+    /// meeting (a reconnect or a transfer). Such a participant is never
+    /// refused by the tree cap at attach: they were part of the tree before.
+    pub(crate) recognized: bool,
 }
 
 // -- persistence --------------------------------------------------------------
@@ -692,7 +725,7 @@ pub struct NewRoom<'a> {
 }
 
 pub struct RoomService {
-    rooms: Mutex<HashMap<String, Room>>,
+    pub(crate) rooms: Mutex<HashMap<String, Room>>,
     store: Arc<dyn RoomStore>,
     /// The deployment's live-room ceiling and idle window. Process-wide limits,
     /// not plan rules: they protect the box, so they are configured rather than
@@ -704,7 +737,10 @@ pub struct RoomService {
     /// Issued credentials waiting for their socket, keyed by digest. The only
     /// place in the service that holds a plaintext token, and only until it is
     /// redeemed.
-    tickets: Mutex<HashMap<TokenHash, Ticket>>,
+    pub(crate) tickets: Mutex<HashMap<TokenHash, Ticket>>,
+    /// Breakout sessions across the meeting tree: child room links, transition
+    /// grants and the server clock state that closes them.
+    pub(crate) breakout: Mutex<crate::breakout::BreakoutState>,
 }
 
 /// The deployment's live-room ceiling and its idle rule.
@@ -769,6 +805,7 @@ impl RoomService {
             limits,
             warned: Mutex::new(HashSet::new()),
             tickets: Mutex::new(HashMap::new()),
+            breakout: Mutex::new(crate::breakout::BreakoutState::default()),
         })
     }
 
@@ -889,49 +926,78 @@ impl RoomService {
         now: SystemTime,
     ) -> Result<JoinTicket, RoomServiceError> {
         let mut rooms = self.rooms.lock().unwrap();
-        let Some(room) = rooms.get_mut(room_id) else {
-            return Err(RoomServiceError::NoSuchRoom);
-        };
-        room.expire_if_due(now);
-        room.expire_if_idle(now, self.limits.idle_timeout);
-        if room.state() == RoomState::Ended {
-            return Err(RoomError::RoomEnded.into());
-        }
         let presented_hash = presented.map(|t| t.hash());
-        if let Some(h) = &presented_hash
-            && room.is_removed(h)
         {
-            return Err(RoomError::Removed.into());
+            let Some(room) = rooms.get_mut(room_id) else {
+                return Err(RoomServiceError::NoSuchRoom);
+            };
+            room.expire_if_due(now);
+            room.expire_if_idle(now, self.limits.idle_timeout);
+            if room.state() == RoomState::Ended {
+                return Err(RoomError::RoomEnded.into());
+            }
+            if let Some(h) = &presented_hash
+                && room.is_removed(h)
+            {
+                return Err(RoomError::Removed.into());
+            }
+            if room.locked()
+                && !presented_hash
+                    .as_ref()
+                    .is_some_and(|h| room.is_host_token(h))
+            {
+                return Err(RoomError::Locked.into());
+            }
+            if room.has_passcode()
+                && !passcode.is_some_and(|p| {
+                    crypto::verify_secret(p, room.passcode_hash().expect("checked"))
+                })
+            {
+                return Err(RoomError::Refused.into());
+            }
         }
-        if room.locked()
-            && !presented_hash
-                .as_ref()
-                .is_some_and(|h| room.is_host_token(h))
-        {
-            return Err(RoomError::Locked.into());
+        // Breakout tree rules: child rooms refuse direct joins; a newcomer to
+        // a full tree is refused; a recognised reconnect keeps its identity.
+        let identity = crate::breakout::check_issue(
+            &rooms,
+            &self.breakout,
+            room_id,
+            presented_hash.as_ref(),
+            now,
+        )?;
+        let (minted_id, token) = mint_identity();
+        let recognized = identity.is_some();
+        let participant_id = identity.unwrap_or(minted_id);
+        if recognized {
+            // Hold the returning member's slot until they actually attach.
+            crate::breakout::reserve_identity(&self.breakout, room_id, &participant_id, now);
         }
-        if room.has_passcode()
-            && !passcode
-                .is_some_and(|p| crypto::verify_secret(p, room.passcode_hash().expect("checked")))
-        {
-            return Err(RoomError::Refused.into());
-        }
-
-        let (participant_id, token) = mint_identity();
+        let token_hash = token.hash();
+        let transition = crate::breakout::finish_issue(
+            &rooms,
+            &self.breakout,
+            room_id,
+            &participant_id,
+            &token_hash,
+            now,
+        );
         let mut tickets = self.tickets.lock().unwrap();
         tickets.retain(|_, t| now.duration_since(t.issued_at).unwrap_or_default() < TICKET_TTL);
         tickets.insert(
-            token.hash(),
+            token_hash,
             Ticket {
                 room_id: room_id.to_string(),
                 participant_id: participant_id.clone(),
                 name,
                 issued_at: now,
+                transfer: false,
+                recognized,
             },
         );
         Ok(JoinTicket {
             participant_id,
             token,
+            transition,
         })
     }
 
@@ -950,22 +1016,23 @@ impl RoomService {
     ) -> Result<ParticipantId, RoomServiceError> {
         let hash = token.hash();
         let mut rooms = self.rooms.lock().unwrap();
-        let Some(room) = rooms.get_mut(room_id) else {
-            return Err(RoomServiceError::NoSuchRoom);
-        };
-        // A meeting that is over admits nobody, including a member whose seat
-        // is still in the restored state: the socket is a way *into* the
-        // room, and the room is finished.
-        room.expire_if_due(now);
-        room.expire_if_idle(now, self.limits.idle_timeout);
-        if room.state() == RoomState::Ended {
-            return Err(RoomError::RoomEnded.into());
-        }
-        if let Some(seated) = room.participant_by_token(&hash) {
-            return Ok(seated.id.clone());
-        }
-        if room.is_removed(&hash) {
-            return Err(RoomError::Removed.into());
+        {
+            let Some(room) = rooms.get_mut(room_id) else {
+                return Err(RoomServiceError::NoSuchRoom);
+            };
+            // A meeting that is over admits nobody, including a member whose
+            // seat is still in the restored state.
+            room.expire_if_due(now);
+            room.expire_if_idle(now, self.limits.idle_timeout);
+            if room.state() == RoomState::Ended {
+                return Err(RoomError::RoomEnded.into());
+            }
+            if let Some(seated) = room.participant_by_token(&hash) {
+                return Ok(seated.id.clone());
+            }
+            if room.is_removed(&hash) {
+                return Err(RoomError::Removed.into());
+            }
         }
         let ticket = {
             let mut tickets = self.tickets.lock().unwrap();
@@ -980,6 +1047,30 @@ impl RoomService {
             }
             tickets.remove(&hash).expect("checked above")
         };
+        if ticket.transfer {
+            crate::breakout::leave_tree_seats(&mut rooms, &ticket.participant_id, now);
+        } else if !ticket.recognized {
+            // Concurrent tickets can all have been minted below the cap; the
+            // seat is taken under the same locks as the count, so the ceiling
+            // holds here too. A recognised identity (a reconnect) was already
+            // part of the tree and is never locked out by a newcomer.
+            crate::breakout::check_attach(
+                &rooms,
+                &self.breakout,
+                room_id,
+                &ticket.participant_id,
+                now,
+            )?;
+        }
+        let Some(room) = rooms.get_mut(room_id) else {
+            return Err(RoomServiceError::NoSuchRoom);
+        };
+        // A breakout transition mints a fresh credential for the same logical
+        // participant. If that participant is the room's host, the room must
+        // follow the new credential or the returning host sits as a guest.
+        if ticket.transfer && ticket.participant_id == *room.host() {
+            room.adopt_host_token(hash);
+        }
         let seated = room.join(
             hash,
             ticket.participant_id,
@@ -988,6 +1079,7 @@ impl RoomService {
             now,
         )?;
         let id = seated.id.clone();
+        crate::breakout::release_reservation(&self.breakout, &id);
         self.persist(&rooms)?;
         Ok(id)
     }
@@ -1472,6 +1564,16 @@ impl RoomService {
     /// The room's health for an operator endpoint: a credential that is seated
     /// somewhere. There is no global account in anonymous mode, so "is this
     /// caller a real participant?" is answered by the rooms themselves.
+    /// The room a participant is currently seated in, scanning the registry.
+    /// Used by breakout fan-out to reach a member wherever in the meeting tree
+    /// they sit (including a host hopping through a child room).
+    pub fn room_of_participant(&self, participant: &ParticipantId) -> Option<String> {
+        let rooms = self.rooms.lock().unwrap();
+        rooms
+            .iter()
+            .find_map(|(id, room)| room.participant(participant).map(|_| id.clone()))
+    }
+
     pub fn resolve_anywhere(&self, token: &ParticipantToken) -> Option<(String, ParticipantId)> {
         let hash = token.hash();
         let rooms = self.rooms.lock().unwrap();
@@ -1495,8 +1597,16 @@ impl RoomService {
             .count()
     }
 
-    fn persist(&self, rooms: &HashMap<String, Room>) -> Result<(), RoomServiceError> {
-        let snapshots: Vec<RoomSnapshot> = rooms.values().map(Room::snapshot).collect();
+    pub(crate) fn persist(&self, rooms: &HashMap<String, Room>) -> Result<(), RoomServiceError> {
+        // Breakout child rooms are ephemeral: their session state is memory
+        // only, so a persisted child would come back after a restart as an
+        // ordinary room that admits direct joins (no session exists to know it
+        // is a child). They live and die with the server clock instead.
+        let snapshots: Vec<RoomSnapshot> = rooms
+            .values()
+            .filter(|room| !room.is_breakout_child())
+            .map(Room::snapshot)
+            .collect();
         self.store.save(&snapshots).map_err(RoomServiceError::Store)
     }
 }
@@ -1507,7 +1617,7 @@ impl RoomService {
 /// whose alphabet is RFC 6455's `token` production; hex is inside it, and the
 /// public id looks the same as the secret so an observer cannot tell which is
 /// which from the shape of the string.
-fn mint_identity() -> (ParticipantId, ParticipantToken) {
+pub(crate) fn mint_identity() -> (ParticipantId, ParticipantToken) {
     use std::fmt::Write;
     fn hex16() -> String {
         let mut bytes = [0u8; 16];

@@ -11,6 +11,7 @@
 //! ([`RoomIdPolicy`], also ADR-0019). Both come from the configuration file.
 
 pub mod api;
+pub mod breakout;
 pub mod clock;
 pub mod ratelimit;
 pub mod staticfiles;

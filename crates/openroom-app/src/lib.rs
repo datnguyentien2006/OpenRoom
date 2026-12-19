@@ -7,6 +7,7 @@
 //! call into this crate, never the reverse.
 
 pub mod auth;
+pub mod breakout;
 pub mod crypto;
 pub mod entitle;
 pub mod hub;

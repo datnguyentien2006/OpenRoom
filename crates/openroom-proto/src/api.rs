@@ -120,6 +120,12 @@ pub struct Issued {
     pub participant_id: String,
     pub token: String,
     pub has_passcode: bool,
+    /// A breakout transition this credential must take. Present when a seated
+    /// participant reconnects to the parent while its breakout is still open
+    /// (the reconnect-affinity path): the client joins `target_room_id` with
+    /// the token above and `transition_token` instead of staying here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<crate::breakout::TransitionGrant>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -132,6 +138,12 @@ pub struct JoinRoom {
     /// about yet (the third case is why it is presented at all).
     #[serde(default)]
     pub token: Option<String>,
+    /// The short-lived grant a breakout move handed this client. Required to
+    /// enter a breakout room; a grant naming another room is refused, so a
+    /// stale token is an error rather than silently ignored. Additive: a
+    /// client from before breakout rooms omits it and is admitted as always.
+    #[serde(default)]
+    pub transition_token: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

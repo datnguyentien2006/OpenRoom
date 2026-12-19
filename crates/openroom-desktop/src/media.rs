@@ -3231,6 +3231,42 @@ pub enum Command {
     /// stream. The send thread holds it until the channel drains (see
     /// [`SendCmd::FileChunk`]), so the UI never blocks on bulk data.
     SendFileChunk(Vec<u8>),
+    /// A breakout control-plane action. The HTTP call runs here, where the
+    /// transport already lives, and its answer or refusal arrives as a
+    /// breakout event: the UI never blocks on the network. `room` is the
+    /// meeting room the call addresses (Main for host controls, wherever the
+    /// caller sits for member actions).
+    Breakout {
+        room: String,
+        action: BreakoutAction,
+    },
+}
+
+/// The breakout calls the UI can ask for. Each maps to one endpoint on the
+/// server's breakout control plane (`openroom_http::breakout`); the
+/// authoritative answer always arrives over the room socket as a snapshot or
+/// tree update, so the call's own return value is only checked for refusal.
+#[derive(Clone, Debug)]
+pub enum BreakoutAction {
+    /// `GET /breakout` -- re-read the authoritative snapshot.
+    Refresh,
+    /// `POST /breakout/open` (host only).
+    Open(openroom_proto::breakout::BreakoutOpenRequest),
+    /// `POST /breakout/move` (host only).
+    Move {
+        participant_id: String,
+        room_index: u8,
+    },
+    /// `POST /breakout/join`: self-select, return to Main, or the host hop.
+    Join { room_index: u8 },
+    /// `POST /breakout/announce` (host only).
+    Announce(String),
+    /// `POST /breakout/help` (a member inside a breakout).
+    Help,
+    /// `POST /breakout/extend` (host only).
+    Extend(u32),
+    /// `POST /breakout/close` (host only).
+    Close { countdown_secs: u16 },
 }
 
 /// The microphone state the UI shows, read from the send path's one policy.
@@ -3392,6 +3428,37 @@ pub enum Event {
     /// or one chunk of file data on `or-files`. The app's file state machine
     /// (`crate::app`'s `FilesState`) owns what each variant means.
     Files(FileMsg),
+    /// The authoritative breakout snapshot for this participant: the tree this
+    /// room belongs to, its phase and clocks, this client's own position and
+    /// any reconnect-affinity transition grant. Sent right after the socket
+    /// opens and after every control-plane mutation.
+    BreakoutSnapshot(openroom_proto::breakout::BreakoutSnapshot),
+    /// The tree-wide breakout state, fanned out to every room on every
+    /// mutation. The UI clock and room list track it without a round-trip.
+    BreakoutTree(openroom_proto::breakout::BreakoutTreeState),
+    /// A move directive addressed to this participant only. It carries the
+    /// short-lived transition token, which is the one breakout value that must
+    /// never ride a room-wide channel and is never logged.
+    BreakoutMove(openroom_proto::breakout::BreakoutMoveDirective),
+    /// A host announcement, fanned out across the whole meeting tree. `seq` is
+    /// monotonic per session, so a duplicate delivery applies once.
+    BreakoutAnnouncement {
+        session_id: u32,
+        seq: u32,
+        sender_id: u64,
+        text: String,
+    },
+    /// A breakout member asked the host for help. Delivered only to the host,
+    /// wherever in the tree the host is sitting.
+    BreakoutHelp {
+        session_id: u32,
+        room_index: u8,
+        requester_id: u64,
+        requester_name: String,
+    },
+    /// A breakout control-plane call was refused or failed; the sentence is
+    /// for the user, not a log line.
+    BreakoutError(String),
 }
 
 /// A cheap, shareable handle to the media thread, in the shape of
@@ -4112,6 +4179,7 @@ pub(crate) fn reopen_seat_with_rejoin(
                 display_name: display_name.to_string(),
                 passcode: passcode.to_string(),
                 token: Some(old_token.to_string()),
+                transition_token: None,
             },
         )
         .map_err(|error| match error {
@@ -4128,6 +4196,56 @@ pub(crate) fn reopen_seat_with_rejoin(
             Err(ReopenError::Terminal(format!("HTTP {status}: {reason}")))
         }
         Err(error) => Err(ReopenError::Retryable(error.to_string())),
+    }
+}
+
+/// Run one breakout control-plane call on the media thread and surface a
+/// refusal as a [`Event::BreakoutError`]. A success needs no event of its own:
+/// the server's room-socket fan-out is the authoritative state, and the UI
+/// already listens for it.
+fn run_breakout_action(
+    api: &Api<TcpTransport>,
+    events: &UnboundedSender<Event>,
+    room: &str,
+    token_plain: &str,
+    action: BreakoutAction,
+) {
+    let token = Secret::new(token_plain.to_string());
+    let result: Result<(), ApiError> = match action {
+        BreakoutAction::Refresh => api.breakout_status(room, &token).map(|_| ()),
+        BreakoutAction::Open(request) => api.breakout_open(room, &token, &request).map(|_| ()),
+        BreakoutAction::Move {
+            participant_id,
+            room_index,
+        } => api
+            .breakout_move(
+                room,
+                &token,
+                &openroom_proto::breakout::BreakoutMoveRequest {
+                    participant_id,
+                    room_index,
+                },
+            )
+            .map(|_| ()),
+        BreakoutAction::Join { room_index } => api
+            .breakout_join(
+                room,
+                &token,
+                &openroom_proto::breakout::BreakoutJoinRequest { room_index },
+            )
+            .map(|_| ()),
+        BreakoutAction::Announce(text) => api.breakout_announce(room, &token, &text),
+        BreakoutAction::Help => api.breakout_help(room, &token),
+        BreakoutAction::Extend(added_secs) => {
+            api.breakout_extend(room, &token, added_secs).map(|_| ())
+        }
+        BreakoutAction::Close { countdown_secs } => {
+            api.breakout_close(room, &token, countdown_secs).map(|_| ())
+        }
+    };
+    if let Err(error) = result {
+        tracing::warn!(room, error = %error, "breakout action refused");
+        let _ = events.unbounded_send(Event::BreakoutError(error.to_string()));
     }
 }
 
@@ -4244,6 +4362,9 @@ fn run_inner(
     let mut share_signals = seat.share();
     // The room's live presence (roster, chat, hand), polled below for the UI.
     let mut presence_signals = seat.presence();
+    // The breakout frames (tree state, snapshot, move directives, host
+    // announcements and help alerts), polled on the same cadence.
+    let mut breakout_signals = seat.breakout();
     // The socket's write half, for reporting this client's own hand and chat.
     // Cloned into the send path below for the microphone reports, so this copy is
     // free to keep here and drive from the loop.
@@ -4598,6 +4719,8 @@ fn run_inner(
     let mut last_room: Option<RoomState> = None;
     let mut last_room_version = 0u64;
     let mut last_presence_poll = Instant::now();
+    let mut last_breakout_version = 0u64;
+    let mut last_breakout_poll = Instant::now();
     // The active-speaker detector: this client's own microphone level, sampled
     // and smoothed, reported to the room only when the derived flag changes.
     let mut last_speaking_poll = Instant::now();
@@ -4729,6 +4852,23 @@ fn run_inner(
                     p.send_file_chunk(bytes);
                 } else {
                     tracing::debug!("file chunk dropped: no publisher");
+                }
+            }
+            Ok(Command::Breakout { room, action }) => {
+                // The startup `Api` moved into the deferred subscriber offer;
+                // breakout calls are rare, so a fresh transport from the
+                // retained base is cheaper than keeping a second one alive.
+                match TcpTransport::parse(&base_retained) {
+                    Ok(transport) => run_breakout_action(
+                        &Api::new(transport),
+                        events,
+                        &room,
+                        &token_plain,
+                        action,
+                    ),
+                    Err(error) => {
+                        let _ = events.unbounded_send(Event::BreakoutError(error.to_string()));
+                    }
                 }
             }
             Ok(Command::SetCamEnabled(on)) => {
@@ -5429,6 +5569,43 @@ fn run_inner(
             }
         }
 
+        // The breakout frames, read off the same seat reader on their own poll.
+        // Version-gated like presence: an unchanged tree costs no clone, and a
+        // whole drain goes to the UI when it moved.
+        if now.duration_since(last_breakout_poll) >= PRESENCE_POLL {
+            last_breakout_poll = now;
+            let version = breakout_signals.version();
+            if version != last_breakout_version {
+                last_breakout_version = version;
+                let update = breakout_signals.drain();
+                if let Some(snapshot) = update.snapshot {
+                    let _ = events.unbounded_send(Event::BreakoutSnapshot(snapshot));
+                }
+                if let Some(tree) = update.tree {
+                    let _ = events.unbounded_send(Event::BreakoutTree(tree));
+                }
+                for directive in update.moves {
+                    let _ = events.unbounded_send(Event::BreakoutMove(directive));
+                }
+                for a in update.announcements {
+                    let _ = events.unbounded_send(Event::BreakoutAnnouncement {
+                        session_id: a.session_id,
+                        seq: a.seq,
+                        sender_id: a.sender_id,
+                        text: a.text,
+                    });
+                }
+                for h in update.help {
+                    let _ = events.unbounded_send(Event::BreakoutHelp {
+                        session_id: h.session_id,
+                        room_index: h.room_index,
+                        requester_id: h.requester_id,
+                        requester_name: h.requester_name,
+                    });
+                }
+            }
+        }
+
         // The active-speaker signal: this client's own microphone level, sampled
         // and held. Only a publishing client can be speaking (a subscribe-only
         // meeting has no microphone), and only a transition reaches the wire, so
@@ -5741,6 +5918,7 @@ fn run_inner(
                                         mic_signals = seat.mic();
                                         share_signals = seat.share();
                                         presence_signals = seat.presence();
+                                        breakout_signals = seat.breakout();
                                         outbox = seat.outbox();
                                         mic_signals.seed_local_mic_muted(self_muted);
                                         if let Some(off) = camera_reported_off {
@@ -5750,6 +5928,7 @@ fn run_inner(
                                         share_seen = false;
                                         last_room = None;
                                         last_room_version = 0;
+                                        last_breakout_version = 0;
                                         me = new_id.clone();
                                         token_plain = new_token.clone();
                                         publishers.clear();
@@ -5792,6 +5971,7 @@ fn run_inner(
                             mic_signals = seat.mic();
                             share_signals = seat.share();
                             presence_signals = seat.presence();
+                            breakout_signals = seat.breakout();
                             outbox = seat.outbox();
                             mic_signals.seed_local_mic_muted(self_muted);
                             if let Some(off) = camera_reported_off {
@@ -5801,6 +5981,7 @@ fn run_inner(
                             share_seen = false;
                             last_room = None;
                             last_room_version = 0;
+                            last_breakout_version = 0;
                         }
                         Err(ReopenError::TerminalRemoved) => {
                             removed_terminal = true;

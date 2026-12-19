@@ -21,6 +21,8 @@ export const ICONS = {
     '<rect x="2.5" y="4.5" width="19" height="13" rx="2.5"/><path d="M12 14V8"/><path d="M9.5 10.5L12 8l2.5 2.5"/><path d="M8 20.5h8"/>',
   people:
     '<circle cx="9" cy="8.5" r="3.2"/><path d="M3.5 19a5.5 5.5 0 0111 0"/><path d="M16 5.7a3.2 3.2 0 010 5.6"/><path d="M17.5 19a5.5 5.5 0 00-2-4.2"/>',
+  rooms:
+    '<rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/>',
   chat:
     '<path d="M20.5 12.2c0 4-3.8 7.2-8.5 7.2a10 10 0 01-2.6-.3L4.5 21l1.2-3.4A6.9 6.9 0 013.5 12.2C3.5 8.2 7.3 5 12 5s8.5 3.2 8.5 7.2z"/>',
   more:

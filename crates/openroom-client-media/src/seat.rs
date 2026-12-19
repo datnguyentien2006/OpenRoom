@@ -48,6 +48,7 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 
 use openroom_client_core::http::encode_segment;
 use openroom_client_core::secret::Secret;
+use openroom_proto::breakout::BreakoutMoveDirective;
 use openroom_proto::ws::{
     ChatLine, ClientMsg, RosterEntry, SUBPROTOCOL, ServerMsg, TOKEN_PROTOCOL_PREFIX,
 };
@@ -606,6 +607,232 @@ fn mode_code(mute_mode: &str) -> u8 {
     }
 }
 
+/// The breakout state the room socket reports, shared with the media loop.
+///
+/// The reader thread applies the breakout frames; the media loop drains the
+/// inbox once a tick and turns each item into a UI event. The queues are
+/// bounded and deduplicated because the same mutation can arrive twice (a WS
+/// frame and an `or-rel` mirror), and a duplicate move directive would
+/// otherwise trigger a second room transition.
+#[derive(Debug, Default)]
+pub struct BreakoutSignals {
+    inner: Mutex<BreakoutInbox>,
+    /// Bumped on every applied frame, so a poller can skip the drain when
+    /// nothing arrived.
+    version: AtomicU64,
+}
+
+/// Most pending move directives kept: a move supersedes an older one for the
+/// same participant, so a handful is all a transition can consume.
+const MAX_PENDING_MOVES: usize = 4;
+/// Most pending announcements kept.
+const MAX_PENDING_ANNOUNCEMENTS: usize = 4;
+/// Most pending help alerts kept, matching the desktop's help queue cap.
+const MAX_PENDING_HELP: usize = 10;
+
+#[derive(Debug, Default)]
+struct BreakoutInbox {
+    snapshot: Option<openroom_proto::breakout::BreakoutSnapshot>,
+    tree: Option<openroom_proto::breakout::BreakoutTreeState>,
+    moves: VecDeque<BreakoutMoveDirective>,
+    announcements: VecDeque<BreakoutAnnouncement>,
+    help: VecDeque<BreakoutHelpAlert>,
+    /// The last move applied, for deduplication against its `or-rel` mirror.
+    last_move: Option<(u32, u64, u8)>,
+    /// The newest snapshot and tree applied, kept across drains so a replayed
+    /// frame can never rewind state the UI already showed.
+    last_snapshot: Option<(u32, u64)>,
+    last_tree: Option<(u32, u64, u8)>,
+}
+
+/// The terminal rank of a tree phase: open, then closing, and the inactive
+/// state is the end of a session rather than a step before open.
+fn phase_rank(phase: &str) -> u8 {
+    match phase {
+        "inactive" => 0,
+        "open" => 1,
+        _ => 2,
+    }
+}
+
+/// Whether `(session_id, revision)` is news against the last applied pair. An
+/// inactive answer (`session_id == 0`) is the terminal state and is always
+/// accepted: it is what a closed session broadcasts.
+fn is_newer(last: Option<(u32, u64)>, session_id: u32, revision: u64) -> bool {
+    match last {
+        None => true,
+        Some(_) if session_id == 0 => true,
+        Some((last_session, last_revision)) => {
+            session_id > last_session || (session_id == last_session && revision >= last_revision)
+        }
+    }
+}
+
+/// One host announcement, as the socket delivered it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BreakoutAnnouncement {
+    pub session_id: u32,
+    pub seq: u32,
+    pub sender_id: u64,
+    pub text: String,
+}
+
+/// One help request for the host's queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BreakoutHelpAlert {
+    pub session_id: u32,
+    pub room_index: u8,
+    pub requester_id: u64,
+    pub requester_name: String,
+}
+
+/// What one drain of the breakout inbox yielded.
+#[derive(Clone, Debug, Default)]
+pub struct BreakoutUpdate {
+    pub snapshot: Option<openroom_proto::breakout::BreakoutSnapshot>,
+    pub tree: Option<openroom_proto::breakout::BreakoutTreeState>,
+    pub moves: Vec<BreakoutMoveDirective>,
+    pub announcements: Vec<BreakoutAnnouncement>,
+    pub help: Vec<BreakoutHelpAlert>,
+}
+
+impl BreakoutUpdate {
+    /// Whether anything at all was delivered.
+    pub fn is_empty(&self) -> bool {
+        self.snapshot.is_none()
+            && self.tree.is_none()
+            && self.moves.is_empty()
+            && self.announcements.is_empty()
+            && self.help.is_empty()
+    }
+}
+
+impl BreakoutSignals {
+    /// Apply one server message. Only the breakout frames matter here;
+    /// everything else is presence the sibling signals own.
+    fn on_msg(&self, msg: &ServerMsg) {
+        let mut inbox = self.inner.lock().expect("breakout signals");
+        match msg {
+            ServerMsg::BreakoutSnapshot { snapshot } => {
+                // Only ever forward: a stale snapshot (a replayed frame from
+                // before the last mutation) must not rewind the UI's phase.
+                if is_newer(inbox.last_snapshot, snapshot.session_id, snapshot.revision) {
+                    inbox.last_snapshot = Some((snapshot.session_id, snapshot.revision));
+                    inbox.snapshot = Some(snapshot.clone());
+                }
+            }
+            ServerMsg::BreakoutTree { tree } => {
+                let rank = phase_rank(&tree.phase);
+                let accept = match inbox.last_tree {
+                    None => true,
+                    Some(_) if tree.session_id == 0 => true,
+                    Some((last_session, last_revision, last_rank)) => {
+                        if tree.session_id != last_session {
+                            // Sessions only ever move forward (ids are never
+                            // reused); an older one is a replay.
+                            tree.session_id > last_session
+                        } else {
+                            // Within one session the phase never goes back
+                            // (open -> closing), whatever the revision says.
+                            rank >= last_rank
+                                && (tree.revision > last_revision
+                                    || (tree.revision == last_revision && rank >= last_rank))
+                        }
+                    }
+                };
+                if accept {
+                    inbox.last_tree = Some((tree.session_id, tree.revision, rank));
+                    inbox.tree = Some(tree.clone());
+                }
+            }
+            ServerMsg::BreakoutMove { directive } => {
+                let key = (
+                    directive.session_id,
+                    directive.revision,
+                    directive.target_room_index,
+                );
+                // The revision only moves forward, so a duplicate (the same
+                // directive over WS and or-rel) and a stale replay are both
+                // refused by one monotonic comparison.
+                if inbox.last_move.is_some_and(|last| key <= last) {
+                    // Not news: the barriered transition already consumed it.
+                } else {
+                    inbox.last_move = Some(key);
+                    if inbox.moves.len() >= MAX_PENDING_MOVES {
+                        inbox.moves.pop_front();
+                    }
+                    inbox.moves.push_back(directive.clone());
+                }
+            }
+            ServerMsg::BreakoutAnnouncement {
+                session_id,
+                seq,
+                sender_id,
+                text,
+            } => {
+                if !inbox
+                    .announcements
+                    .iter()
+                    .any(|held| held.session_id == *session_id && held.seq == *seq)
+                {
+                    if inbox.announcements.len() >= MAX_PENDING_ANNOUNCEMENTS {
+                        inbox.announcements.pop_front();
+                    }
+                    inbox.announcements.push_back(BreakoutAnnouncement {
+                        session_id: *session_id,
+                        seq: *seq,
+                        sender_id: *sender_id,
+                        text: text.clone(),
+                    });
+                }
+            }
+            ServerMsg::BreakoutHelp {
+                session_id,
+                room_index,
+                requester_id,
+                requester_name,
+            } => {
+                // The host's queue is per room: a second alert from the same
+                // room replaces the first rather than stacking.
+                inbox.help.retain(|held| {
+                    !(held.session_id == *session_id && held.room_index == *room_index)
+                });
+                if inbox.help.len() >= MAX_PENDING_HELP {
+                    inbox.help.pop_front();
+                }
+                inbox.help.push_back(BreakoutHelpAlert {
+                    session_id: *session_id,
+                    room_index: *room_index,
+                    requester_id: *requester_id,
+                    requester_name: requester_name.clone(),
+                });
+            }
+            _ => return,
+        }
+        drop(inbox);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// A monotonically increasing count of applied breakout frames. A poller
+    /// reads it first and only drains when it changed.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// Take everything received since the last drain. Called once a tick by
+    /// the media loop, which turns each item into a UI event.
+    pub fn drain(&self) -> BreakoutUpdate {
+        let mut inbox = self.inner.lock().expect("breakout signals");
+        BreakoutUpdate {
+            snapshot: inbox.snapshot.take(),
+            tree: inbox.tree.take(),
+            moves: inbox.moves.drain(..).collect(),
+            announcements: inbox.announcements.drain(..).collect(),
+            help: inbox.help.drain(..).collect(),
+        }
+    }
+}
+
 /// A held room socket. Dropping it leaves the room and joins the reader.
 pub struct Seat {
     stop: Arc<AtomicBool>,
@@ -615,6 +842,7 @@ pub struct Seat {
     mic: Arc<MicSignals>,
     share: Arc<ShareSignals>,
     presence: Arc<PresenceSignals>,
+    breakout: Arc<BreakoutSignals>,
     out: Outbox,
 }
 
@@ -658,6 +886,7 @@ impl Seat {
         let camera_off = Arc::new(AtomicBool::new(false));
         let share = Arc::new(ShareSignals::default());
         let presence = Arc::new(PresenceSignals::default());
+        let breakout = Arc::new(BreakoutSignals::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::Builder::new()
             .name("zr-room".into())
@@ -667,7 +896,8 @@ impl Seat {
                 let mic = Arc::clone(&mic);
                 let share = Arc::clone(&share);
                 let presence = Arc::clone(&presence);
-                move || reader(socket, stop, alive, mic, share, presence, rx)
+                let breakout = Arc::clone(&breakout);
+                move || reader(socket, stop, alive, mic, share, presence, breakout, rx)
             })
             .map_err(|e| {
                 SeatError::Connect(format!("cannot start the room socket's reader: {e}"))
@@ -681,6 +911,7 @@ impl Seat {
             mic: mic.clone(),
             share: Arc::clone(&share),
             presence: Arc::clone(&presence),
+            breakout: Arc::clone(&breakout),
             out: Outbox {
                 tx,
                 camera_off,
@@ -723,6 +954,14 @@ impl Seat {
         Arc::clone(&self.presence)
     }
 
+    /// The breakout state the socket reports: tree state, this client's
+    /// snapshot, move directives and host announcements or help alerts.
+    /// Cloneable and lock-free to hand out, so the media loop polls it once a
+    /// tick without ever blocking the socket reader.
+    pub fn breakout(&self) -> Arc<BreakoutSignals> {
+        Arc::clone(&self.breakout)
+    }
+
     /// The socket's write half, for reporting this client's own media state.
     /// Sending is a channel push, so the media loop never blocks on the socket.
     pub fn outbox(&self) -> Outbox {
@@ -762,6 +1001,7 @@ fn reader(
     mic: Arc<MicSignals>,
     share: Arc<ShareSignals>,
     presence: Arc<PresenceSignals>,
+    breakout: Arc<BreakoutSignals>,
     out: std::sync::mpsc::Receiver<ClientMsg>,
 ) {
     while !stop.load(Ordering::Relaxed) {
@@ -784,6 +1024,7 @@ fn reader(
                     mic.on_msg(&msg);
                     share.on_msg(&msg);
                     presence.on_msg(&msg);
+                    breakout.on_msg(&msg);
                 }
                 // `read` queues a pong for a ping; `flush` puts it on the wire.
                 let _ = socket.flush();
@@ -1369,6 +1610,104 @@ mod tests {
             rx.try_recv()
                 .expect("the speaking reached the socket's queue"),
             ClientMsg::Speaking { speaking: true }
+        );
+    }
+
+    fn move_directive(session_id: u32, revision: u64, index: u8) -> BreakoutMoveDirective {
+        BreakoutMoveDirective {
+            session_id,
+            revision,
+            target_room_index: index,
+            target_room_id: if index == 0 {
+                "main".into()
+            } else {
+                format!("main--b1-{index}")
+            },
+            transition_token: format!("t{session_id}-{revision}-{index}"),
+            reason: openroom_proto::breakout::MoveReason::Assigned,
+        }
+    }
+
+    #[test]
+    fn a_duplicate_move_directive_is_queued_once_and_a_stale_one_never() {
+        let signals = BreakoutSignals::default();
+        let first = move_directive(1, 2, 1);
+        signals.on_msg(&ServerMsg::BreakoutMove {
+            directive: first.clone(),
+        });
+        // The or-rel mirror of the same directive.
+        signals.on_msg(&ServerMsg::BreakoutMove {
+            directive: first.clone(),
+        });
+        // A newer revision is news.
+        signals.on_msg(&ServerMsg::BreakoutMove {
+            directive: move_directive(1, 3, 1),
+        });
+        let update = signals.drain();
+        assert_eq!(update.moves.len(), 2);
+        assert_eq!(update.moves[0].revision, 2);
+        assert!(signals.drain().moves.is_empty(), "a drain takes each once");
+        // An old revision replayed after a newer one is refused.
+        signals.on_msg(&ServerMsg::BreakoutMove { directive: first });
+        assert!(signals.drain().moves.is_empty());
+    }
+
+    #[test]
+    fn a_stale_tree_never_rewinds_the_phase() {
+        let signals = BreakoutSignals::default();
+        let mut open = openroom_proto::breakout::BreakoutTreeState::inactive();
+        open.active = true;
+        open.session_id = 7;
+        open.revision = 5;
+        open.phase = "open".into();
+        signals.on_msg(&ServerMsg::BreakoutTree { tree: open.clone() });
+        // An older revision (a replayed frame) is not news.
+        let mut stale = open.clone();
+        stale.revision = 4;
+        stale.active = false;
+        stale.phase = "inactive".into();
+        signals.on_msg(&ServerMsg::BreakoutTree { tree: stale });
+        assert_eq!(signals.drain().tree.unwrap().phase, "open");
+        // A newer revision cannot move the phase backwards either.
+        let mut backwards = open.clone();
+        backwards.revision = 6;
+        backwards.phase = "inactive".into();
+        signals.on_msg(&ServerMsg::BreakoutTree { tree: backwards });
+        assert!(
+            signals.drain().tree.is_none(),
+            "a phase cannot go backwards"
+        );
+        let mut closing = open;
+        closing.revision = 6;
+        closing.phase = "closing".into();
+        signals.on_msg(&ServerMsg::BreakoutTree { tree: closing });
+        assert_eq!(signals.drain().tree.unwrap().phase, "closing");
+    }
+
+    #[test]
+    fn help_alerts_are_deduplicated_per_room_and_capped() {
+        let signals = BreakoutSignals::default();
+        for room_index in 1..=12u8 {
+            signals.on_msg(&ServerMsg::BreakoutHelp {
+                session_id: 1,
+                room_index,
+                requester_id: u64::from(room_index),
+                requester_name: format!("p{room_index}"),
+            });
+        }
+        // A second alert from the same room replaces the first.
+        signals.on_msg(&ServerMsg::BreakoutHelp {
+            session_id: 1,
+            room_index: 12,
+            requester_id: 99,
+            requester_name: "again".into(),
+        });
+        let help = signals.drain().help;
+        assert_eq!(help.len(), MAX_PENDING_HELP);
+        assert_eq!(help.last().unwrap().requester_name, "again");
+        assert!(
+            help.iter().all(|h| h.room_index >= 3),
+            "the oldest drop first"
         );
     }
 }

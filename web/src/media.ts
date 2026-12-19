@@ -69,6 +69,13 @@ export type MediaEvents = {
    * catalog is empty (a late joiner's offers are replayed on demand).
    */
   onChannelOpen?: (label: string) => void;
+  /**
+   * A breakout payload (opcodes `0x50`..=`0x54`) arrived on a data channel:
+   * raw bytes with the envelope still in them. The room hands them to
+   * `web/src/breakout.ts`, whose decoder validates before anything is applied;
+   * malformed payloads never reach the breakout state.
+   */
+  onBreakout?: (label: string, data: ArrayBuffer) => void;
 };
 
 /**
@@ -369,6 +376,13 @@ function onChannelMessage(label: ChannelLabel, data: unknown): void {
   // validation, so they are handed on as raw bytes.
   if (opcode >= 0x40 && opcode <= 0x4f) {
     events?.onFiles?.(label, data);
+    return;
+  }
+  // Breakout verbs (0x50..=0x54) are reliable-channel-only; the breakout codec
+  // owns their validation (including the channel check), so they are handed on
+  // as raw bytes and a malformed frame is dropped there, never thrown here.
+  if (opcode >= 0x50 && opcode <= 0x54) {
+    events?.onBreakout?.(label, data);
     return;
   }
   // Reaction verbs are reliable-channel-only in both directions.
@@ -1084,5 +1098,33 @@ export function teardown(): void {
   releaseStream();
   releaseScreen();
   captureError = null;
+}
+
+/**
+ * Close the old room's transport but keep the camera/microphone capture.
+ *
+ * A breakout transition is the same person moving to another room, not
+ * leaving the call: the publisher/subscriber connections, their data channels
+ * and any screen share belong to the room being left and are torn down, while
+ * the local camera/mic tracks stay live for the publisher the target room
+ * builds. (The next `publish()` reuses them; nothing re-prompts.)
+ */
+export function teardownForTransition(): void {
+  stopSpeakingLoop();
+  pubpc?.close();
+  pubpc = null;
+  screenSender = null;
+  pubChannels.clear();
+  subpc?.close();
+  subpc = null;
+  subChannels.clear();
+  reactionsReceived = [];
+  subKey = "";
+  subGeneration += 1;
+  roomId = null;
+  remoteOrder = [];
+  // The display surface is per-room (the presenter slot does not follow a
+  // move), so the share ends here; only the camera/mic capture survives.
+  releaseScreen();
 }
 

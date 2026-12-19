@@ -39,6 +39,7 @@
 
 mod affinity;
 mod app;
+mod breakout_ui;
 mod camera;
 #[cfg(test)]
 mod e2e;

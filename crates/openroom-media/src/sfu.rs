@@ -2870,10 +2870,26 @@ impl Sfu {
                 }
             },
             Err(DecodeError::UnknownOpcode(opcode)) => {
-                // File opcodes (0x40..=0x4F) are unknown to the datachannel
-                // decoder by design; the rest fall through to the canvas
-                // decoder, which owns the canvas opcode range.
-                if (0x40..=0x4F).contains(&opcode) {
+                // Breakout opcodes (0x50..=0x5F) are server-originated on the
+                // reliable channel. A client-sent one is dropped and never
+                // relayed; the server is the only broadcaster.
+                if (0x50..=0x5F).contains(&opcode) {
+                    match openroom_proto::breakout::decode(kind, data) {
+                        Ok(_) => tracing::debug!(
+                            client = sender_client,
+                            participant = %label,
+                            channel_kind = ?kind,
+                            "inbound breakout frame from client ignored (the server is the only broadcaster)"
+                        ),
+                        Err(e) => tracing::debug!(
+                            client = sender_client,
+                            participant = %label,
+                            channel_kind = ?kind,
+                            error = ?e,
+                            "breakout frame decode failed, dropping"
+                        ),
+                    }
+                } else if (0x40..=0x4F).contains(&opcode) {
                     self.handle_files_msg(sender_client, label, room, kind, data, now_ms);
                 } else {
                     self.handle_canvas_msg(sender_client, label, room, kind, data, now_ms);
@@ -3700,6 +3716,60 @@ impl Sfu {
         for idx in plan {
             let _ = self.wb_write_one(idx, kind, bytes);
         }
+    }
+
+    /// Fan a server-authored breakout frame out on the reliable channel to
+    /// every publisher leg in each named room. Breakout state never crosses a
+    /// room boundary unless the frame names that room. Returns how many
+    /// channel writes were queued (or dropped for backpressure, counted in the
+    /// same reliable tier as reactions).
+    pub fn broadcast_breakout(&mut self, rooms: &[String], bytes: &[u8]) -> usize {
+        let write_kind = DataChannelKind::Reliable;
+        let mut wrote = 0usize;
+        for room in rooms {
+            let mut labels: Vec<String> = Vec::new();
+            for c in &self.clients {
+                if &c.room == room && !labels.contains(&c.label) {
+                    labels.push(c.label.clone());
+                }
+            }
+            let mut plan: Vec<usize> = Vec::new();
+            for target in &labels {
+                let legs = self
+                    .clients
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| &c.label == target)
+                    .map(|(i, c)| (i, c.role, c.channels.rel.is_some()));
+                if let Some(idx) = pub_leg(legs) {
+                    plan.push(idx);
+                }
+            }
+            for idx in plan {
+                match try_write_channel(&mut self.clients[idx], write_kind, bytes) {
+                    WriteOutcome::Written => {
+                        self.clients[idx].dirty = true;
+                        wrote += 1;
+                    }
+                    WriteOutcome::DroppedBackpressure => {
+                        self.note_dc_backpressure(write_kind);
+                        let target = &mut self.clients[idx];
+                        if !target.needs_resync {
+                            target.needs_resync = true;
+                            tracing::warn!(
+                                client = target.id,
+                                participant = %target.label,
+                                channel_kind = ?write_kind,
+                                high_water = sfu_high_water(write_kind),
+                                "datachannel backpressure: dropping breakout frame, marking needs_resync"
+                            );
+                        }
+                    }
+                    WriteOutcome::NoChannel => {}
+                }
+            }
+        }
+        wrote
     }
 
     /// One backpressure-guarded write of a whiteboard payload, with the
@@ -5010,6 +5080,9 @@ pub enum MediaJob {
         to: Layer,
         reply: tokio::sync::oneshot::Sender<Result<usize, String>>,
     },
+    /// Fan one server-authored breakout frame (`0x50`..`0x54`) out on `or-rel`
+    /// to every named room in the meeting tree.
+    BreakoutBroadcast { rooms: Vec<String>, bytes: Vec<u8> },
 }
 
 /// Handle to the running media thread.
@@ -5173,6 +5246,15 @@ impl MediaHandle {
             .map_err(|_| "media thread dropped the job".to_string())?
     }
 
+    /// Fan a server-authored breakout frame out over the reliable channel to
+    /// every room named (fire-and-forget, like the other media jobs).
+    pub fn broadcast_reliable(&self, rooms: &[String], bytes: &[u8]) {
+        let _ = self.jobs.send(MediaJob::BreakoutBroadcast {
+            rooms: rooms.to_vec(),
+            bytes: bytes.to_vec(),
+        });
+    }
+
     /// Latest stats snapshot (cheap clone, updated by the media thread).
     pub fn stats(&self) -> Stats {
         self.stats.lock().unwrap().clone()
@@ -5287,6 +5369,9 @@ fn media_loop(
                 }
                 MediaJob::ScreenGate { label, sharing } => {
                     sfu.set_screen_allowed(&label, sharing);
+                }
+                MediaJob::BreakoutBroadcast { rooms, bytes } => {
+                    sfu.broadcast_breakout(&rooms, &bytes);
                 }
                 MediaJob::Switch {
                     sub_label,

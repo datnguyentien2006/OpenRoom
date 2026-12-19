@@ -186,6 +186,18 @@ async fn member_loop(
         app.hub.unregister(&room_id, me_id.as_str());
         return;
     }
+    // The authoritative breakout snapshot right after Joined: this socket's
+    // room in the meeting tree, the clocks, the caller's own position, and
+    // any fresh reconnect-affinity transition grant.
+    let breakout = app.rooms.breakout_snapshot_at(&room_id, &me_id, now);
+    if sink
+        .send(to_ws(&ServerMsg::BreakoutSnapshot { snapshot: breakout }))
+        .await
+        .is_err()
+    {
+        app.hub.unregister(&room_id, me_id.as_str());
+        return;
+    }
     // The recent conversation, so a late joiner catches up without a REST
     // round-trip. Sent even when empty: the client then knows it holds the whole
     // of the history rather than waiting for a frame that will not come.

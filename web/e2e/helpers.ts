@@ -156,6 +156,27 @@ export type Wb = {
   clearPage: () => void;
 };
 
+/** The breakout state one seat renders, as `__or.breakout.state()` reports it. */
+export type BreakoutState = {
+  active: boolean;
+  phase: string;
+  roomIndex: number;
+  roomId: string;
+  isHost: boolean;
+  transitioning: boolean;
+  remaining: number;
+  countdown: number;
+  rooms: Array<{ index: number; title: string; memberCount: number }>;
+  helpQueue: Array<{ roomIndex: number; requesterName: string }>;
+};
+
+/** The breakout driver surface (`window.__or.breakout`). */
+export type Breakout = {
+  state: () => BreakoutState;
+  lastEvent: () => string;
+  helpQueue: () => Array<{ roomIndex: number; requesterName: string; receivedAtMs: number }>;
+};
+
 export type Zr = {
   tiles: () => Tile[];
   roster: () => RosterEntry[];
@@ -168,6 +189,7 @@ export type Zr = {
   wb: Wb;
   ann: Ann;
   files: Files;
+  breakout: Breakout;
   screenSend: () => ScreenSend | null;
   screenTier: () => TierInfo;
   screenTierSample: (sample: TierSample) => ScreenTierName;
@@ -502,6 +524,25 @@ export async function filesChunkCount(page: Page, fileId: string): Promise<numbe
 /** Chunk frames this page received on or-files (a broadcast would raise it). */
 export async function filesObservedChunks(page: Page): Promise<number> {
   return page.evaluate(() => window.__or.files.observedChunks());
+}
+
+/* -- breakout rooms ------------------------------------------------------------------- */
+
+/** The breakout state this seat renders. */
+export async function breakoutState(page: Page): Promise<BreakoutState> {
+  return page.evaluate(() => window.__or.breakout.state());
+}
+
+/** The last decoded breakout event (`move:...`, `notice:...`, `announcement:...`). */
+export async function breakoutLastEvent(page: Page): Promise<string> {
+  return page.evaluate(() => window.__or.breakout.lastEvent());
+}
+
+/** The host's pending help alerts, oldest first. */
+export async function breakoutHelpQueue(
+  page: Page,
+): Promise<Array<{ roomIndex: number; requesterName: string; receivedAtMs: number }>> {
+  return page.evaluate(() => window.__or.breakout.helpQueue());
 }
 
 /** The picture rect the page's annotation canvas derived, CSS px. */

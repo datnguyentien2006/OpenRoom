@@ -12,8 +12,22 @@ import { icon, type IconName, setIcon } from "../icons";
 import { t } from "../i18n";
 import { announce } from "../a11y";
 import { showView } from "../nav";
-import { clearCredential, credentialFor, getMe } from "../session";
-import { setSharePolicy, startShare, stopShare } from "../api";
+import { clearCredential, credentialFor, getCredential, getMe, saveCredential } from "../session";
+import {
+  breakoutAnnounce,
+  breakoutClose,
+  breakoutExtend,
+  breakoutHelp,
+  breakoutJoin,
+  breakoutMove,
+  breakoutOpen,
+  breakoutStatus,
+  joinRoom,
+  setSharePolicy,
+  startShare,
+  stopShare,
+} from "../api";
+import * as breakout from "../breakout";
 import * as media from "../media";
 import * as wbcodec from "../whiteboard";
 import * as filecodec from "../files";
@@ -88,6 +102,46 @@ const REACTION_MS = 2500;
 /// lane's cap; the overlay itself caps at 32).
 const REACTION_LANE_MAX = 4;
 
+/* -- breakout state --------------------------------------------------------- */
+
+/// The last authoritative breakout view for this seat (WS snapshot).
+let bSnapshot: breakout.BreakoutSnapshot | null = null;
+/// The last tree-wide update (WS `breakout_tree` or a binary state notice).
+let bTree: breakout.BreakoutTreeState | null = null;
+/// The transition barrier: one move at a time, deduplicated by revision.
+const bBarrier = new breakout.TransitionBarrier();
+/// The last breakout event, for the E2E hook.
+let bLastEvent = "none";
+/// Host-side pending help alerts (one per room, capped).
+let bHelpQueue = new breakout.HelpQueue();
+/// Ask-for-help cooldown, mirroring the server's per-room budget.
+let bHelpCooldownUntil = 0;
+/// Announcements already shown, keyed `session:seq` (WS and or-rel repeat).
+let bAnnouncementSeen = new Set<string>();
+let bToastTimer: number | null = null;
+let bClockTimer: number | null = null;
+/// The clock as of the last server frame: remaining/countdown at `at`.
+let bClockBase: {
+  remaining: number;
+  countdown: number;
+  phase: breakout.BreakoutPhase;
+  at: number;
+} | null = null;
+/// Main room of the tree this tab belongs to (for fallback when a target is
+/// gone); persisted per tab so a reload inside a child still knows it.
+let bParentRoomId: string | null = null;
+let bParentPasscode = "";
+/// A move is draining/joining: suppress the old socket's close banner.
+let bTransitioning = false;
+/// A target room that just refused a join: do not chase it again for a minute.
+let bFailedTarget: { roomId: string; until: number } | null = null;
+/// The inactive tree usually precedes its move directives: wait briefly.
+let bInactiveFallbackTimer: number | null = null;
+/// Manual assignments kept while the setup form re-renders.
+let bAssignDraft = new Map<string, number>();
+/// Where the parent room id and passcode survive a reload in a child room.
+const BREAKOUT_TREE_KEY = "or.breakout.tree";
+
 export const getRoster = (): signal.RosterEntry[] => roster;
 
 /** The screen-share state the E2E hook reports (read-only). */
@@ -115,6 +169,7 @@ export function initRoom(): void {
   initWhiteboard();
   initAnnotation();
   initFiles();
+  initBreakout();
   // Esc closes the pill first, like every other overlay in the room; dialogs
   // keep their own native Esc handling.
   document.addEventListener("keydown", (event) => {
@@ -217,6 +272,9 @@ export function initRoom(): void {
     // channels, and the channel-open edge that arms the offer resync.
     onFiles: (label: string, data: ArrayBuffer) => onFilesMessage(label, data),
     onChannelOpen: (label: string) => onFilesChannelOpen(label),
+    // Breakout rooms: raw `or-rel` payloads; the breakout codec validates
+    // them and a malformed frame is dropped inside it.
+    onBreakout: (label: string, data: ArrayBuffer) => onBreakoutMessage(label, data),
   };
   media.setMediaEvents(wbMediaEvents);
 
@@ -235,6 +293,11 @@ export function initRoom(): void {
     renderFileCards();
     renderSharePanel();
     paintWbChrome();
+    if (byId<HTMLDialogElement>("dlg-breakout").open) {
+      renderBreakoutTitles();
+      renderBreakoutAssignments();
+    }
+    renderBreakout();
     // The annotation bar is built in JS (the screen tile is dynamic), so a
     // language switch rebuilds it rather than repainting static slots.
     rebuildAnnBar();
@@ -297,6 +360,7 @@ export async function enterRoom(id: string): Promise<void> {
   resetWhiteboard();
   resetAnnotation();
   resetFiles();
+  enterBreakoutRoom(id);
   byId("tiles").replaceChildren();
   byId("stage-empty").hidden = true;
   byId("stage-head").hidden = true;
@@ -306,6 +370,9 @@ export async function enterRoom(id: string): Promise<void> {
 
   signal.connect(id, held.token, {
     onOpen: () => {
+      // A socket from the room this tab just left: its handlers must never
+      // paint into the new room (a breakout move closes it mid-flight).
+      if (room !== id) return;
       setConn("connected");
       // The socket opening *is* the seat: the server redeems the join
       // credential in `ws_handler` before it completes the upgrade, so an offer
@@ -319,12 +386,16 @@ export async function enterRoom(id: string): Promise<void> {
       media.startSpeakingLoop(onLocalSpeaking);
     },
     onClose: () => {
-      if (!room) return;
+      if (!room || room !== id || bTransitioning) return;
       setConn("closed");
       setBanner(t("room.socketClosed"), "danger");
     },
-    onError: (message) => setRoomError(message),
+    onError: (message) => {
+      if (room !== id) return;
+      setRoomError(message);
+    },
     onRefused: () => {
+      if (room !== id) return;
       // The server never opened the socket, so this credential is not a seat
       // here: the room outlived its state (a restart), the tab came back with
       // something stale, or the person was removed. Drop it and send them
@@ -335,6 +406,7 @@ export async function enterRoom(id: string): Promise<void> {
       setError("welcome-error", t("err.joinAgain"));
     },
     onMessage: (msg) => {
+      if (room !== id) return;
       void onServer(msg);
     },
   });
@@ -359,6 +431,7 @@ export async function enterRoom(id: string): Promise<void> {
   paintMicCam();
   paintFlags();
   paintLayout();
+  void refreshBreakout(id);
 }
 
 async function onServer(msg: signal.ServerMsg): Promise<void> {
@@ -518,6 +591,27 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
     case "chat_history":
       chatLines = (msg.lines ?? []).slice(-CHAT_MAX_LINES);
       renderChat();
+      break;
+    case "breakout_snapshot":
+      applyBreakoutSnapshot(msg.snapshot);
+      break;
+    case "breakout_move":
+      onBreakoutDirective(msg.directive);
+      break;
+    case "breakout_tree":
+      applyBreakoutTree(msg.tree);
+      break;
+    case "breakout_announcement":
+      showBreakoutToast(msg.text, msg.session_id, msg.seq);
+      break;
+    case "breakout_help":
+      pushBreakoutHelp({
+        sessionId: msg.session_id,
+        roomIndex: msg.room_index,
+        requesterId: msg.requester_id,
+        requesterName: msg.requester_name,
+        receivedAtMs: Date.now(),
+      });
       break;
     case "error":
       setRoomError(`${msg.code}: ${msg.message}`);
@@ -1416,6 +1510,995 @@ function paintReactionPicker(): void {
   byId("reaction-picker").hidden = !reactionPickerOpen;
   byId("b-reaction").setAttribute("aria-pressed", String(reactionPickerOpen));
 }
+
+/* -- breakout rooms --------------------------------------------------------- */
+
+/**
+ * Breakout rooms on the web client.
+ *
+ * The server is the authority: it assigns people, stamps announcements and
+ * help requests, and hands out one short-lived transition grant per move. This
+ * section renders the snapshot/tree frames, decodes the `or-rel` notices, and
+ * drives the transition barrier: on a move it drains the old room completely
+ * (socket, media connections, whiteboard, annotation, files), waits the
+ * anti-herd jitter, redeems the grant at the target room's join endpoint, and
+ * re-enters the room view. A refused target falls back to Main with a toast
+ * instead of stranding the tab on the lobby.
+ */
+
+function readTreeMemory(): void {
+  try {
+    const raw = sessionStorage.getItem(BREAKOUT_TREE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { parent?: unknown; passcode?: unknown };
+    if (typeof parsed.parent === "string" && parsed.parent) bParentRoomId = parsed.parent;
+    if (typeof parsed.passcode === "string") bParentPasscode = parsed.passcode;
+  } catch {
+    /* storage unavailable: the id-scheme fallback still works */
+  }
+}
+
+function writeTreeMemory(): void {
+  try {
+    sessionStorage.setItem(
+      BREAKOUT_TREE_KEY,
+      JSON.stringify({ parent: bParentRoomId ?? "", passcode: bParentPasscode }),
+    );
+  } catch {
+    /* best effort */
+  }
+}
+
+function rememberParent(roomId: string, passcode: string | undefined): void {
+  bParentRoomId = roomId;
+  if (passcode !== undefined) bParentPasscode = passcode;
+  writeTreeMemory();
+}
+
+/** The Main room id for this tab: remembered, else read from the child's id. */
+function parentRoomFor(roomId: string): string {
+  return bParentRoomId ?? breakout.parentRoomIdOf(roomId) ?? roomId;
+}
+
+/** Entering a room: keep the tree memory when it belongs to this tree. */
+function enterBreakoutRoom(id: string): void {
+  readTreeMemory();
+  const derived = breakout.parentRoomIdOf(id);
+  if (derived !== null) {
+    if (bParentRoomId === null) {
+      bParentRoomId = derived;
+      writeTreeMemory();
+    }
+  } else if (bParentRoomId !== null && bParentRoomId !== id) {
+    // A room that is not part of the remembered tree: the memory is stale.
+    bParentRoomId = null;
+    bParentPasscode = "";
+    writeTreeMemory();
+  }
+  bSnapshot = null;
+  bLastEvent = "enter";
+  bAnnouncementSeen = new Set();
+  if (bInactiveFallbackTimer !== null) {
+    window.clearTimeout(bInactiveFallbackTimer);
+    bInactiveFallbackTimer = null;
+  }
+  paintBreakoutTransition();
+  renderBreakout();
+}
+
+/** Leaving the meeting tree for good: every breakout fact goes with it. */
+function resetBreakout(): void {
+  bBarrier.reset();
+  bBarrier.deduplicator().reset();
+  bSnapshot = null;
+  bTree = null;
+  bHelpQueue.clear();
+  bHelpCooldownUntil = 0;
+  bAnnouncementSeen = new Set();
+  bLastEvent = "";
+  bAssignDraft = new Map();
+  bTransitioning = false;
+  bFailedTarget = null;
+  hideBreakoutToast();
+  stopBreakoutClock();
+  if (bInactiveFallbackTimer !== null) {
+    window.clearTimeout(bInactiveFallbackTimer);
+    bInactiveFallbackTimer = null;
+  }
+  bParentRoomId = null;
+  bParentPasscode = "";
+  try {
+    sessionStorage.removeItem(BREAKOUT_TREE_KEY);
+  } catch {
+    /* not fatal */
+  }
+  paintBreakoutTransition();
+  renderBreakout();
+}
+
+function setBreakoutError(message: string | null): void {
+  setError("breakout-error", message);
+}
+
+/* -- inbound state ---------------------------------------------------------- */
+
+function applyBreakoutSnapshot(snap: breakout.BreakoutSnapshot): void {
+  bSnapshot = snap;
+  bLastEvent = `snapshot:${snap.session_id}:${snap.revision}:${snap.phase}`;
+  if (room) {
+    if (snap.you.room_index === 0) rememberParent(room, credentialFor(room)?.passcode || undefined);
+    else if (bParentRoomId === null) {
+      bParentRoomId = breakout.parentRoomIdOf(room);
+      writeTreeMemory();
+    }
+  }
+  setBreakoutClock(snap.remaining_secs, snap.countdown_secs, snap.phase);
+  if (snap.you.transition) {
+    const target = breakout.transitionTargetFromGrant(
+      snap.you.transition,
+      snap.revision,
+      parentRoomFor(room ?? ""),
+    );
+    if (target.roomId !== room && !targetSuppressed(target.roomId)) {
+      beginBreakoutTransition(target);
+    }
+  }
+  renderBreakout();
+}
+
+/** A target that just refused a join is not chased again for a minute. */
+function targetSuppressed(roomId: string): boolean {
+  return bFailedTarget !== null && bFailedTarget.roomId === roomId && Date.now() < bFailedTarget.until;
+}
+
+function applyBreakoutTree(tree: breakout.BreakoutTreeState): void {
+  // Frames from both transports and both sides of a move repeat; an older
+  // revision of the same session never rolls the clock back.
+  if (bTree !== null && tree.session_id === bTree.session_id && tree.revision < bTree.revision) {
+    return;
+  }
+  bTree = tree;
+  bLastEvent = `tree:${tree.session_id}:${tree.revision}:${tree.phase}`;
+  setBreakoutClock(tree.remaining_secs, tree.countdown_secs, tree.phase);
+  if (tree.active) {
+    if (bInactiveFallbackTimer !== null) {
+      window.clearTimeout(bInactiveFallbackTimer);
+      bInactiveFallbackTimer = null;
+    }
+  } else if (
+    bSnapshot !== null &&
+    bSnapshot.you.room_index !== 0 &&
+    bSnapshot.you.room_id === room &&
+    !bTransitioning &&
+    bInactiveFallbackTimer === null
+  ) {
+    // The tree goes inactive before the return-to-Main directives are
+    // delivered; give them a moment, then fall back rather than sit in a
+    // room the server has already reaped.
+    bInactiveFallbackTimer = window.setTimeout(() => {
+      bInactiveFallbackTimer = null;
+      void fallbackAfterInactiveTree();
+    }, 4_000);
+  }
+  renderBreakout();
+}
+
+async function fallbackAfterInactiveTree(): Promise<void> {
+  if (!room || bTransitioning || bSnapshot === null || bSnapshot.you.room_index === 0) return;
+  await fallbackToMain(parentRoomFor(room), t("breakout.noSession"));
+}
+
+function onBreakoutDirective(directive: breakout.BreakoutMoveDirective): void {
+  bLastEvent = `move:${directive.session_id}:${directive.revision}:${directive.target_room_index}:${directive.reason}`;
+  if (bInactiveFallbackTimer !== null) {
+    window.clearTimeout(bInactiveFallbackTimer);
+    bInactiveFallbackTimer = null;
+  }
+  const target = breakout.transitionTargetFromDirective(directive, parentRoomFor(room ?? ""));
+  if (target.roomId === room || targetSuppressed(target.roomId)) return;
+  beginBreakoutTransition(target);
+}
+
+/** One raw breakout payload off `or-rel`; malformed frames are dropped. */
+function onBreakoutMessage(label: string, data: ArrayBuffer): void {
+  const decoded = breakout.decodeBreakoutMessage(label, data);
+  if (!decoded.ok) return;
+  const msg = decoded.msg;
+  switch (msg.type) {
+    case "stateNotice": {
+      bLastEvent = `notice:${msg.sessionId}:${msg.revision}:${msg.phase}`;
+      applyBreakoutTree({
+        active: msg.phase !== "inactive",
+        session_id: msg.sessionId,
+        revision: Number(msg.revision),
+        phase: msg.phase,
+        allow_self_select: msg.allowSelfSelect,
+        remaining_secs: msg.remainingSecs,
+        countdown_secs: msg.countdownSecs,
+        rooms: msg.rooms.map((held) => ({
+          index: held.index,
+          title: held.title,
+          room_id: bSnapshot?.rooms.find((view) => view.index === held.index)?.room_id ?? "",
+          member_count: held.memberCount,
+        })),
+      });
+      break;
+    }
+    case "announcement":
+      bLastEvent = `announcement:${msg.sessionId}:${msg.seq}`;
+      showBreakoutToast(msg.text, msg.sessionId, msg.seq);
+      break;
+    case "helpRequest":
+      bLastEvent = `help:${msg.sessionId}:${msg.roomIndex}`;
+      pushBreakoutHelp({
+        sessionId: msg.sessionId,
+        roomIndex: msg.roomIndex,
+        requesterId: Number(msg.requesterId),
+        requesterName: msg.requesterName,
+        receivedAtMs: Date.now(),
+      });
+      break;
+    case "moveNotice":
+      // The binary notice carries no token: the WS directive / snapshot grant
+      // is what starts a transition. This only records the event.
+      bLastEvent = `moveNotice:${msg.sessionId}:${msg.revision}:${msg.targetRoomIndex}`;
+      break;
+    case "timeExtended":
+      bLastEvent = `extended:${msg.sessionId}:${msg.revision}`;
+      if (bClockBase) {
+        setBreakoutClock(msg.newRemainingSecs, bClockBase.countdown, bClockBase.phase);
+        renderBreakout();
+      }
+      break;
+  }
+}
+
+/* -- transition barrier ----------------------------------------------------- */
+
+function beginBreakoutTransition(target: breakout.TransitionTarget): void {
+  const jitter = Math.floor(Math.random() * (breakout.MAX_ANTI_HERD_JITTER_MS + 1));
+  if (!bBarrier.beginTransition(target, jitter)) return;
+  bTransitioning = true;
+  bLastEvent = `transition:${target.sessionId}:${String(target.revision)}:${target.roomIndex}`;
+  closeBreakoutDialog();
+  paintBreakoutTransition();
+  // Drain the old room: socket first (no more frames into this state), then
+  // the media transport, then every per-room UI store.
+  signal.close();
+  media.teardownForTransition();
+  resetWhiteboard();
+  resetAnnotation();
+  resetFiles();
+  bBarrier.markMediaStopped();
+  bBarrier.markFilesCleaned();
+  bBarrier.markOverlayClosed();
+  pumpBreakoutBarrier();
+}
+
+/** Tick the barrier; while it waits out the jitter, wake when it ends. */
+function pumpBreakoutBarrier(): void {
+  for (;;) {
+    const action = bBarrier.tick(performance.now());
+    if (action) {
+      void runBreakoutAction(action);
+      return;
+    }
+    const phase = bBarrier.phase();
+    if (phase.name === "waitingJitter") {
+      const wait = Math.max(0, phase.connectAtMs - performance.now()) + 10;
+      window.setTimeout(pumpBreakoutBarrier, wait);
+      return;
+    }
+    return;
+  }
+}
+
+async function runBreakoutAction(action: breakout.TransitionAction): Promise<void> {
+  if (action.kind === "fallbackToMain") {
+    await fallbackToMain(action.roomId, action.error);
+    return;
+  }
+  const target = action.target;
+  const name = getMe()?.display_name ?? "";
+  try {
+    // The grant is redeemed at the target room's ordinary join endpoint; the
+    // server mints a credential for the same logical participant there.
+    const issued = await joinRoom(target.roomId, {
+      display_name: name,
+      transition_token: target.transitionToken,
+    });
+    saveCredential({
+      room_id: issued.room_id,
+      participant_id: issued.participant_id,
+      token: issued.token,
+      display_name: name,
+      // Main's passcode is not re-checked on a grant join, but a later
+      // fallback (a plain join) needs it; keep what the tree remembered.
+      passcode: target.roomIndex === 0 ? bParentPasscode : "",
+    });
+    await enterRoom(target.roomId);
+    bBarrier.onTargetJoined();
+    bTransitioning = false;
+    paintBreakoutTransition();
+    flashMessage(
+      target.roomIndex === 0
+        ? t("breakout.movedMain")
+        : t("breakout.moved", { room: String(target.roomIndex) }),
+      "info",
+    );
+  } catch (error) {
+    // The target refused us (410/404/closed): do not chase it again for a
+    // minute if the server keeps repeating the grant, then fall back to Main.
+    bFailedTarget = { roomId: target.roomId, until: Date.now() + 60_000 };
+    const next = bBarrier.onTargetFailed((error as Error).message);
+    if (next) await runBreakoutAction(next);
+  }
+}
+
+async function fallbackToMain(mainRoomId: string, reason: string): Promise<void> {
+  const name = getMe()?.display_name ?? "";
+  try {
+    // Present the credential this tab holds: the server recognises the
+    // logical participant by it, so the fallback neither mints a second
+    // identity nor is refused with TreeFull when the tree is at its cap.
+    const issued = await joinRoom(mainRoomId, {
+      display_name: name,
+      passcode: bParentPasscode,
+      token: getCredential()?.token,
+    });
+    saveCredential({
+      room_id: issued.room_id,
+      participant_id: issued.participant_id,
+      token: issued.token,
+      display_name: name,
+      passcode: bParentPasscode,
+    });
+    await enterRoom(mainRoomId);
+    bTransitioning = false;
+    paintBreakoutTransition();
+    flashMessage(t("breakout.joinFailed", { reason }), "warn");
+  } catch (error) {
+    bTransitioning = false;
+    paintBreakoutTransition();
+    leaveRoom(t("breakout.joinFailed", { reason: `${reason}; ${(error as Error).message}` }));
+  }
+}
+
+function paintBreakoutTransition(): void {
+  const overlay = byId("breakout-transition");
+  overlay.hidden = !bTransitioning;
+  if (!bTransitioning) return;
+  const target = breakout.transitionTargetOf(bBarrier.phase());
+  byId("breakout-transition-title").textContent = t("breakout.movingTitle");
+  byId("breakout-transition-body").textContent =
+    target === null
+      ? ""
+      : t("breakout.movingBody", {
+          from: room ?? "",
+          to:
+            target.roomIndex === 0
+              ? t("breakout.mainRoom")
+              : t("breakout.roomLabel", { k: target.roomIndex }),
+        });
+}
+
+/* -- clocks ----------------------------------------------------------------- */
+
+function setBreakoutClock(
+  remaining: number,
+  countdown: number,
+  phase: breakout.BreakoutPhase,
+): void {
+  bClockBase = {
+    remaining: Math.max(0, remaining),
+    countdown: Math.max(0, countdown),
+    phase,
+    at: Date.now(),
+  };
+  if (bClockTimer === null) {
+    bClockTimer = window.setInterval(() => {
+      paintBreakoutClock();
+      paintBreakoutHud();
+    }, 1_000);
+  }
+  paintBreakoutClock();
+}
+
+function stopBreakoutClock(): void {
+  if (bClockTimer !== null) {
+    window.clearInterval(bClockTimer);
+    bClockTimer = null;
+  }
+  bClockBase = null;
+}
+
+/** Remaining seconds, ticked locally between server frames. */
+function breakoutNow(): { remaining: number; countdown: number; phase: breakout.BreakoutPhase } {
+  if (!bClockBase) return { remaining: 0, countdown: 0, phase: "inactive" };
+  const elapsed = Math.max(0, Math.floor((Date.now() - bClockBase.at) / 1000));
+  return {
+    remaining: Math.max(0, bClockBase.remaining - elapsed),
+    countdown: Math.max(0, bClockBase.countdown - elapsed),
+    phase: bClockBase.phase,
+  };
+}
+
+/* -- painting --------------------------------------------------------------- */
+
+function renderBreakout(): void {
+  const snap = bSnapshot;
+  // The dock control exists only where it can act: a host manages, a member
+  // self-selects, and everyone else sees nothing.
+  byId("b-breakout").hidden = snap === null || (!snap.is_host && !snap.active);
+  const pending = bHelpQueue.len();
+  const badge = byId("breakout-badge");
+  badge.hidden = pending === 0;
+  badge.textContent = pending > 9 ? "9+" : String(pending);
+  paintBreakoutHud();
+  paintBreakoutClock();
+  renderBreakoutHelp();
+  if (byId<HTMLDialogElement>("dlg-breakout").open) {
+    paintBreakoutSections();
+    renderBreakoutActive();
+    renderBreakoutMemberRooms();
+  }
+}
+
+function paintBreakoutHud(): void {
+  const snap = bSnapshot;
+  const inChild = snap !== null && snap.active && snap.you.room_index !== 0;
+  byId("breakout-hud").hidden = !inChild;
+  if (!inChild || snap === null) return;
+  byId("breakout-hud-room").textContent = t("breakout.roomLabel", { k: snap.you.room_index });
+  const help = byId<HTMLButtonElement>("b-breakout-help");
+  // The host in a room is visiting it: the help button would alert themself.
+  help.hidden = snap.is_host;
+  const wait = Math.ceil(Math.max(0, bHelpCooldownUntil - Date.now()) / 1000);
+  help.disabled = wait > 0;
+  help.textContent = wait > 0 ? t("breakout.helpCooldown", { n: wait }) : t("breakout.askHelp");
+  byId<HTMLButtonElement>("b-breakout-return").hidden = !snap.active;
+}
+
+function paintBreakoutClock(): void {
+  const now = breakoutNow();
+  const closing = now.phase === "closing";
+  const tone = breakout.countdownTone(closing, closing ? now.countdown : now.remaining);
+  const toneClass = tone === "normal" ? "" : tone;
+  const remainingText = t("breakout.remaining", { time: breakout.formatMmSs(now.remaining) });
+  const countdownText = t("breakout.countdownLeft", { time: breakout.formatMmSs(now.countdown) });
+
+  const hudTimer = byId("breakout-hud-timer");
+  hudTimer.textContent = closing ? countdownText : remainingText;
+  hudTimer.classList.toggle("amber", toneClass === "amber");
+  hudTimer.classList.toggle("danger", toneClass === "danger");
+
+  const remaining = byId("b-remaining");
+  remaining.textContent = remainingText;
+  const countdown = byId("b-countdown-left");
+  countdown.hidden = !closing;
+  countdown.textContent = countdownText;
+  countdown.classList.toggle("amber", toneClass === "amber");
+  countdown.classList.toggle("danger", toneClass === "danger");
+  byId("b-phase").textContent = t(closing ? "breakout.phaseClosing" : "breakout.phaseOpen");
+}
+
+function paintBreakoutSections(): void {
+  const snap = bSnapshot;
+  const setup = byId("breakout-setup");
+  const active = byId("breakout-active");
+  const member = byId("breakout-member");
+  setup.hidden = !(snap !== null && snap.is_host && !snap.active);
+  active.hidden = !(snap !== null && snap.active && snap.is_host);
+  member.hidden = !(snap !== null && snap.active && !snap.is_host && snap.allow_self_select);
+  const note = byId("breakout-note");
+  const none = setup.hidden && active.hidden && member.hidden;
+  note.hidden = !none;
+  if (none) {
+    note.textContent =
+      snap !== null && snap.active ? t("breakout.hostOnly") : t("breakout.noSession");
+  }
+}
+
+/* -- setup view ------------------------------------------------------------- */
+
+function renderBreakoutTitles(): void {
+  const count = breakout.clampRoomCount(Number(byId<HTMLInputElement>("b-room-count").value));
+  const box = byId("b-titles");
+  const previous = [...box.querySelectorAll<HTMLInputElement>("input")].map((input) => input.value);
+  box.replaceChildren(
+    ...Array.from({ length: count }, (_, i) => {
+      const k = i + 1;
+      const label = h("label", { class: "field" });
+      label.append(h("span", { text: t("breakout.roomTitle", { k }) }));
+      label.append(
+        h("input", {
+          type: "text",
+          maxlength: String(breakout.MAX_ROOM_TITLE_BYTES),
+          value: previous[i] ?? "",
+          placeholder: t("breakout.roomTitlePlaceholder", { k }),
+          dataset: { titleRoom: String(k) },
+        }),
+      );
+      return label;
+    }),
+  );
+}
+
+function renderBreakoutAssignments(): void {
+  const box = byId("b-assignments");
+  const mode = byId<HTMLSelectElement>("b-mode").value;
+  if (mode !== "manual") {
+    box.replaceChildren();
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const count = breakout.clampRoomCount(Number(byId<HTMLInputElement>("b-room-count").value));
+  const me = getMe()?.participant_id;
+  const rows = roster
+    .filter((person) => person.participant_id !== me)
+    .map((person) => {
+      const row = h("div", {
+        class: "breakout-assign-row",
+        dataset: { participant: person.participant_id, name: person.name },
+      });
+      row.append(h("span", { class: "who", text: person.name || person.participant_id }));
+      const select = h("select", {});
+      select.append(new Option(t("breakout.mainRoom"), "0"));
+      for (let k = 1; k <= count; k++) {
+        select.append(new Option(t("breakout.roomLabel", { k }), String(k)));
+      }
+      select.value = String(bAssignDraft.get(person.participant_id) ?? 0);
+      select.addEventListener("change", () => {
+        bAssignDraft.set(person.participant_id, Number(select.value));
+      });
+      row.append(select);
+      return row;
+    });
+  box.replaceChildren(
+    h("h3", { text: t("breakout.assignments") }),
+    ...rows,
+    h("p", { class: "hint", text: t("breakout.assignHint") }),
+  );
+}
+
+async function openBreakoutRooms(): Promise<void> {
+  if (!room || !bSnapshot?.is_host) return;
+  const count = breakout.clampRoomCount(Number(byId<HTMLInputElement>("b-room-count").value));
+  if (!breakout.isValidRoomCount(count)) {
+    setBreakoutError(t("breakout.invalidCount"));
+    return;
+  }
+  const minutes = Number(byId<HTMLInputElement>("b-duration").value);
+  const duration = Math.round(minutes * 60);
+  if (!Number.isFinite(duration) || duration < breakout.MIN_BREAKOUT_DURATION_SECS) {
+    setBreakoutError(t("breakout.invalidDuration"));
+    return;
+  }
+  const countdown = Math.min(
+    breakout.MAX_CLOSE_COUNTDOWN_SECS,
+    Math.max(0, Math.trunc(Number(byId<HTMLInputElement>("b-countdown").value) || 0)),
+  );
+  const titles = [...byId("b-titles").querySelectorAll<HTMLInputElement>("input")]
+    .slice(0, count)
+    .map((input) => input.value.trim());
+  for (const title of titles) {
+    if (!breakout.isValidTitle(title)) {
+      setBreakoutError(t("breakout.invalidTitle"));
+      return;
+    }
+  }
+  const mode = byId<HTMLSelectElement>("b-mode").value as breakout.AssignmentMode;
+  const assignments: breakout.BreakoutAssignment[] =
+    mode === "manual"
+      ? [...bAssignDraft]
+          .filter(([, index]) => index > 0 && index <= count)
+          .map(([participant_id, room_index]) => ({ participant_id, room_index }))
+      : [];
+  const button = byId<HTMLButtonElement>("b-breakout-open");
+  button.disabled = true;
+  setBreakoutError(null);
+  try {
+    applyBreakoutSnapshot(
+      await breakoutOpen(room, {
+        room_count: count,
+        mode,
+        duration_secs: duration,
+        countdown_secs: countdown,
+        titles,
+        assignments,
+      }),
+    );
+    bAssignDraft = new Map();
+  } catch (error) {
+    setBreakoutError(t("breakout.openFailed", { error: (error as Error).message }));
+  } finally {
+    button.disabled = false;
+    button.textContent = t("breakout.open");
+  }
+}
+
+/* -- active view ------------------------------------------------------------ */
+
+function renderBreakoutActive(): void {
+  const snap = bSnapshot;
+  if (snap === null || !snap.is_host || !snap.active) return;
+  const list = byId("b-room-list");
+  list.replaceChildren(
+    ...snap.rooms.map((entry) => {
+      const here = snap.you.room_index === entry.index;
+      const row = h("li", { dataset: { roomIndex: String(entry.index) } });
+      row.append(
+        h("span", {
+          class: "breakout-room-title",
+          text: entry.title || t("breakout.roomLabel", { k: entry.index }),
+        }),
+      );
+      row.append(h("span", { class: "badge", text: t("breakout.memberCount", { n: entry.member_count }) }));
+      if (here) {
+        row.append(h("span", { class: "badge ok", text: t("breakout.youAreHere") }));
+      } else {
+        const join = h("button", {
+          type: "button",
+          class: "btn btn-ghost b-join",
+          dataset: { joinRoom: String(entry.index) },
+          text: t("breakout.join"),
+        });
+        join.addEventListener("click", () => void joinBreakoutRoom(entry.index));
+        row.append(join);
+      }
+      if (entry.members.length > 0) {
+        row.append(
+          h("span", {
+            class: "breakout-room-members",
+            text: entry.members.map((person) => person.name || person.participant_id).join(", "),
+          }),
+        );
+      }
+      return row;
+    }),
+  );
+
+  // Move: the people this host can see (the current room's roster plus every
+  // child room's list) and the room to send them to.
+  const person = byId<HTMLSelectElement>("b-move-person");
+  const previousPerson = person.value;
+  const people = new Map<string, string>();
+  for (const held of roster) people.set(held.participant_id, held.name || held.participant_id);
+  for (const entry of snap.rooms) {
+    for (const held of entry.members) {
+      if (!people.has(held.participant_id)) people.set(held.participant_id, held.name || held.participant_id);
+    }
+  }
+  person.replaceChildren(
+    ...[...people].map(([id, name]) => new Option(name, id)),
+  );
+  if (people.has(previousPerson)) person.value = previousPerson;
+
+  const roomSelect = byId<HTMLSelectElement>("b-move-room");
+  const previousRoom = roomSelect.value;
+  const options = [new Option(t("breakout.mainRoom"), "0")];
+  for (const entry of snap.rooms) {
+    options.push(new Option(entry.title || t("breakout.roomLabel", { k: entry.index }), String(entry.index)));
+  }
+  roomSelect.replaceChildren(...options);
+  if (previousRoom) roomSelect.value = previousRoom;
+}
+
+function renderBreakoutMemberRooms(): void {
+  const snap = bSnapshot;
+  if (snap === null || snap.is_host || !snap.active) return;
+  byId("b-member-rooms").replaceChildren(
+    ...snap.rooms.map((entry) => {
+      const row = h("li", {});
+      row.append(
+        h("span", {
+          class: "who",
+          text: `${entry.title || t("breakout.roomLabel", { k: entry.index })} · ${t("breakout.memberCount", { n: entry.member_count })}`,
+        }),
+      );
+      if (snap.you.room_index === entry.index) {
+        row.append(h("span", { class: "badge ok", text: t("breakout.youAreHere") }));
+      } else if (snap.allow_self_select) {
+        const join = h("button", {
+          type: "button",
+          class: "btn btn-ghost b-join",
+          dataset: { joinRoom: String(entry.index) },
+          text: t("breakout.join"),
+        });
+        join.addEventListener("click", () => void joinBreakoutRoom(entry.index));
+        row.append(join);
+      }
+      return row;
+    }),
+  );
+}
+
+function renderBreakoutHelp(): void {
+  const box = byId("b-help-alerts");
+  const list = byId("b-help-list");
+  const entries = bHelpQueue.all();
+  box.hidden = entries.length === 0;
+  list.replaceChildren(
+    ...entries.map((alert) => {
+      const row = h("li", { dataset: { helpRoom: String(alert.roomIndex) } });
+      row.append(
+        h("span", {
+          class: "who",
+          text: t("breakout.helpAlert", {
+            name: alert.requesterName || String(alert.requesterId),
+            k: alert.roomIndex,
+          }),
+        }),
+      );
+      const join = h("button", {
+        type: "button",
+        class: "btn btn-ghost b-join",
+        dataset: { joinRoom: String(alert.roomIndex) },
+        text: t("breakout.joinRoom", { k: alert.roomIndex }),
+      });
+      join.addEventListener("click", () => void joinBreakoutRoom(alert.roomIndex));
+      const dismiss = h("button", {
+        type: "button",
+        class: "btn btn-ghost",
+        text: t("breakout.dismiss"),
+      });
+      dismiss.addEventListener("click", () => {
+        bHelpQueue.dismissRoom(alert.roomIndex);
+        renderBreakoutHelp();
+        renderBreakout();
+      });
+      row.append(join, dismiss);
+      return row;
+    }),
+  );
+}
+
+/* -- host and member verbs -------------------------------------------------- */
+
+async function joinBreakoutRoom(index: number): Promise<void> {
+  if (!room) return;
+  try {
+    await breakoutJoin(room, { room_index: index });
+    if (index !== 0) bHelpQueue.dismissRoom(index);
+    renderBreakoutHelp();
+    renderBreakout();
+    closeBreakoutDialog();
+  } catch (error) {
+    setBreakoutError(t("breakout.joinFailed", { reason: (error as Error).message }));
+  }
+}
+
+async function returnToMainRoom(): Promise<void> {
+  if (!room) return;
+  try {
+    await breakoutJoin(room, { room_index: 0 });
+  } catch (error) {
+    setRoomError(t("breakout.returnFailed", { error: (error as Error).message }));
+  }
+}
+
+async function moveSelectedParticipant(): Promise<void> {
+  if (!room) return;
+  const participant = byId<HTMLSelectElement>("b-move-person").value;
+  const target = Number(byId<HTMLSelectElement>("b-move-room").value);
+  if (!participant) return;
+  try {
+    await breakoutMove(room, { participant_id: participant, room_index: target });
+  } catch (error) {
+    setBreakoutError(t("breakout.moveFailed", { error: (error as Error).message }));
+  }
+}
+
+async function sendBreakoutAnnouncement(): Promise<void> {
+  if (!room) return;
+  const input = byId<HTMLInputElement>("b-announce-input");
+  const text = input.value.trim();
+  if (!breakout.isValidAnnouncement(text)) {
+    setBreakoutError(t("breakout.invalidAnnouncement"));
+    return;
+  }
+  try {
+    await breakoutAnnounce(room, { text });
+    input.value = "";
+    flashMessage(t("breakout.announceSent"), "info");
+  } catch (error) {
+    setBreakoutError(t("breakout.announceFailed", { error: (error as Error).message }));
+  }
+}
+
+async function extendBreakout(): Promise<void> {
+  if (!room) return;
+  try {
+    await breakoutExtend(room, { added_secs: 300 });
+  } catch (error) {
+    setBreakoutError(t("breakout.extendFailed", { error: (error as Error).message }));
+  }
+}
+
+async function closeAllBreakouts(): Promise<void> {
+  if (!room) return;
+  const countdown = Math.min(
+    breakout.MAX_CLOSE_COUNTDOWN_SECS,
+    Math.max(0, Math.trunc(Number(byId<HTMLInputElement>("b-close-countdown").value) || 0)),
+  );
+  try {
+    await breakoutClose(room, { countdown_secs: countdown });
+  } catch (error) {
+    setBreakoutError(t("breakout.closeFailed", { error: (error as Error).message }));
+  }
+}
+
+async function askBreakoutHelp(): Promise<void> {
+  if (!room || bSnapshot === null || !bSnapshot.active || bSnapshot.you.room_index === 0) return;
+  if (Date.now() < bHelpCooldownUntil) return;
+  try {
+    await breakoutHelp(room);
+    // The server's cooldown is per room; the button mirrors it locally.
+    bHelpCooldownUntil = Date.now() + breakout.HELP_REQUEST_COOLDOWN_MS;
+    flashMessage(t("breakout.helpSent"), "info");
+  } catch (error) {
+    const message = (error as Error).message;
+    if (message.startsWith("429")) bHelpCooldownUntil = Date.now() + breakout.HELP_REQUEST_COOLDOWN_MS;
+    setRoomError(t("breakout.helpFailed", { error: message }));
+  }
+  paintBreakoutHud();
+}
+
+/* -- announcement toast ----------------------------------------------------- */
+
+function showBreakoutToast(text: string, sessionId: number, seq: number): void {
+  const key = `${sessionId}:${seq}`;
+  if (bAnnouncementSeen.has(key)) return;
+  bAnnouncementSeen.add(key);
+  if (bAnnouncementSeen.size > 64) {
+    const oldest = bAnnouncementSeen.values().next().value;
+    if (oldest !== undefined) bAnnouncementSeen.delete(oldest);
+  }
+  byId("breakout-toast-text").textContent = text;
+  byId("breakout-toast").hidden = false;
+  if (bToastTimer !== null) window.clearTimeout(bToastTimer);
+  bToastTimer = window.setTimeout(() => hideBreakoutToast(), breakout.BROADCAST_TOAST_MS);
+}
+
+function hideBreakoutToast(): void {
+  if (bToastTimer !== null) {
+    window.clearTimeout(bToastTimer);
+    bToastTimer = null;
+  }
+  byId("breakout-toast").hidden = true;
+}
+
+/** One help alert into the host's queue (dedup per room, capped at ten). */
+function pushBreakoutHelp(alert: breakout.HelpAlert): void {
+  bHelpQueue.push(alert);
+  renderBreakoutHelp();
+  renderBreakout();
+  if (bSnapshot?.is_host) {
+    announce(t("breakout.helpAlert", { name: alert.requesterName, k: alert.roomIndex }));
+  }
+}
+
+/* -- REST bootstrap --------------------------------------------------------- */
+
+/** Read the authoritative snapshot for `id` (the WS pushes it too; this is the
+ *  reconnect-safe path and the initial paint). */
+async function refreshBreakout(id: string): Promise<void> {
+  const held = credentialFor(id);
+  if (!held) return;
+  try {
+    const snap = await breakoutStatus(id, held.token);
+    // The tab may have moved to another room while this was in flight: a
+    // stale answer must never overwrite the new room's state.
+    if (room !== id) return;
+    applyBreakoutSnapshot(snap);
+  } catch {
+    // Not fatal: the room still works, and the WS snapshot is the authority.
+  }
+}
+
+/* -- wiring ----------------------------------------------------------------- */
+
+function openBreakoutDialog(): void {
+  renderBreakoutTitles();
+  renderBreakoutAssignments();
+  renderBreakoutActive();
+  renderBreakoutMemberRooms();
+  paintBreakoutSections();
+  openDialog(byId<HTMLDialogElement>("dlg-breakout"), "b-breakout-close");
+  byId("b-breakout").setAttribute("aria-pressed", "true");
+}
+
+function closeBreakoutDialog(): void {
+  closeDialog(byId<HTMLDialogElement>("dlg-breakout"));
+  byId("b-breakout").setAttribute("aria-pressed", "false");
+}
+
+function initBreakout(): void {
+  readTreeMemory();
+  byId("b-breakout").addEventListener("click", () => {
+    if (byId<HTMLDialogElement>("dlg-breakout").open) closeBreakoutDialog();
+    else openBreakoutDialog();
+  });
+  byId("b-breakout-close").addEventListener("click", () => closeBreakoutDialog());
+  byId("b-breakout-toast-close").addEventListener("click", () => hideBreakoutToast());
+  byId("b-breakout-help").addEventListener("click", () => void askBreakoutHelp());
+  byId("b-breakout-return").addEventListener("click", () => void returnToMainRoom());
+  byId("b-room-count").addEventListener("change", () => {
+    renderBreakoutTitles();
+    renderBreakoutAssignments();
+  });
+  byId("b-mode").addEventListener("change", () => renderBreakoutAssignments());
+  byId("b-breakout-open").addEventListener("click", () => void openBreakoutRooms());
+  byId("b-announce-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void sendBreakoutAnnouncement();
+  });
+  byId("b-extend").addEventListener("click", () => void extendBreakout());
+  byId("b-close-all").addEventListener("click", () => void closeAllBreakouts());
+  byId("b-move-go").addEventListener("click", () => void moveSelectedParticipant());
+  byId<HTMLDialogElement>("dlg-breakout").addEventListener("close", () => {
+    byId("b-breakout").setAttribute("aria-pressed", "false");
+  });
+  renderBreakout();
+}
+
+/* -- hook surface (window.__or.breakout, via hook.ts) ------------------------ */
+
+export type BreakoutHookView = {
+  active: boolean;
+  phase: string;
+  roomIndex: number;
+  roomId: string;
+  isHost: boolean;
+  /** A move is draining/joining: `roomIndex` may still read the old room. */
+  transitioning: boolean;
+  remaining: number;
+  countdown: number;
+  rooms: Array<{ index: number; title: string; memberCount: number }>;
+  helpQueue: Array<{ roomIndex: number; requesterName: string }>;
+};
+
+/** The breakout state the E2E driver reads (a fact, not a hope). */
+export const getBreakoutState = (): BreakoutHookView => {
+  const snap = bSnapshot;
+  const now = breakoutNow();
+  return {
+    active: snap?.active ?? bTree?.active ?? false,
+    phase: snap?.phase ?? bTree?.phase ?? "inactive",
+    roomIndex: snap?.you.room_index ?? 0,
+    roomId: snap?.you.room_id ?? room ?? "",
+    isHost: snap?.is_host ?? false,
+    transitioning: bTransitioning,
+    remaining: now.remaining,
+    countdown: now.countdown,
+    rooms: (snap?.rooms ?? bTree?.rooms ?? []).map((entry) => ({
+      index: entry.index,
+      title: entry.title,
+      memberCount: entry.member_count,
+    })),
+    helpQueue: bHelpQueue.all().map((alert) => ({
+      roomIndex: alert.roomIndex,
+      requesterName: alert.requesterName,
+    })),
+  };
+};
+
+/** The last decoded breakout event, e.g. `move:9:12:1:host_moved`. */
+export const breakoutLastEvent = (): string => bLastEvent;
+
+/** The host's pending help alerts, oldest first. */
+export const breakoutHelpQueue = (): Array<{
+  roomIndex: number;
+  requesterName: string;
+  receivedAtMs: number;
+}> =>
+  bHelpQueue.all().map((alert) => ({
+    roomIndex: alert.roomIndex,
+    requesterName: alert.requesterName,
+    receivedAtMs: alert.receivedAtMs,
+  }));
+
 /** Send the composer's text, trimming first; empty or whitespace is ignored. */
 function submitChat(): void {
   const input = byId<HTMLInputElement>("chat-input");
@@ -1653,6 +2736,7 @@ function leaveRoom(notice?: string): void {
   resetWhiteboard();
   resetAnnotation();
   resetFiles();
+  resetBreakout();
   // No chat, no unread, no raised hand, no speaking. The speaking poll is
   // stopped inside `media.teardown()` above, with the rest of the capture.
   chatLines = [];

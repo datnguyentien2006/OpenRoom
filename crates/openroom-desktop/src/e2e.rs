@@ -348,6 +348,7 @@ fn a_host_creates_a_room_and_a_guest_joins_it() {
             display_name: "Guest".to_string(),
             passcode: String::new(),
             token: None,
+            transition_token: None,
         },
     });
     let joined = match answer(&mut guest_events, "the joined room") {
@@ -407,6 +408,7 @@ fn a_host_creates_a_room_and_a_guest_joins_it() {
             display_name: "Guest".to_string(),
             passcode: "wrong".to_string(),
             token: None,
+            transition_token: None,
         },
     });
     match answer(&mut guest_events, "the refused join") {
@@ -505,6 +507,7 @@ fn a_host_alone_in_its_own_room_enters_without_a_failure() {
             display_name: "Guest".to_string(),
             passcode: String::new(),
             token: None,
+            transition_token: None,
         },
     });
     let joined = match answer(&mut guest_events, "the guest's join") {
@@ -667,6 +670,7 @@ fn join_room(base: &str, room: &str, name: &str) -> Issued {
                 display_name: name.to_string(),
                 passcode: String::new(),
                 token: None,
+                transition_token: None,
             },
         )
         .unwrap_or_else(|error| panic!("join {room} failed: {error}"))

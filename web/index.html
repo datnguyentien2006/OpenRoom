@@ -291,6 +291,24 @@
       </button>
     </header>
 
+    <!-- Breakout member HUD: which room this seat is in, its clock, and the
+         two member verbs. Hidden in Main and when no session is running. -->
+    <div id="breakout-hud" class="breakout-hud" hidden>
+      <span id="breakout-hud-room" class="breakout-hud-room"></span>
+      <span id="breakout-hud-timer" class="breakout-time" role="timer" aria-live="off"></span>
+      <span class="spacer"></span>
+      <button type="button" id="b-breakout-help" class="btn btn-secondary" data-i18n="breakout.askHelp"></button>
+      <button type="button" id="b-breakout-return" class="btn btn-ghost" data-i18n="breakout.returnMain"></button>
+    </div>
+
+    <!-- Host broadcast toast: 8 s, dismissable, one at a time. -->
+    <div id="breakout-toast" class="breakout-toast" role="status" hidden>
+      <span id="breakout-toast-text" class="breakout-toast-text"></span>
+      <button type="button" id="b-breakout-toast-close" class="icon-btn mini" data-i18n-aria-label="common.close">
+        <span data-icon="close"></span>
+      </button>
+    </div>
+
     <div class="room-body" id="room-body">
       <div class="stage">
         <p id="room-banner" class="banner info" role="status" hidden></p>
@@ -453,6 +471,11 @@
                 data-i18n-aria-label="room.people" data-i18n-title="room.people">
           <span data-icon="people"></span>
         </button>
+        <button type="button" id="b-breakout" class="ctl" aria-pressed="false"
+                data-i18n-aria-label="breakout.dock" data-i18n-title="breakout.dock">
+          <span data-icon="rooms"></span>
+          <span id="breakout-badge" class="chat-badge" hidden></span>
+        </button>
         <button type="button" id="b-more" class="ctl" aria-haspopup="dialog"
                 data-i18n-aria-label="room.more" data-i18n-title="room.more">
           <span data-icon="more"></span>
@@ -487,6 +510,16 @@
             <span data-icon="reactionLaugh"></span>
           </button>
         </div>
+      </div>
+    </div>
+
+    <!-- Transition overlay: covers the old room while it drains, during the
+         anti-herd jitter and while the target room joins. -->
+    <div id="breakout-transition" class="breakout-transition" hidden role="status" aria-live="polite">
+      <div class="breakout-transition-card">
+        <span class="spinner"></span>
+        <h2 id="breakout-transition-title" data-i18n="breakout.movingTitle"></h2>
+        <p id="breakout-transition-body" class="muted"></p>
       </div>
     </div>
   </section>
@@ -598,6 +631,102 @@
     <ul class="plain-list" id="more-list"></ul>
     <div class="row end">
       <button type="button" id="b-more-close" class="btn btn-secondary" data-i18n="common.close"></button>
+    </div>
+  </div>
+</dialog>
+
+<!-- Breakout rooms: the host's manager (setup while inactive, live control
+     while active) and a member's self-select list. -->
+<dialog id="dlg-breakout" class="overlay" aria-labelledby="dlg-breakout-title">
+  <div class="dialog-card breakout-card">
+    <div class="breakout-head">
+      <h2 id="dlg-breakout-title" data-i18n="breakout.title"></h2>
+      <button type="button" id="b-breakout-close" class="icon-btn" data-i18n-aria-label="common.close">
+        <span data-icon="close"></span>
+      </button>
+    </div>
+
+    <p id="breakout-note" class="section-note" hidden></p>
+
+    <!-- Host setup, while no session is running. -->
+    <div id="breakout-setup" hidden>
+      <div class="breakout-grid">
+        <label class="field" for="b-room-count">
+          <span data-i18n="breakout.roomCount"></span>
+          <input id="b-room-count" type="number" min="2" max="10" step="1" value="2">
+        </label>
+        <label class="field" for="b-mode">
+          <span data-i18n="breakout.mode"></span>
+          <select id="b-mode">
+            <option value="auto" data-i18n="breakout.modeAuto"></option>
+            <option value="manual" data-i18n="breakout.modeManual"></option>
+            <option value="self_select" data-i18n="breakout.modeSelf"></option>
+          </select>
+        </label>
+        <label class="field" for="b-duration">
+          <span data-i18n="breakout.duration"></span>
+          <input id="b-duration" type="number" min="1" max="1800" step="1" value="15">
+        </label>
+        <label class="field" for="b-countdown">
+          <span data-i18n="breakout.countdown"></span>
+          <input id="b-countdown" type="number" min="0" max="120" step="1" value="30">
+        </label>
+      </div>
+      <div id="b-titles" class="breakout-titles"></div>
+      <div id="b-assignments" class="breakout-assignments"></div>
+      <p id="breakout-error" class="error" role="alert" hidden></p>
+      <div class="row end">
+        <button type="button" id="b-breakout-open" class="btn" data-i18n="breakout.open"></button>
+      </div>
+    </div>
+
+    <!-- Host live control, while a session is running. -->
+    <div id="breakout-active" hidden>
+      <div class="breakout-clock">
+        <span id="b-phase" class="badge"></span>
+        <span id="b-remaining" class="breakout-time" role="timer" aria-live="off"></span>
+        <span id="b-countdown-left" class="breakout-time" hidden></span>
+      </div>
+      <ul id="b-room-list" class="plain-list breakout-rooms"></ul>
+
+      <div id="b-help-alerts" class="breakout-help" hidden>
+        <h3 data-i18n="breakout.helpTitle"></h3>
+        <ul id="b-help-list" class="plain-list"></ul>
+      </div>
+
+      <div class="breakout-move">
+        <label class="breakout-inline" for="b-move-person">
+          <span data-i18n="breakout.movePerson"></span>
+          <select id="b-move-person"></select>
+        </label>
+        <label class="breakout-inline" for="b-move-room">
+          <span data-i18n="breakout.moveRoom"></span>
+          <select id="b-move-room"></select>
+        </label>
+        <button type="button" id="b-move-go" class="btn btn-secondary" data-i18n="breakout.moveGo"></button>
+      </div>
+
+      <form id="b-announce-form" class="breakout-announce">
+        <input id="b-announce-input" type="text" maxlength="300"
+               data-i18n-placeholder="breakout.announcePlaceholder"
+               data-i18n-aria-label="breakout.announcePlaceholder">
+        <button type="submit" id="b-announce-send" class="btn btn-secondary" data-i18n="breakout.announceSend"></button>
+      </form>
+
+      <div class="row breakout-actions">
+        <button type="button" id="b-extend" class="btn btn-secondary" data-i18n="breakout.extend"></button>
+        <button type="button" id="b-close-all" class="btn btn-danger" data-i18n="breakout.closeAll"></button>
+        <label class="breakout-inline" for="b-close-countdown">
+          <span data-i18n="breakout.closeCountdown"></span>
+          <input id="b-close-countdown" type="number" min="0" max="120" step="1" value="30">
+        </label>
+      </div>
+    </div>
+
+    <!-- Member self-select list. -->
+    <div id="breakout-member" hidden>
+      <p class="muted" data-i18n="breakout.selfSelectNote"></p>
+      <ul id="b-member-rooms" class="plain-list breakout-rooms"></ul>
     </div>
   </div>
 </dialog>
