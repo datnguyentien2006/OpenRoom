@@ -147,6 +147,21 @@ fn forward_channel_events(
     }
 }
 
+/// Stack for the threads that drive a str0m session (the media thread and the
+/// publisher send thread), in bytes.
+///
+/// The default 2 MiB is not enough for the receive path: measured in WSL on the
+/// SFU regression test, 8 in-flight 32 KiB SCTP chunks overflow a 2 MiB stack
+/// while 4 MiB passes. 8 MiB is 2x that passing figure of headroom. The
+/// in-flight bound is the transfer credit window
+/// (`MAX_CREDITS_PER_TRANSFER` = 8 chunks), so this is the worst case the
+/// protocol can produce, not a guess. A live crash was symbolized on the media
+/// thread inside that path (`Pipeline::step -> Subscriber::pump ->
+/// JitterBuffer::push -> conceal::BoundaryConceal::render`, exception
+/// 0xC0000005 execute at an unmapped address): the root cause is unproven, but
+/// the stack pressure there is real measured evidence.
+const SESSION_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// The mixer's rate and width on a machine with no device: what every Opus
 /// stream decodes to and what the null sink accepts. With the `audio-device`
 /// feature [`open_playback`] returns the real speaker instead, and the mixer
@@ -1598,8 +1613,13 @@ impl AudioSend {
         // A data-only publisher has no capture to cancel, so it runs its own
         // lighter loop and its handle carries no reference channel.
         let data_only = matches!(mode, Publish::DataOnly);
+        // Same stack reason as the media thread: this thread pumps the
+        // publisher's str0m session, which receives the file chunks (and every
+        // other data-channel message) for this client. See
+        // [`SESSION_THREAD_STACK_BYTES`].
         let worker = thread::Builder::new()
             .name("zr-audio-send".into())
+            .stack_size(SESSION_THREAD_STACK_BYTES)
             .spawn(move || {
                 if data_only {
                     data_only_worker(setup, command_rx, ready_tx);
@@ -3494,8 +3514,13 @@ impl Handle {
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
         let me = start.me.clone();
+        // 8 MiB, not the default 2 MiB: 8 in-flight 32 KiB SCTP chunks
+        // overflow 2 MiB (4 MiB passes), and this thread runs the str0m
+        // receive path that carries them. See [`SESSION_THREAD_STACK_BYTES`]
+        // for the measurement and the credit-window bound.
         std::thread::Builder::new()
             .name("zr-media".into())
+            .stack_size(SESSION_THREAD_STACK_BYTES)
             .spawn(move || {
                 // The thread's last act, whichever way `run` returns: the signal
                 // the exit paths wait on. It is set *after* `run`, so a `true`

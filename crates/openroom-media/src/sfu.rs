@@ -5222,6 +5222,13 @@ pub fn spawn_multi(
     let stats_thread = stats.clone();
     std::thread::Builder::new()
         .name("media".into())
+        // The default 2 MiB stack is not enough for a worst-case DTLS
+        // receive burst: the strengthened regression test (8 in-flight
+        // 32 KiB chunks, the full MAX_CREDITS_PER_TRANSFER = 8 credit
+        // window) overflows it in WSL, while 4 MiB passes. 8 MiB gives 2x
+        // headroom over the measured requirement and covers deeper stacks
+        // on Windows.
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || media_loop(sock, sfu, rx, stats_thread))?;
 
     Ok(MediaHandle { jobs: tx, stats })

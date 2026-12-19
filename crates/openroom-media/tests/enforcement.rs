@@ -4971,17 +4971,21 @@ async fn file_transfer_zero_hol_blocking_with_reactions_and_canvas() {
 
 /// DTLS receive-queue regression (commit 3aaa06c): the SFU polls the RTC every
 /// 16 datagrams so dimpl's fixed 30-record queue cannot overflow inside one
-/// read batch. Two full 32 KiB file chunks are written back-to-back with no
-/// pump between them: each SCTP message is ~30 DTLS records, so the batch is
-/// ~60 records -- twice the queue -- with no chance to drain in between. The
-/// fixed SFU delivers both chunks intact and keeps the session; an overflowing
-/// queue drops records mid-batch, which shows up as missing chunks (or a dead
-/// session) within the bounded poll below.
+/// read batch. The sender is granted 8 credits -- the transfer's maximum
+/// in-flight window -- and writes eight full 32 KiB file chunks back-to-back
+/// with no pump between them. SCTP starts from a small congestion window
+/// (~4380 bytes, about 4 DTLS records) and doubles per RTT, so the burst is
+/// delivered over several rounds of growing batch size: about 240 DTLS
+/// records in total, with the later rounds alone far past the 30-record
+/// queue. The fixed SFU delivers all eight chunks intact and keeps the
+/// session; an overflowing queue drops records mid-batch, which shows up as
+/// missing chunks (or a dead session) within the bounded poll below.
 ///
-/// The exact batch size is the kernel's to decide, so this pins the observable
-/// outcome of the maximal burst a client can produce, not an internal count:
-/// both chunks arrive, in order, byte-exact, with the SFU's parse-error and
-/// parse-error-disconnect counters unchanged and both peers still connected.
+/// The exact batch size is the kernel's and SCTP's to decide, so this pins the
+/// observable outcome of the maximal burst a client can produce, not an
+/// internal count: all eight chunks arrive, in order, byte-exact, with the
+/// SFU's parse-error and parse-error-disconnect counters unchanged and both
+/// peers still connected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dtls_receive_queue_survives_two_back_to_back_chunks() {
     let _serial = serial().await;
@@ -4998,8 +5002,9 @@ async fn dtls_receive_queue_survives_two_back_to_back_chunks() {
     let b_id = sender_id_for_participant("qb");
 
     let chunk = FILE_CHUNK_SIZE as usize;
-    // Exactly two chunks, so the burst is two full-size frames.
-    let payload = ft_payload(2 * chunk, 0x0715);
+    // Eight full-size frames: the most a transfer may have in flight.
+    let total = 8usize;
+    let payload = ft_payload(total * chunk, 0x0715);
     let digest = sha256(&payload);
 
     assert!(
@@ -5025,7 +5030,7 @@ async fn dtls_receive_queue_survives_two_back_to_back_chunks() {
     let (file_id, _) = first_offer(&peers[0]).expect("the offer broadcast");
 
     assert!(
-        peers[1].send_dc("or-rel", &encode_file_pull_start(file_id, 7, 0, 2)),
+        peers[1].send_dc("or-rel", &encode_file_pull_start(file_id, 7, 0, 8)),
         "B could not write the pull"
     );
     assert!(
@@ -5037,86 +5042,102 @@ async fn dtls_receive_queue_survives_two_back_to_back_chunks() {
         "A never received B's pull"
     );
 
-    // Wait for a stats snapshot that already includes the pull, so the
-    // baseline below is current before the burst (no fixed drain window).
-    assert!(
-        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
-            s.ft_pulls >= 1
-        }),
-        "the SFU never counted the pull: ft_pulls={}",
-        handle.stats().ft_pulls
-    );
-    let before = handle.stats();
+    // The burst and the drain run on a dedicated thread with a deep stack:
+    // str0m's test-peer pump path recurses through SCTP/DTLS reassembly per
+    // received record, and eight in-flight 32 KiB messages overflow the
+    // default 2 MiB test-thread stack (measured: 2 MiB overflows, 4 MiB
+    // passes). The SFU's own media thread is not the deep one -- it already
+    // runs with an explicit 8 MiB stack -- so this only widens the harness
+    // side, and 16 MiB leaves headroom over the measured pass. The burst is
+    // unchanged: the same eight chunks, the same back-to-back writes, the
+    // same assertions (a panic inside the closure propagates through the
+    // join below).
+    std::thread::Builder::new()
+        .name("dtls-burst".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            // Wait for a stats snapshot that already includes the pull, so the
+            // baseline below is current before the burst (no fixed drain window).
+            assert!(
+                pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+                    s.ft_pulls >= 1
+                }),
+                "the SFU never counted the pull: ft_pulls={}",
+                handle.stats().ft_pulls
+            );
+            let before = handle.stats();
 
-    // The burst: both full chunks queued with no pump in between, so the
-    // sender flushes them as one run of DTLS records once it is pumped.
-    assert!(
-        peers[0].send_dc(
-            "or-files",
-            &encode_file_chunk(7, b_id, 0, false, &payload[..chunk])
-        ),
-        "A could not write chunk 0"
-    );
-    assert!(
-        peers[0].send_dc(
-            "or-files",
-            &encode_file_chunk(7, b_id, 1, true, &payload[chunk..])
-        ),
-        "A could not write chunk 1"
-    );
+            // The burst: all eight full chunks queued with no pump in between,
+            // so the sender flushes them as one run of DTLS records once it is
+            // pumped.
+            for idx in 0..total {
+                let start = idx * chunk;
+                assert!(
+                    peers[0].send_dc(
+                        "or-files",
+                        &encode_file_chunk(
+                            7,
+                            b_id,
+                            idx as u32,
+                            idx + 1 == total,
+                            &payload[start..start + chunk]
+                        )
+                    ),
+                    "A could not write chunk {idx}"
+                );
+            }
 
-    assert!(
-        pump_until(&mut peers, Duration::from_secs(10), |ps| {
-            chunks_received(&ps[1]).len() == 2
-        }),
-        "B received {} of 2 chunks; raw or-files at B: {:?}; \
-         SFU ft_chunks_relayed={} ft_unauthorized_chunks_dropped={}",
-        chunks_received(&peers[1]).len(),
-        files_inventory(&peers[1]),
-        handle.stats().ft_chunks_relayed,
-        handle.stats().ft_unauthorized_chunks_dropped
-    );
+            assert!(
+                pump_until(&mut peers, Duration::from_secs(10), |ps| {
+                    chunks_received(&ps[1]).len() == total
+                }),
+                "B received {} of {total} chunks; raw or-files at B: {:?}; \
+                 SFU ft_chunks_relayed={} ft_unauthorized_chunks_dropped={}",
+                chunks_received(&peers[1]).len(),
+                files_inventory(&peers[1]),
+                handle.stats().ft_chunks_relayed,
+                handle.stats().ft_unauthorized_chunks_dropped
+            );
 
-    // Both chunks arrived in order and byte-exact.
-    let got = chunks_received(&peers[1]);
-    assert_eq!(got.len(), 2, "B received {} chunks", got.len());
-    assert_eq!(got[0].0, 0, "first chunk index");
-    assert!(!got[0].1, "chunk 0 must not be final");
-    assert_eq!(
-        got[0].2.as_slice(),
-        &payload[..chunk],
-        "chunk 0 data differs"
-    );
-    assert_eq!(got[1].0, 1, "second chunk index");
-    assert!(got[1].1, "chunk 1 must be final");
-    assert_eq!(
-        got[1].2.as_slice(),
-        &payload[chunk..],
-        "chunk 1 data differs"
-    );
+            // All eight chunks arrived in order and byte-exact.
+            let got = chunks_received(&peers[1]);
+            assert_eq!(got.len(), total, "B received {} chunks", got.len());
+            for (i, (idx, is_final, data)) in got.iter().enumerate() {
+                assert_eq!(*idx, i as u32, "chunk {i} arrived out of order");
+                assert_eq!(*is_final, i + 1 == total, "wrong final flag on chunk {i}");
+                assert_eq!(
+                    data.as_slice(),
+                    &payload[i * chunk..(i + 1) * chunk],
+                    "chunk {i} data differs"
+                );
+            }
 
-    // The server survived the burst: wait past a stats refresh, then compare
-    // the counters against the pre-burst snapshot.
-    assert!(
-        pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
-            s.ft_chunks_relayed >= 2
-        }),
-        "the SFU never counted both relayed chunks: ft_chunks_relayed={}",
-        handle.stats().ft_chunks_relayed
-    );
-    let after = handle.stats();
-    assert_eq!(
-        after.parse_errors, before.parse_errors,
-        "the back-to-back burst produced parse errors ({} -> {})",
-        before.parse_errors, after.parse_errors
-    );
-    assert_eq!(
-        after.parse_error_disconnects, before.parse_error_disconnects,
-        "the back-to-back burst disconnected a session ({} -> {})",
-        before.parse_error_disconnects, after.parse_error_disconnects
-    );
-    assert!(
-        peers.iter().all(|p| p.connected),
-        "the burst took a session down"
-    );
+            // The server survived the burst: wait past a stats refresh, then
+            // compare the counters against the pre-burst snapshot.
+            assert!(
+                pump_until_stats(&mut peers, &handle, Duration::from_secs(5), |s| {
+                    s.ft_chunks_relayed >= total as u64
+                }),
+                "the SFU never counted every relayed chunk: ft_chunks_relayed={}",
+                handle.stats().ft_chunks_relayed
+            );
+            let after = handle.stats();
+            assert_eq!(
+                after.parse_errors, before.parse_errors,
+                "the back-to-back burst produced parse errors ({} -> {})",
+                before.parse_errors, after.parse_errors
+            );
+            assert_eq!(
+                after.parse_error_disconnects, before.parse_error_disconnects,
+                "the back-to-back burst disconnected a session ({} -> {})",
+                before.parse_error_disconnects, after.parse_error_disconnects
+            );
+            assert!(
+                peers.iter().all(|p| p.connected),
+                "the burst took a session down"
+            );
+        })
+        .expect("spawn the deep-stack burst thread")
+        .join()
+        .expect("the burst thread panicked");
 }
