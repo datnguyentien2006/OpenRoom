@@ -152,10 +152,13 @@ fn forward_channel_events(
 ///
 /// The default 2 MiB is not enough for the receive path: measured in WSL on the
 /// SFU regression test, 8 in-flight 32 KiB SCTP chunks overflow a 2 MiB stack
-/// while 4 MiB passes. 8 MiB is 2x that passing figure of headroom. The
-/// in-flight bound is the transfer credit window
-/// (`MAX_CREDITS_PER_TRANSFER` = 8 chunks), so this is the worst case the
-/// protocol can produce, not a guess. A live crash was symbolized on the media
+/// while 4 MiB passes. 8 MiB is 2x that passing figure of headroom. For file
+/// transfer the measured 8-chunk bound is the worst case: the credit window
+/// (`MAX_CREDITS_PER_TRANSFER` = 8 chunks) is what limits in-flight file
+/// chunks. The same reliable channel also carries whiteboard snapshots - up to
+/// `MAX_SNAPSHOT_CHUNKS` (64) chunks of 32 KiB written back-to-back, which the
+/// 2 MiB reliable high-water permits - a larger producer this 8 MiB headroom
+/// covers too. A live crash was symbolized on the media
 /// thread inside that path (`Pipeline::step -> Subscriber::pump ->
 /// JitterBuffer::push -> conceal::BoundaryConceal::render`, exception
 /// 0xC0000005 execute at an unmapped address): the root cause is unproven, but

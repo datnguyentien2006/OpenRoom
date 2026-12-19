@@ -24,8 +24,9 @@ use openroom_proto::datachannel::{
     DataChannelKind, DataChannelMsg, ReactionKind, encode_reaction_send, sender_id_for_participant,
 };
 use openroom_proto::files::{
-    FILE_CHUNK_SIZE, FileAbortReason, FileMsg, WithdrawReason, decode as decode_file,
-    encode_file_chunk, encode_file_complete, encode_file_offer_send, encode_file_pull_start,
+    FILE_CHUNK_SIZE, FileAbortReason, FileMsg, MAX_CREDITS_PER_TRANSFER, WithdrawReason,
+    decode as decode_file, encode_file_chunk, encode_file_complete, encode_file_offer_send,
+    encode_file_pull_start,
 };
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::format::Codec;
@@ -4987,7 +4988,7 @@ async fn file_transfer_zero_hol_blocking_with_reactions_and_canvas() {
 /// SFU's parse-error and parse-error-disconnect counters unchanged and both
 /// peers still connected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dtls_receive_queue_survives_two_back_to_back_chunks() {
+async fn dtls_receive_queue_survives_max_credit_back_to_back_burst() {
     let _serial = serial().await;
     str0m::crypto::from_feature_flags().install_process_default();
     let (handle, _port) = spawn_sfu();
@@ -5002,8 +5003,8 @@ async fn dtls_receive_queue_survives_two_back_to_back_chunks() {
     let b_id = sender_id_for_participant("qb");
 
     let chunk = FILE_CHUNK_SIZE as usize;
-    // Eight full-size frames: the most a transfer may have in flight.
-    let total = 8usize;
+    // One full-size frame per credit: the most a transfer may have in flight.
+    let total = usize::from(MAX_CREDITS_PER_TRANSFER);
     let payload = ft_payload(total * chunk, 0x0715);
     let digest = sha256(&payload);
 
@@ -5030,7 +5031,10 @@ async fn dtls_receive_queue_survives_two_back_to_back_chunks() {
     let (file_id, _) = first_offer(&peers[0]).expect("the offer broadcast");
 
     assert!(
-        peers[1].send_dc("or-rel", &encode_file_pull_start(file_id, 7, 0, 8)),
+        peers[1].send_dc(
+            "or-rel",
+            &encode_file_pull_start(file_id, 7, 0, MAX_CREDITS_PER_TRANSFER)
+        ),
         "B could not write the pull"
     );
     assert!(
