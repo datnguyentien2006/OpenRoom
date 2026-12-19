@@ -256,7 +256,9 @@ pub struct BreakoutSession {
     mode: AssignmentMode,
     rooms: Vec<BreakoutRoom>,
     /// Every participant's room index, `0` = Main. Seeded at open and updated
-    /// by a completed transition; the service reads it for the snapshot.
+    /// when a move is accepted (a transition grant is issued); the service
+    /// reads it for the snapshot and for reconnect affinity, so a failed
+    /// redemption simply retries the move on the next reconnect.
     assignments: HashMap<ParticipantId, u8>,
     opened_at: SystemTime,
     /// When the open phase ends and the close countdown begins.
@@ -496,8 +498,10 @@ impl BreakoutSession {
         Ok(())
     }
 
-    /// Record a completed move. The service calls this after the seat has been
-    /// transferred; a move that fails leaves the assignment untouched.
+    /// Record an accepted move. The service calls this when the move is
+    /// granted (the target redeems the token afterwards), so a failed
+    /// redemption leaves the assignment naming the target and the next
+    /// reconnect is handed a fresh grant back to it.
     pub fn set_assignment(
         &mut self,
         participant: &ParticipantId,
