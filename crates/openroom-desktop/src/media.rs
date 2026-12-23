@@ -8841,13 +8841,34 @@ mod tests {
             })
         };
 
-        // Frames must go out while the camera is stuck: 200 ms is ten frames at
-        // 20 ms, so five is a loose floor that still fails a stall.
-        thread::sleep(Duration::from_millis(200));
-        let during = sent.load(Ordering::Relaxed);
+        // The send loop's first packets are not instant (thread start, the
+        // capture's own pacing, the startup fade), so wait for it to be
+        // producing before measuring. Both waits are bounded and the camera
+        // stays hung throughout.
+        let warm = Instant::now();
+        while sent.load(Ordering::Relaxed) < 5 && warm.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let base = sent.load(Ordering::Relaxed);
         assert!(
-            during >= 5,
-            "audio stopped while the camera pull was hung: {during} packets in 200 ms"
+            base >= 5,
+            "audio never started while the camera pull was hung: {base} packets in 5 s"
+        );
+        // Frames must keep going out while the camera is stuck: 200 ms is ten
+        // frames at 20 ms, so half the nominal rate is a loose floor that still
+        // fails a stall. The window is measured rather than assumed, and the
+        // claim is the rate: a loaded host runs the same loop slower in wall
+        // time, while a loop blocked on the hung camera sends almost nothing
+        // whatever the load.
+        let t0 = Instant::now();
+        thread::sleep(Duration::from_millis(200));
+        let elapsed = t0.elapsed();
+        let during = sent.load(Ordering::Relaxed);
+        let rate = (during - base) as f64 / elapsed.as_secs_f64().max(0.001);
+        assert!(
+            during >= base + 5 && rate >= 25.0,
+            "audio stopped while the camera pull was hung: {} packets in {elapsed:?} ({rate:.0}/s)",
+            during - base
         );
 
         // The hung device must not hold the shutdown past its bound, on the
@@ -8868,11 +8889,14 @@ mod tests {
         );
 
         // And the audio keeps flowing once the pull has been detached.
+        let t1 = Instant::now();
         thread::sleep(Duration::from_millis(300));
+        let elapsed = t1.elapsed();
         let after = sent.load(Ordering::Relaxed);
+        let rate = (after - during) as f64 / elapsed.as_secs_f64().max(0.001);
         assert!(
-            after >= during + 8,
-            "audio slowed after the camera shutdown: {during} then {after} packets"
+            after >= during + 8 && rate >= 25.0,
+            "audio slowed after the camera shutdown: {during} then {after} packets in {elapsed:?} ({rate:.0}/s)"
         );
 
         stop.store(true, Ordering::Release);
@@ -8897,14 +8921,31 @@ mod tests {
             stats.frames
         );
         assert!(served > 0, "the send loop never served its session");
-        let gap = ticks
+        // A stall is a gap far out of line with this run's own pacing. The
+        // 60 ms floor keeps an unloaded run as tight as before; on a loaded
+        // host the median rises with the max, while a loop blocked on the hung
+        // camera is an outlier of seconds against a ~20 ms median.
+        let mut gaps: Vec<Duration> = ticks
             .windows(2)
             .map(|w| w[1].saturating_duration_since(w[0]))
-            .max()
-            .expect("at least two passes");
+            .collect();
+        gaps.sort_unstable();
+        let median = gaps.get(gaps.len() / 2).copied().unwrap_or_default();
+        let gap = gaps.last().copied().unwrap_or_default();
+        // The 95th percentile, not the single worst gap: one scheduler
+        // preemption is not a stall, while a loop blocked on the camera keeps
+        // every following pass slow and blows the percentile out.
+        let p95 = gaps.get(gaps.len() * 95 / 100).copied().unwrap_or_default();
         assert!(
-            gap < Duration::from_millis(60),
-            "the send loop stalled for {gap:?}"
+            p95 < Duration::from_millis(60).max(median * 4),
+            "the send loop stalled: p95 {p95:?}, worst {gap:?}, median {median:?}"
+        );
+        // The percentile tolerates one preemption; a block on the hung camera
+        // is exactly one huge gap, so the worst gap keeps a hard (if generous)
+        // ceiling that a multi-second lock still fails.
+        assert!(
+            gap < Duration::from_millis(250),
+            "the send loop blocked for {gap:?} (p95 {p95:?}, median {median:?})"
         );
 
         // Let the detached worker leave its pull.

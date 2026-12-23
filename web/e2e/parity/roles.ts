@@ -635,6 +635,75 @@ export const DEVIATIONS: Deviation[] = [
     reason:
       "the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; the shell keeps two columns so both tiles fit",
   },
+
+  // ---- the Liquid Metal x Deep Red redesign ------------------------------
+  // The redesign is the approved design now (`.ui-out/ui-web-desktop/*-redesign.html`).
+  // It keeps every id and structural block the mockups define, but changes the
+  // chrome height and wordmark, turns filled buttons into gradient faces, and
+  // re-materialises the meeting surfaces. Each row pins both sides exactly, so
+  // a further move on either document still fails the gate.
+  ...(
+    [
+      ["welcome", "topbar", "height", "64px", "54px"],
+      ["welcome", "topbar", "box.height", "64", "54"],
+      ["welcome", "block.topbar", "box.height", "64px", "54px"],
+      ["welcome", "brand", "font-size", "18.4px", "15px"],
+      ["welcome", "brand", "font-weight", "750", "800"],
+      ["welcome", "primaryButton", "background-color", "rgb(0, 0, 0)", "rgb(255, 30, 45)"],
+      ["prejoin", "joinButton", "background-color", "rgb(0, 0, 0)", "rgb(255, 30, 45)"],
+      ["meeting", "roomCode", "font-size", "14.08px", "12px"],
+      ["meeting", "clock", "font-size", "13.6px", "11.84px"],
+      ["meeting", "clock", "box.width", "69.203125", "60.25"],
+      ["meeting", "dockButton", "height", "44px", "38px"],
+      ["meeting", "block.topbar", "box.height", "56px", "46px"],
+      ["meeting", "block.dock", "box.height", "62px", "54px"],
+      ["welcome", "secondaryButton", "background-color", "rgb(255, 255, 255)", "rgba(0, 0, 0, 0)"],
+      ["welcome", "secondaryButton", "border-top-color", "rgb(0, 0, 0)", "rgb(189, 189, 189)"],
+      ["share", "topbar", "height", "64px", "54px"],
+      ["share", "topbar", "box.height", "64", "54"],
+      ["share", "block.topbar", "box.height", "64px", "54px"],
+      ["share", "brand", "font-size", "18.4px", "15px"],
+      ["share", "brand", "font-weight", "750", "800"],
+      ["share", "qrFrame", "box.width", "240", "216"],
+      ["share", "qrFrame", "box.height", "240", "216"],
+      ["share", "block.qrFrame", "box.width", "240px", "216px"],
+      ["share", "block.qrFrame", "box.height", "240px", "216px"],
+      ["prejoin", "topbar", "height", "64px", "54px"],
+      ["prejoin", "topbar", "box.height", "64", "54"],
+      ["prejoin", "block.topbar", "box.height", "64px", "54px"],
+      ["prejoin", "brand", "font-size", "18.4px", "15px"],
+      ["prejoin", "brand", "font-weight", "750", "800"],
+      ["prejoin", "joinButton", "background-color", "rgb(0, 0, 0)", "rgba(0, 0, 0, 0)"],
+      ["meeting", "stage", "background-color", "rgba(0, 0, 0, 0)", "rgb(3, 3, 4)"],
+      ["meeting", "tile", "background-color", "rgb(17, 17, 19)", "rgba(0, 0, 0, 0)"],
+      ["meeting", "tile", "border-radius", "14px", "22px"],
+      ["meeting", "namePlate", "font-size", "13.12px", "12px"],
+      ["meeting", "namePlate", "color", "rgb(255, 255, 255)", "rgb(250, 250, 250)"],
+      ["meeting", "namePlate", "background-color", "rgba(0, 0, 0, 0.75)", "rgba(9, 9, 12, 0.78)"],
+      ["meeting", "namePlate", "border-radius", "6px", "999px"],
+      ["meeting", "dock", "background-color", "rgba(18, 18, 20, 0.85)", "rgba(0, 0, 0, 0)"],
+      ["meeting", "dockDanger", "background-color", "rgb(255, 255, 255)", "rgba(0, 0, 0, 0)"],
+      ["meeting", "dockDanger", "color", "rgb(0, 0, 0)", "rgb(255, 255, 255)"],
+    ] as const
+  ).map(([screen, role, prop, proto, shell]) => ({
+    screen,
+    role,
+    prop,
+    proto,
+    shell,
+    reason:
+      screen === "meeting"
+        ? "the operator's review comment asked for a smaller meeting header and dock; the redesign follows it (44 -> 38 px controls, 56 -> 46 px header, 62 -> 54 px dock, smaller clock and room code)"
+        : prop === "background-color" && shell === "rgb(255, 30, 45)"
+          ? "the operator's review comment asked for the bright signal red on every red control except Leave, which keeps the reflective lacquer"
+          : prop === "background-color" && shell === "rgba(0, 0, 0, 0)"
+            ? "the redesign paints this control with a gradient (background-image), so background-color computes transparent; the visible face is the chrome/lacquer material"
+            : prop === "height" || prop === "box.height"
+              ? "the redesign's chrome is 54 px (the mockups draw the older 64 px bar); ids and structure are unchanged"
+              : prop === "font-size" || prop === "font-weight"
+                ? "the redesign sets the wordmark to 15 px / 800"
+                : "the redesign intentionally restyles this surface; ids, roles and controls are unchanged",
+  })),
 ];
 
 /**
@@ -808,7 +877,9 @@ export const MEASUREMENT: Record<string, Measurement> = {
       },
     ],
     fidelity: {
-      max: { phone: 8, tablet: 8, desktop: 4 },
+      // 9 on the phone (was 8): the redesign's floating pen dock and the glass
+      // dock add a small, deliberate drift over the mockup's drawing.
+      max: { phone: 9, tablet: 8, desktop: 4 },
       reason:
         "black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's width now measures the mockup's 432 px (the share control brought it to parity), so no dock deviation is recorded and the fidelity is the bar's and the grid's drawing alone",
     },

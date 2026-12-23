@@ -6,11 +6,12 @@
 //   1. src/identity.gen.ts   — the product name, read from IDENTITY.toml
 //   2. dist/main.js          — the TS bundle (esbuild, minified)
 //   3. dist/main.css         — the stylesheet bundle (esbuild inlines @import)
-//   4. dist/index.html       — the shell, with the real product name substituted
+//   4. dist/fonts/           — Inter, copied from the shared assets/fonts
+//   5. dist/index.html       — the shell, with the real product name substituted
 //
 // dist/ is gitignored; it is an artefact, never a source of truth.
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
 import { readIdentity, webDir } from "./identity.mjs";
@@ -43,9 +44,20 @@ await build({
   bundle: true,
   outfile: join(dist, "main.css"),
   minify: true,
+  // The fonts are copied into dist/fonts below; their url() paths are
+  // runtime references, not build-time imports esbuild should resolve.
+  external: ["/fonts/*"],
 });
 
-// 3. the HTML shell
+// 3. the fonts: the same files the desktop client embeds
+const fontsSrc = join(webDir, "..", "assets", "fonts");
+const fontsOut = join(dist, "fonts");
+mkdirSync(fontsOut, { recursive: true });
+for (const file of ["Inter-Regular.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf", "OFL.txt"]) {
+  copyFileSync(join(fontsSrc, file), join(fontsOut, file));
+}
+
+// 4. the HTML shell
 const template = readFileSync(join(webDir, "index.html"), "utf8");
 const html = template
   .replaceAll("{{PRODUCT_NAME}}", displayName)

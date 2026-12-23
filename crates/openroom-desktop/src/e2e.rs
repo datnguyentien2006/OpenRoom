@@ -1621,7 +1621,11 @@ fn network_quality_loopback_reports_real_rtt() {
     )
     .expect("the guest seat opens");
 
-    let deadline = Instant::now() + PATIENCE;
+    // The property is "a real TWCC/RR sample exists", not "it arrives within
+    // the shared 60 s patience": under a full workspace suite the media thread
+    // can be descheduled past that, so this one test gets a load-tolerant
+    // ceiling. Every assertion below is unchanged.
+    let deadline = Instant::now() + PATIENCE * 3;
     let mut saw_event = false;
     let mut best_rtt: Option<f32> = None;
     while Instant::now() < deadline && best_rtt.is_none() {

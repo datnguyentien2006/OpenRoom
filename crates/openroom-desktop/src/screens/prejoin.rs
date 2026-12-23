@@ -35,7 +35,7 @@ use crate::lobby;
 use crate::screens::meeting;
 use crate::screens::settings;
 use crate::screens::welcome::{card, primary, secondary};
-use crate::screens::{frame, notice};
+use crate::screens::{frame, notice_layer};
 use crate::style;
 use crate::theme::{Tokens, color, size};
 use crate::tile::Tile;
@@ -49,6 +49,17 @@ const PREVIEW_ID: u64 = 1 << 43;
 /// column's width is taller than this, so the well is a landscape frame that
 /// leaves room for the controls under it on a laptop screen.
 const WELL_HEIGHT: f32 = 240.0;
+
+/// The height the pinned action bar occupies at the foot of the lobby: its own
+/// padded row, reserved as empty space at the end of the scrolling body so the
+/// floating bar never hides the last content row it draws over.
+const ACTION_CLEARANCE: f32 = 96.0;
+
+/// The `widget::Id` of the Pre-Join body's scroll viewport, so a test can prove
+/// the pinned Join bar is drawn below it rather than inside it.
+pub(crate) fn body_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::from("prejoin-body")
+}
 
 /// The `widget::Id` of the Pre-Join primary action. A test measures the box the
 /// button itself draws in, so "the Join control is on screen" is a claim about
@@ -65,54 +76,89 @@ pub(crate) fn back_button_id() -> iced::widget::Id {
 pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     let lang = app.lang;
 
-    // The window opens at 980x640, but the lobby's own content — the hero, the
-    // room, the preview, the meter and the device card — is already taller than
-    // that before a device is picked or a banner is shown. The body therefore
-    // scrolls and the action bar is pinned under it, so the Join control can
-    // never be pushed off the bottom of a short window: the operator's first bug
-    // on this screen was having to resize the window before they could find it.
-    let page = frame(
-        tokens,
-        app,
-        container(
-            column![
-                scrollable(body(app, tokens)).height(Length::Fill),
-                actions(app, tokens),
-            ]
-            .spacing(size::S4)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .max_width(620.0)
+    // The window opens at 1180x820, but the lobby's own content - the hero, the
+    // preview, the meter and the device card - is already taller than a short
+    // window before a device is picked or a banner is shown. The body scrolls,
+    // and the action bar is *its own bottom-anchored layer* rather than a row of
+    // the same column: a Fill scrollable and the bar in one column made the
+    // bar's box depend on the scrollable's resolved height, and a bar that
+    // shares the scrollable's layout path is one clip or one hit-test viewport
+    // away from being unreachable. As a Stack layer its box is its own, at
+    // every window size.
+    let scrolled: Element<'a, Message> = scrollable(
+        column![
+            body(app, tokens),
+            // Room for the floating bar under the last row of the body, so the
+            // bar never hides content it draws over. It scrolls with the
+            // content, which is the point.
+            Space::new().height(Length::Fixed(ACTION_CLEARANCE)),
+        ]
+        .width(Length::Fill),
+    )
+    .id(body_scroll_id())
+    .height(Length::Fill)
+    .into();
+
+    let lobby: Element<'a, Message> = Stack::new()
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding([size::S4, size::S6]),
-    );
+        // The liquid-mercury backdrop is the base layer, under the content:
+        // it is a decorative canvas that never takes an event (its program
+        // returns `None` for every one), so nothing above it can be blocked.
+        .push(crate::ui::mercury::mercury_layer(tokens))
+        .push(
+            container(scrolled)
+                .max_width(980.0)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([size::S4, size::S6]),
+        )
+        .push(
+            container(
+                container(actions(app, tokens))
+                    .max_width(980.0)
+                    .width(Length::Fill)
+                    // The same 980 cap and 32 px side padding as the body
+                    // above it, so the bar lines up with the content column at
+                    // every window size.
+                    .padding([0.0, size::S6]),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Left)
+            .align_y(iced::alignment::Vertical::Bottom),
+        )
+        .into();
+    let page = frame(tokens, app, lobby);
 
+    // The notice, the device modal and the settings overlay are layers over
+    // the page, in that order: an error floats at the top right instead of
+    // pushing the lobby, and a modal still owns the screen above it.
+    let mut layers = Stack::new()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .push(page);
+    if let Some(banner) = &app.notice {
+        layers = layers.push(notice_layer(tokens, lang, banner));
+    }
     // The device modal is shared with the meeting: the same inventory, rows and
     // picks, drawn over this screen while it is open.
     if app.devices_open {
-        Stack::new()
-            .push(page)
-            .push(meeting::device_picker(tokens, lang, app))
-            .into()
+        layers = layers.push(meeting::device_picker(tokens, lang, app));
     } else if app.settings_open {
-        // The settings overlay shares the Stack pattern: drawn over this
-        // screen while it is open, and mutually exclusive with the device
-        // modal above (opening either closes the other in the app).
-        Stack::new()
-            .push(page)
-            .push(settings::view(app, tokens))
-            .into()
-    } else {
-        page
+        // The settings overlay shares the Stack pattern, mutually exclusive
+        // with the device modal (opening either closes the other in the app).
+        layers = layers.push(settings::view(app, tokens));
     }
+    layers.into()
 }
 
-/// The lobby body: the room, the live preview, the meter and the device card, as
-/// one column the screen scrolls when the window is shorter than the content.
-/// The action bar is separate and pinned below it — see [`actions`] — so the two
-/// can never trade places and push Join off screen.
+/// The lobby body: the hero, then the prototype's two-column lobby - the live
+/// preview with its floating controls and meter on the left (1.25fr), the room
+/// and device panel on the right (0.85fr) - as one column the screen scrolls
+/// when the window is shorter than the content. The action bar is separate and
+/// pinned below it - see [`actions`] - so the two can never trade places and
+/// push Join off screen.
 pub(crate) fn body<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     let lang = app.lang;
     let prejoin = &app.prejoin;
@@ -123,7 +169,7 @@ pub(crate) fn body<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             .size(13)
             .color(color(tokens.text_muted)),
     ]
-    .spacing(size::S3)
+    .spacing(size::S2)
     .align_x(Alignment::Center);
 
     let room = container(
@@ -144,20 +190,6 @@ pub(crate) fn body<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         tokens,
         column![
             text(i18n::t(lang, K::PrejoinDevices)).size(18),
-            device(
-                tokens,
-                lang,
-                K::PrejoinMic,
-                prejoin.mic,
-                Message::PrejoinMic
-            ),
-            device(
-                tokens,
-                lang,
-                K::PrejoinCamera,
-                prejoin.cam,
-                Message::PrejoinCam
-            ),
             picks(app, tokens),
             row![
                 secondary(
@@ -170,23 +202,42 @@ pub(crate) fn body<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
                     i18n::t(lang, K::SettingsButton),
                     Message::ToggleSettings
                 ),
-                test_speaker_button(tokens, lang),
             ]
             .spacing(size::S3)
             .align_y(Alignment::Center),
+            test_speaker_button(tokens, lang),
             speaker_status(app, tokens),
         ]
         .spacing(size::S3),
     );
 
+    let panel = column![
+        text(i18n::t(lang, K::PrejoinReady))
+            .size(12)
+            .color(color(tokens.text_muted)),
+        room,
+        controls,
+    ]
+    .spacing(size::S3)
+    .width(Length::Fill);
+
+    let left = column![
+        preview_well(app, tokens),
+        mic_meter(tokens, app.mic_level, lang, app.prejoin.mic),
+    ]
+    .spacing(size::S2)
+    .width(Length::Fill);
+
     let mut body = column![hero].spacing(size::S5).align_x(Alignment::Center);
-    if let Some(banner) = &app.notice {
-        body = body.push(notice(tokens, lang, banner));
-    }
-    body = body.push(room);
-    body = body.push(preview_well(app, tokens));
-    body = body.push(mic_meter(tokens, app.mic_level, lang, app.prejoin.mic));
-    body = body.push(controls);
+    // 25 : 17 is the prototype's 1.25fr : 0.85fr.
+    body = body.push(
+        row![
+            left.width(Length::FillPortion(25)),
+            panel.width(Length::FillPortion(17)),
+        ]
+        .spacing(size::S5)
+        .width(Length::Fill),
+    );
     body.width(Length::Fill).into()
 }
 
@@ -225,46 +276,105 @@ pub(crate) fn actions<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> 
 }
 
 /// The preview well: the heading, the camera's own last frame (mirrored, as the
-/// meeting draws a self-view), and the line a camera that has gone away draws.
+/// meeting draws a self-view), the avatar disc and line a camera that is off
+/// draws, and the floating control pill over its bottom edge.
 fn preview_well<'a>(app: &App, tokens: Tokens) -> Element<'a, Message> {
     let lang = app.lang;
     let content: Element<'a, Message> = match app.lobby.as_ref().and_then(preview_tile) {
         Some(tile) => shader(tile).width(Length::Fill).height(Length::Fill).into(),
         // No picture: with the camera off (or a build with no backend) the well
-        // says so; with the camera on it is about to open, so the well is empty.
-        None if !app.prejoin.cam => container(
+        // says so, over the prototype's 96 px avatar disc; with the camera on it
+        // is about to open, so the well is empty.
+        None if !app.prejoin.cam => column![
+            container(text(initials(&app.form.name)).size(30))
+                .width(Length::Fixed(96.0))
+                .height(Length::Fixed(96.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| style::tile_avatar(tokens)),
             text(i18n::t(lang, K::PrejoinCameraOff))
                 .size(13)
                 .color(color(tokens.text_muted)),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
+        ]
+        .spacing(size::S2)
+        .align_x(Alignment::Center)
         .into(),
         None => Space::new().width(Length::Fill).height(Length::Fill).into(),
     };
 
-    let mut well = column![
+    // The floating controls: the two device toggles in the prototype's
+    // `.preview-controls` glass pill, over the bottom of the well.
+    let floating = container(
+        row![
+            device(
+                tokens,
+                lang,
+                K::PrejoinMic,
+                app.prejoin.mic,
+                Message::PrejoinMic
+            ),
+            device(
+                tokens,
+                lang,
+                K::PrejoinCamera,
+                app.prejoin.cam,
+                Message::PrejoinCam
+            ),
+        ]
+        .spacing(size::S2)
+        .align_y(Alignment::Center),
+    )
+    .padding([size::S1, size::S2])
+    .style(move |_| style::glass_pill(tokens));
+
+    let well = Stack::new()
+        .width(Length::Fill)
+        .height(Length::Fixed(WELL_HEIGHT))
+        .push(
+            container(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(move |_| style::stage(tokens)),
+        )
+        .push(
+            container(floating)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(size::S2)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Bottom),
+        );
+
+    let mut column = column![
         text(i18n::t(lang, K::PrejoinPreview))
             .size(12)
             .color(color(tokens.text_muted)),
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fixed(WELL_HEIGHT))
-            .style(move |_| style::stage(tokens)),
+        well,
     ]
     .spacing(size::S1)
     .width(Length::Fill);
 
     if camera_lost(app.lobby_camera) {
-        well = well.push(
+        column = column.push(
             text(i18n::t(lang, K::PrejoinCameraLost))
                 .size(12)
                 .color(color(tokens.danger)),
         );
     }
-    well.into()
+    column.into()
+}
+
+/// The first letters of the display name's first two words, for the avatar
+/// disc. Empty stays empty: no invented letter for someone who has not typed a
+/// name.
+fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .take(2)
+        .filter_map(|word| word.chars().next())
+        .flat_map(char::to_uppercase)
+        .collect()
 }
 
 /// The microphone level, under the preview: the same lock-free bar the meeting's
@@ -422,4 +532,22 @@ fn device<'a>(
         .on_toggle(make)
         .style(move |_, status| style::toggle(tokens, status))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_avatar_disc_shows_the_first_letters_of_the_name() {
+        assert_eq!(initials("Minh Anh"), "MA");
+        assert_eq!(initials("an"), "A");
+        // More than two words keeps the first two, as a monogram does.
+        assert_eq!(initials("Nguyen  Van   An"), "NV");
+        // A name that has not been typed yet invents no letter.
+        assert_eq!(initials(""), "");
+        assert_eq!(initials("   "), "");
+        // Non-ASCII names keep their own first letters, uppercased.
+        assert_eq!(initials("đức anh"), "ĐA");
+    }
 }

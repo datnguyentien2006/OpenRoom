@@ -43,6 +43,10 @@ function paint(): void {
   }
   const select = document.getElementById("set-theme") as HTMLSelectElement | null;
   if (select) select.value = theme;
+  // The pen's `ink` strokes resolve `--text` at draw time, so a theme change
+  // must repaint them: they keep their layer and history, only their colour
+  // follows the mode.
+  document.dispatchEvent(new CustomEvent("or:theme"));
 }
 
 export function setTheme(next: Theme): void {

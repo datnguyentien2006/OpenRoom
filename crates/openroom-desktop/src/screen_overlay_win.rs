@@ -251,8 +251,8 @@ mod imp {
     use std::thread::{self, JoinHandle};
 
     use tiny_skia::{
-        Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect as SkRect,
-        Stroke, Transform,
+        Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
+        Pixmap, Rect as SkRect, SpreadMode, Stroke, Transform,
     };
 
     use windows_sys::Win32::Foundation::{
@@ -315,7 +315,7 @@ mod imp {
     /// (alpha 0 would make the layered window click-through).
     const ANNOTATE_BG_ALPHA: u8 = 1;
     /// The annotate-mode perimeter colour (teal), and its stroke width in DIPs.
-    const BORDER_RGBA: (u8, u8, u8) = (0, 180, 200);
+    const BORDER_RGBA: (u8, u8, u8) = (0xd0, 0x27, 0x37);
     const BORDER_WIDTH_DIP: f32 = 2.0;
     /// The pill's six colour swatches and three thickness presets.
     const PILL_COLORS: [[u8; 4]; 6] = [
@@ -1525,7 +1525,20 @@ mod imp {
         pm.fill(Color::TRANSPARENT);
         let (w, h) = (pm.width() as f32, pm.height() as f32);
         if let Some(path) = rounded_rect_path(0.0, 0.0, w, h, 10.0 * dpi) {
-            fill_path(pm, &path, Color::from_rgba8(24, 26, 30, 235));
+            // The glass face: the same three-stop material as the in-window
+            // floating bars, with the rim highlight the CSS `inset 0 1px 0`
+            // would draw.
+            fill_vertical(
+                pm,
+                &path,
+                (0.0, 0.0, w, h),
+                &[
+                    (0.0, Color::from_rgba8(50, 50, 58, 235)),
+                    (0.5, Color::from_rgba8(16, 16, 20, 235)),
+                    (1.0, Color::from_rgba8(28, 28, 34, 240)),
+                ],
+            );
+            stroke_path(pm, &path, Color::from_rgba8(255, 255, 255, 60), dpi);
         }
         for (button, rect) in pill_button_rects(w as i32, h as i32, dpi) {
             let active = match button {
@@ -1557,27 +1570,36 @@ mod imp {
                     }
                 }
                 PillButton::AllowViewers => {
-                    let color = if state.allow_viewers {
-                        Color::from_rgba8(22, 163, 74, 210)
-                    } else {
-                        Color::from_rgba8(120, 120, 128, 150)
-                    };
                     if let Some(path) = rounded_rect_path(rx, ry, rw, rh, 4.0 * dpi) {
-                        fill_path(pm, &path, color);
+                        if state.allow_viewers {
+                            fill_vertical(pm, &path, (rx, ry, rw, rh), &lacquer_stops());
+                        } else {
+                            fill_path(pm, &path, Color::from_rgba8(120, 120, 128, 150));
+                        }
                     }
                 }
                 PillButton::ClearMine | PillButton::ClearViewers | PillButton::ClearAll => {
                     if let Some(path) = rounded_rect_path(rx, ry, rw, rh, 4.0 * dpi) {
-                        fill_path(pm, &path, Color::from_rgba8(180, 60, 60, 120));
+                        fill_path(pm, &path, Color::from_rgba8(158, 15, 31, 170));
                     }
                 }
                 _ => {
                     if active && let Some(path) = rounded_rect_path(rx, ry, rw, rh, 4.0 * dpi) {
-                        fill_path(pm, &path, Color::from_rgba8(0, 180, 200, 200));
+                        fill_vertical(pm, &path, (rx, ry, rw, rh), &lacquer_stops());
                     }
                 }
             }
         }
+    }
+
+    /// The Deep Red lacquer stops shared by every active pill control.
+    fn lacquer_stops() -> [(f32, Color); 4] {
+        [
+            (0.0, Color::from_rgba8(0xf2, 0x49, 0x5b, 255)),
+            (0.46, Color::from_rgba8(0xc4, 0x17, 0x2a, 255)),
+            (0.53, Color::from_rgba8(0x60, 0x07, 0x11, 255)),
+            (1.0, Color::from_rgba8(0xc4, 0x17, 0x2a, 255)),
+        ]
     }
 
     /// The pill's GDI labels, at the same rects the hit test uses.
@@ -2681,6 +2703,35 @@ mod imp {
     fn fill_path(pm: &mut Pixmap, path: &Path, color: Color) {
         let mut paint = Paint::default();
         paint.set_color(color);
+        pm.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    /// Fill `path` with a vertical gradient - the liquid-metal face the pill
+    /// shares with the in-window controls (`--glass`, `--lacquer`).
+    fn fill_vertical(
+        pm: &mut Pixmap,
+        path: &Path,
+        rect: (f32, f32, f32, f32),
+        stops: &[(f32, Color)],
+    ) {
+        let (_, y, _, h) = rect;
+        let gradient_stops: Vec<GradientStop> = stops
+            .iter()
+            .map(|&(offset, color)| GradientStop::new(offset, color))
+            .collect();
+        let Some(shader) = LinearGradient::new(
+            tiny_skia::Point::from_xy(0.0, y),
+            tiny_skia::Point::from_xy(0.0, y + h),
+            gradient_stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) else {
+            return;
+        };
+        let paint = Paint {
+            shader,
+            ..Paint::default()
+        };
         pm.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 

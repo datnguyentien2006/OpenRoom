@@ -65,6 +65,7 @@ iced = { version = "0.14", default-features = false, features = [
     "x11",
     "wayland",
     "qr_code",
+    "svg",
 ] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }

@@ -347,6 +347,49 @@ select {
   color: var(--text);
 }
 
+/* -- toasts: floating, dismissible, no layout height ------------------------- */
+
+/* A toast never takes a row from the stage: it floats above the dock, pauses
+   its auto-dismiss while hovered (room.ts owns the timer), and can be closed. */
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 92px;
+  transform: translateX(-50%);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 8px 10px 8px 14px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 0.85rem;
+  font-weight: 600;
+  box-shadow: var(--shadow-3);
+}
+
+.toast[hidden] {
+  display: none;
+}
+
+.toast-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+.toast-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+}
+
+.toast .icon-btn {
+  flex: none;
+  color: inherit;
+}
+
 /* -- notices: static inline warnings (the share screen) ---------------------- */
 
 .notice {
@@ -371,7 +414,8 @@ select {
 .panel {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 22px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), 0 2px 8px rgba(0, 0, 0, 0.05);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -384,7 +428,7 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
-  min-height: 52px;
+  min-height: 54px;
   padding: 0 var(--sp-4);
   border-bottom: 1px solid var(--border);
   font-weight: 700;
@@ -467,15 +511,28 @@ dialog.overlay::backdrop {
 .dialog-card {
   background: var(--surface);
   border: 2px solid var(--border-dark);
-  border-radius: var(--radius-lg);
+  border-radius: 22px;
   box-shadow: var(--shadow-3);
-  width: min(440px, calc(100vw - 32px));
+  width: min(560px, calc(100vw - 32px));
   margin: 12vh auto 0;
   padding: var(--sp-5);
   /* A long list (the overflow menu) scrolls inside the card instead of
      running off the bottom of the viewport. */
   max-height: calc(100vh - 16vh - 32px);
   overflow-y: auto;
+}
+
+/* The quick-device popover surface from the redesign (310 px): a glass card a
+   screen can float above the dock. No markup hosts one in the web shell yet;
+   the surface is defined so a popover lands on the design when it arrives. */
+.device-popover {
+  width: 310px;
+  padding: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background: var(--glass);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), inset 0 1px 0 var(--rim);
+  backdrop-filter: blur(22px);
 }
 
 .dialog-card h2 {
@@ -526,4 +583,85 @@ dialog.overlay::backdrop {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* ===== LIQUID METAL x DEEP RED (override layer) =====
+ * Additive: the base rules above keep their values (the parity gate pins
+ * them); this layer spends the new material tokens from base.css. */
+
+/* Primary actions wear the flat signal red: one bright face, white ink and a
+   red ambient glow - no reflective horizon. The only lacquer left in the app
+   is Leave (#b-leave, #b-leave-confirm). */
+.btn {
+  background: var(--red-bright);
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: var(--red-bright-glow), 0 4px 14px rgba(255, 30, 45, 0.28);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--red-bright-hover);
+  filter: none;
+}
+
+.btn:active:not(:disabled):not(.btn-secondary):not(.btn-ghost) {
+  background: var(--red-bright-active);
+}
+
+.btn-secondary {
+  background: var(--chrome);
+  color: var(--text);
+  border-color: var(--border-strong);
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 -1px 0 rgba(0, 0, 0, 0.14), 0 2px 7px rgba(0, 0, 0, 0.16);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--chrome-hi);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  /* The layer above paints every `.btn` in the signal red; a ghost keeps the
+     page's ink, or it disappears on its own surface in the light theme. */
+  color: var(--text);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.btn-danger {
+  background: var(--red-bright);
+}
+
+/* Leaving is the one irreversible click: it keeps the reflective lacquer. */
+#b-leave-confirm {
+  background: var(--lacquer);
+  border-color: var(--red-lo);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 -2px 6px rgba(0, 0, 0, 0.35), 0 4px 14px rgba(158, 15, 31, 0.35);
+}
+
+#b-leave-confirm:hover:not(:disabled) {
+  background: var(--lacquer);
+  filter: brightness(1.12);
+}
+
+.icon-btn {
+  border-radius: 999px;
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: var(--chrome-hi);
+}
+
+.icon-btn.off {
+  background: var(--red-bright);
+  color: #ffffff;
+  box-shadow: var(--red-bright-glow);
+}
+
+.icon-btn.off:hover:not(:disabled) {
+  background: var(--red-bright-hover);
 }

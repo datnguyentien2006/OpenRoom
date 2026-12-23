@@ -51,6 +51,77 @@ fn the_welcome_screen_lays_out_both_cards() {
 }
 
 #[test]
+fn the_welcome_buttons_stay_reachable_at_the_shipped_and_minimum_window() {
+    // The operator's defect: at 125%/150% DPI the shipped window was taller
+    // than the panel and the Create & Share / Join buttons - the lobby's last
+    // row - were clipped off the bottom. The body scrolls now, so both buttons
+    // stay in the tree (and can be scrolled to) at the shipped size and at the
+    // minimum the window may be dragged to.
+    for (w, h) in [(1180.0_f32, 820.0_f32), (760.0, 520.0)] {
+        let app = app::test_model(Screen::Welcome);
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (w, h),
+            app::view(&app),
+        );
+        let viewport = ui
+            .find(crate::screens::welcome::welcome_body_id())
+            .unwrap_or_else(|_| panic!("the lobby body is not scrollable at {w}x{h}"))
+            .bounds();
+        for key in [K::WelcomeCreateButton, K::WelcomeJoinButton] {
+            let b = ui
+                .find(i18n::t(Lang::Vi, key))
+                .unwrap_or_else(|_| panic!("{key:?} is not reachable at {w}x{h}"))
+                .bounds();
+            assert!(
+                b.width > 1.0 && b.height > 1.0,
+                "{key:?} has no box at {w}x{h}: {b:?}"
+            );
+        }
+        if h <= 520.0 {
+            // At the minimum the cards really are taller than the viewport:
+            // the scroll container is load-bearing, not decoration. (If the
+            // content ever fits, this test should stop demanding a scroll.)
+            let content = ui
+                .find(crate::screens::welcome::welcome_content_id())
+                .expect("the lobby content is not in the tree")
+                .bounds();
+            assert!(
+                content.height > viewport.height,
+                "the minimum window should need to scroll: content {} vs viewport {}",
+                content.height,
+                viewport.height
+            );
+        }
+    }
+}
+
+/// The live loop's finding: at the shipped 1180x820 window a mouse press on
+/// the welcome screen's Join button did nothing while the keyboard did. The
+/// layout test above only proves the label has a box; this one presses the
+/// control through the simulator's own hit testing and asserts the Join
+/// message is emitted - the click, not merely the box.
+#[test]
+fn the_welcome_join_button_answers_a_click_at_the_shipped_window() {
+    let (w, h) = (1180.0_f32, 820.0_f32);
+    let mut app = app::test_model(Screen::Welcome);
+    app.form.room = "HOP-1234".into();
+    app.form.passcode = "12345678".into();
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (w, h),
+        app::view(&app),
+    );
+    ui.click(i18n::t(Lang::Vi, K::WelcomeJoinButton))
+        .unwrap_or_else(|error| panic!("the Join control is not clickable at {w}x{h}: {error}"));
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::WelcomeJoin]),
+        "the Join control sent {messages:?} at {w}x{h}"
+    );
+}
+
+#[test]
 fn the_share_screen_shows_the_room_code() {
     let mut app = app::test_model(Screen::Share);
     app.share = Some(Share {
@@ -291,7 +362,13 @@ fn the_meeting_screen_lays_out_the_grid() {
     let mut ui = simulator(app::view(&app));
 
     assert!(ui.find(i18n::t(Lang::Vi, K::GridTitle)).is_ok());
-    assert!(ui.find(i18n::t(Lang::Vi, K::RoomLeave)).is_ok());
+    // The dock controls are glyphs now; they are found by id (their labels are
+    // tooltips, which a headless tree does not contain).
+    assert!(
+        ui.find(crate::screens::meeting::dock_control_id("leave"))
+            .is_ok(),
+        "the dock drew no Leave control"
+    );
     assert!(
         ui.find("An").is_ok(),
         "the participant's name is not on the dock"
@@ -299,9 +376,89 @@ fn the_meeting_screen_lays_out_the_grid() {
     // A subscribe-only meeting has no microphone, so the dock offers no mute
     // control: the button would be one the send path cannot back.
     assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomMicMute)).is_err(),
+        ui.find(crate::screens::meeting::dock_control_id("mic"))
+            .is_err(),
         "a meeting with no publisher showed a mute control"
     );
+}
+
+#[test]
+fn the_dock_clock_runs_with_a_live_session() {
+    // The dock's left zone carries the meeting clock, and only a live session
+    // has one: the synthetic budget grid is not a call.
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(crate::screens::meeting::dock_control_id("clock"))
+                .is_ok(),
+            "a live meeting drew no clock"
+        );
+    }
+    app.meeting = Some(plain_meeting());
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(crate::screens::meeting::dock_control_id("clock"))
+            .is_err(),
+        "a synthetic grid drew a meeting clock"
+    );
+}
+
+#[test]
+fn the_dock_right_cluster_opens_both_panels_and_the_layout() {
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    for id in ["people", "chat", "copy-invite", "layout"] {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(crate::screens::meeting::dock_control_id(id))
+                .is_ok(),
+            "the dock drew no {id} control"
+        );
+    }
+
+    {
+        let mut ui = simulator(app::view(&app));
+        ui.click(crate::screens::meeting::dock_control_id("people"))
+            .expect("the Participants control was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [app::Message::TogglePanel(crate::screens::PanelTab::People)]
+            ),
+            "the Participants control sent {messages:?}"
+        );
+    }
+    {
+        let mut ui = simulator(app::view(&app));
+        ui.click(crate::screens::meeting::dock_control_id("chat"))
+            .expect("the Chat control was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [app::Message::TogglePanel(crate::screens::PanelTab::Chat)]
+            ),
+            "the Chat control sent {messages:?}"
+        );
+    }
+    {
+        let mut ui = simulator(app::view(&app));
+        ui.click(crate::screens::meeting::dock_control_id("layout"))
+            .expect("the Layout control was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [app::Message::Stage(
+                    crate::screens::meeting::StageMsg::SetFullscreen(true)
+                )]
+            ),
+            "the Layout control sent {messages:?}"
+        );
+    }
 }
 
 #[test]
@@ -317,13 +474,18 @@ fn a_fullscreen_meeting_draws_no_app_chrome() {
     for (key, what) in [
         (K::AppTitle, "the app header"),
         (K::GridLiveTitle, "the participant line"),
-        (K::RoomLeave, "the dock"),
     ] {
         assert!(
             ui.find(i18n::t(Lang::Vi, key)).is_err(),
             "{what} was drawn over a fullscreen Stage"
         );
     }
+    // The dock is chrome too: its Leave control (a glyph now) must be gone.
+    assert!(
+        ui.find(crate::screens::meeting::dock_control_id("leave"))
+            .is_err(),
+        "the dock was drawn over a fullscreen Stage"
+    );
 }
 
 #[test]
@@ -347,8 +509,177 @@ fn a_fullscreen_window_with_no_stage_still_draws_its_controls() {
     let mut ui = simulator(app::view(&app));
 
     assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomLeave)).is_ok(),
+        ui.find(crate::screens::meeting::dock_control_id("leave"))
+            .is_ok(),
         "a fullscreen window with no Stage drew no way out"
+    );
+}
+
+#[test]
+fn a_fullscreen_share_fills_the_window_and_floats_its_bar() {
+    // The operator's defect: in fullscreen the share kept the 28 px Stage bar
+    // in flow (plus the column gap) and its 22 px rounded frame, so the picture
+    // sat in a band with empty strips above and below it. Fullscreen is the
+    // window: the picture's box is the whole window, and the bar floats over it
+    // at the bottom instead of taking a row.
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    app.window_fullscreen = true;
+    let title = i18n::fill(
+        i18n::t(Lang::Vi, K::StageSharing),
+        &[("name", "WebHost".to_string())],
+    );
+    for (w, h) in [(1180.0_f32, 820.0_f32), (760.0, 520.0)] {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (w, h),
+            app::view(&app),
+        );
+        let picture = ui
+            .find(crate::screens::meeting::stage_picture_id())
+            .unwrap_or_else(|_| panic!("fullscreen drew no Stage picture at {w}x{h}"))
+            .bounds();
+        assert!(
+            picture.x.abs() < 0.5
+                && picture.y.abs() < 0.5
+                && (picture.width - w).abs() < 0.5
+                && (picture.height - h).abs() < 0.5,
+            "the fullscreen picture is not the window at {w}x{h}: {picture:?}"
+        );
+        // The bar survived as a floating pill at the bottom, not a row that
+        // shrank the picture.
+        let bar = ui
+            .find(title.clone())
+            .unwrap_or_else(|_| panic!("the Stage bar is missing at {w}x{h}"))
+            .bounds();
+        assert!(
+            bar.center().y > h / 2.0,
+            "the Stage bar is not floating at the bottom at {w}x{h}: {bar:?}"
+        );
+        assert!(
+            bar.is_within(&picture),
+            "the Stage bar is not over the picture at {w}x{h}: {bar:?} picture {picture:?}"
+        );
+    }
+
+    // A share that has not decoded its first picture is still the Stage: the
+    // waiting card keeps the fullscreen layout (no windowed chrome around it).
+    if let Some(live) = app.meeting.as_ref().and_then(|m| m.live.as_ref())
+        && let Ok(mut cells) = live.frames.lock()
+    {
+        cells.clear();
+        cells.resize(2, None);
+    }
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (1180.0_f32, 820.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::dock_control_id("leave"))
+            .is_err(),
+        "a fullscreen waiting Stage fell back to the windowed layout"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::StageWaiting)).is_ok(),
+        "the waiting Stage did not say what it waits for"
+    );
+}
+
+#[test]
+fn a_fullscreen_hud_hides_when_idle_and_returns_with_the_picture_intact() {
+    // Web parity (web/src/screens/room.ts pokeHud/HUD_IDLE_MS): in fullscreen
+    // the Stage bar is a HUD that hides after an idle window and comes back on
+    // any pointer move - and the picture never depends on it.
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    app.window_fullscreen = true;
+    let title = i18n::fill(
+        i18n::t(Lang::Vi, K::StageSharing),
+        &[("name", "WebHost".to_string())],
+    );
+    let (w, h) = (1180.0_f32, 820.0_f32);
+
+    app.stage_hud.idle = false;
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (w, h),
+            app::view(&app),
+        );
+        assert!(
+            ui.find(title.clone()).is_ok(),
+            "the awake fullscreen HUD drew no Stage bar"
+        );
+        // The dock (the pen's usual entry) is hidden in fullscreen, so the HUD's
+        // Pen toggle is the only way in. The tooltip label is not in the widget
+        // tree the finder walks, so the button is identified by its container id.
+        assert!(
+            ui.find(crate::screens::meeting::stage_hud_pen_id()).is_ok(),
+            "the fullscreen HUD drew no Pen toggle"
+        );
+        let picture = ui
+            .find(crate::screens::meeting::stage_picture_id())
+            .expect("fullscreen drew no Stage picture")
+            .bounds();
+        assert!(
+            picture.x.abs() < 0.5
+                && picture.y.abs() < 0.5
+                && (picture.width - w).abs() < 0.5
+                && (picture.height - h).abs() < 0.5,
+            "the fullscreen picture is not the window: {picture:?}"
+        );
+    }
+
+    app.stage_hud.idle = true;
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (w, h),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(title).is_err(),
+        "the idle fullscreen HUD was still drawn"
+    );
+    let picture = ui
+        .find(crate::screens::meeting::stage_picture_id())
+        .expect("the idle HUD took the Stage picture with it")
+        .bounds();
+    assert!(
+        picture.x.abs() < 0.5
+            && picture.y.abs() < 0.5
+            && (picture.width - w).abs() < 0.5
+            && (picture.height - h).abs() < 0.5,
+        "the idle HUD shrank the picture: {picture:?}"
+    );
+}
+
+/// A pointer move over the fullscreen Stage reaches the HUD's MouseArea: the
+/// poke is what brings a hidden bar back, so the wiring itself is under test
+/// (the idle state alone would stay green if `on_move` were deleted).
+#[test]
+fn a_pointer_move_over_the_fullscreen_stage_pokes_the_hud() {
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    app.window_fullscreen = true;
+    let (w, h) = (1180.0_f32, 820.0_f32);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (w, h),
+        app::view(&app),
+    );
+    let at = iced::Point::new(w / 2.0, h / 2.0);
+    ui.point_at(at);
+    ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+        position: at,
+    })]);
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            app::Message::Stage(crate::screens::meeting::StageMsg::HudPoke)
+        )),
+        "a pointer move over the fullscreen Stage sent {messages:?}"
     );
 }
 
@@ -503,11 +834,15 @@ fn the_dock_shows_the_microphone_the_publisher_reports() {
     };
     app.meeting = Some(meeting);
 
-    // Sending: the control offers the mute action.
+    // Sending, muted, host-muted: the control is drawn in every state, and its
+    // face (the action label and the dashed "off" pill) is pinned by the unit
+    // test in meeting.rs. A tooltip is not in the headless tree, so the control
+    // is found by its id.
     {
         let mut ui = simulator(app::view(&app));
         assert!(
-            ui.find(i18n::t(Lang::Vi, K::RoomMicMute)).is_ok(),
+            ui.find(crate::screens::meeting::dock_control_id("mic"))
+                .is_ok(),
             "a sending microphone showed no mute control"
         );
     }
@@ -523,7 +858,8 @@ fn the_dock_shows_the_microphone_the_publisher_reports() {
     {
         let mut ui = simulator(app::view(&app));
         assert!(
-            ui.find(i18n::t(Lang::Vi, K::RoomMicUnmute)).is_ok(),
+            ui.find(crate::screens::meeting::dock_control_id("mic"))
+                .is_ok(),
             "a muted microphone showed no unmute control"
         );
     }
@@ -537,8 +873,9 @@ fn the_dock_shows_the_microphone_the_publisher_reports() {
     }
     let mut ui = simulator(app::view(&app));
     assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomMicHostMuted)).is_ok(),
-        "a strict host mute did not name itself on the dock"
+        ui.find(crate::screens::meeting::dock_control_id("mic"))
+            .is_ok(),
+        "a strict host mute removed the microphone control"
     );
     assert!(
         ui.find(i18n::t(Lang::Vi, K::RoomPttHint)).is_err(),
@@ -686,12 +1023,15 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
     let mut app = app::test_model(Screen::Meeting);
     app.meeting = Some(meeting(Some(reply(CameraState::Running))));
 
-    // Running: the control offers to stop the video, and the header names the
-    // state the supervisor reported (F9).
+    // Running: the control is drawn, and the header names the state the
+    // supervisor reported (F9). The control's face flips with the state; a
+    // tooltip is not in the headless tree, so it is found by its id (the face
+    // itself is pinned in meeting.rs).
     {
         let mut ui = simulator(app::view(&app));
         assert!(
-            ui.find(i18n::t(Lang::Vi, K::RoomCam)).is_ok(),
+            ui.find(crate::screens::meeting::dock_control_id("cam"))
+                .is_ok(),
             "a running camera showed no stop control"
         );
         assert!(
@@ -700,12 +1040,13 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
         );
     }
 
-    // Off: the label flips to start — F7's switch, named on the dock.
+    // Off: the control stays drawn and names the start action.
     app.meeting = Some(meeting(Some(reply(CameraState::Off))));
     {
         let mut ui = simulator(app::view(&app));
         assert!(
-            ui.find(i18n::t(Lang::Vi, K::RoomCamOff)).is_ok(),
+            ui.find(crate::screens::meeting::dock_control_id("cam"))
+                .is_ok(),
             "an off camera showed no start control"
         );
     }
@@ -749,7 +1090,8 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
             "a parked camera is not named on the screen"
         );
         assert!(
-            ui.find(i18n::t(Lang::Vi, K::RoomCamOff)).is_ok(),
+            ui.find(crate::screens::meeting::dock_control_id("cam"))
+                .is_ok(),
             "a parked camera did not offer to turn back on"
         );
     }
@@ -759,11 +1101,8 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
     app.meeting = Some(meeting(None));
     let mut ui = simulator(app::view(&app));
     assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomCam)).is_err(),
-        "a meeting with no camera showed a control"
-    );
-    assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomCamOff)).is_err(),
+        ui.find(crate::screens::meeting::dock_control_id("cam"))
+            .is_err(),
         "a meeting with no camera showed a control"
     );
 }
@@ -953,7 +1292,8 @@ fn acknowledging_headphones_hides_the_echo_warning() {
         "the acknowledgement button survived the acknowledgement"
     );
     assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomMicMute)).is_ok(),
+        ui.find(crate::screens::meeting::dock_control_id("mic"))
+            .is_ok(),
         "acknowledging headphones must not remove the mic control"
     );
 }
@@ -1227,7 +1567,8 @@ fn the_share_control_starts_a_share_and_the_running_share_offers_to_stop() {
     {
         let mut ui = simulator(app::view(&app));
         assert!(
-            ui.find(i18n::t(Lang::Vi, K::RoomShare)).is_ok(),
+            ui.find(crate::screens::meeting::dock_control_id("share"))
+                .is_ok(),
             "an idle share showed no start control"
         );
         ui.click(crate::screens::meeting::dock_control_id("share"))
@@ -1240,7 +1581,7 @@ fn the_share_control_starts_a_share_and_the_running_share_offers_to_stop() {
     }
 
     // Running: the status line says a share is live and the share control's own
-    // label flips to stop — the one stop control on the bar, so there is exactly
+    // face flips to stop — the one stop control on the bar, so there is exactly
     // one place to press rather than a duplicate on the status line too.
     app.screen_share = Some(ScreenReply {
         sharing: true,
@@ -1257,7 +1598,8 @@ fn the_share_control_starts_a_share_and_the_running_share_offers_to_stop() {
         "a running share did not say so on the dock"
     );
     assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomShareStop)).is_ok(),
+        ui.find(crate::screens::meeting::dock_control_id("share"))
+            .is_ok(),
         "a running share offered no stop"
     );
     ui.click(crate::screens::meeting::dock_control_id("share"))
@@ -1286,7 +1628,8 @@ fn a_claim_in_flight_disables_the_share_control_and_refuses_a_second_press() {
     });
     let mut ui = simulator(app::view(&app));
     assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomShareStarting)).is_ok(),
+        ui.find(crate::screens::meeting::dock_control_id("share"))
+            .is_ok(),
         "a claim in flight was not named on the dock"
     );
     // The button carries no message while the claim is in flight: a second press
@@ -2293,11 +2636,13 @@ fn the_collab_drawer_draws_beside_the_stage_and_stays_in_the_window() {
 }
 
 #[test]
-fn the_raise_hand_control_is_drawn_and_toggles_its_label() {
+fn the_raise_hand_control_is_drawn_and_emits_its_toggle() {
     let mut app = app::test_model(Screen::Meeting);
     app.meeting = Some(presenting_meeting());
 
-    // Hand down: the control offers to raise, and pressing it emits the toggle.
+    // Hand down: the control is drawn, and pressing it emits the toggle. Its
+    // label is a tooltip now (pinned in meeting.rs's face test), so the control
+    // is found by its id.
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
         (980.0_f32, 640.0_f32),
@@ -2319,10 +2664,6 @@ fn the_raise_hand_control_is_drawn_and_toggles_its_label() {
         hand.is_within(&dock),
         "the hand control is outside the dock: {hand:?}"
     );
-    assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomRaiseHand)).is_ok(),
-        "the control did not offer to raise a hand"
-    );
     ui.click(crate::screens::meeting::dock_control_id("hand"))
         .expect("the Raise hand control was not clickable");
     let messages: Vec<app::Message> = ui.into_messages().collect();
@@ -2331,7 +2672,7 @@ fn the_raise_hand_control_is_drawn_and_toggles_its_label() {
         "the hand control must emit ToggleHand: {messages:?}"
     );
 
-    // Hand up: the label flips to the action that puts it down.
+    // Hand up: the control stays drawn (its face flips to "lower hand").
     app.hand_raised = true;
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
@@ -2339,12 +2680,73 @@ fn the_raise_hand_control_is_drawn_and_toggles_its_label() {
         app::view(&app),
     );
     assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomLowerHand)).is_ok(),
-        "a raised hand did not offer to lower it"
+        ui.find(crate::screens::meeting::dock_control_id("hand"))
+            .is_ok(),
+        "a raised hand lost its control"
+    );
+}
+
+#[test]
+fn the_pen_dock_stays_hidden_until_the_dock_control_arms_it() {
+    use crate::pen::{PenMsg, PenTool};
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    // Joining a room must not arm the pen (the mission's contract).
+    assert!(!app.pen.armed);
+
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
     );
     assert!(
-        ui.find(i18n::t(Lang::Vi, K::RoomRaiseHand)).is_err(),
-        "a raised hand still offered to raise"
+        ui.find(crate::screens::meeting::pen_dock_id()).is_err(),
+        "the floating pen dock is drawn before the pen is armed"
+    );
+    ui.click(crate::screens::meeting::dock_control_id("pen"))
+        .expect("the dock's Pen control was not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [app::Message::Pen(PenMsg::Tool(PenTool::Pen))]
+        ),
+        "the Pen control must emit Pen(Tool(Pen)): {messages:?}"
+    );
+
+    // Armed: the floating dock is drawn, and its tools are inside it.
+    app.pen.toggle_armed();
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    let dock = ui
+        .find(crate::screens::meeting::pen_dock_id())
+        .expect("the armed pen drew no floating dock")
+        .bounds();
+    assert!(
+        dock.width > 1.0 && dock.height > 1.0,
+        "the pen dock has no on-screen box: {dock:?}"
+    );
+    let text_tool = ui
+        .find(crate::screens::meeting::pen_tool_id(PenTool::Text))
+        .expect("the pen dock drew no text tool")
+        .bounds();
+    assert!(
+        text_tool.is_within(&dock),
+        "the text tool is outside the pen dock: {text_tool:?}"
+    );
+}
+
+#[test]
+fn the_pen_dock_belongs_to_the_meeting_only() {
+    let app = app::test_model(Screen::Welcome);
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(crate::screens::meeting::pen_dock_id()).is_err(),
+        "the pen dock leaked onto the welcome screen"
     );
 }
 
@@ -2839,6 +3241,8 @@ fn starting_a_share_tells_the_thread_the_system_audio_preference_first() {
 /// on the meeting screen - so this pins the view's wiring without a socket.
 #[test]
 fn the_reaction_picker_draws_its_four_gestures_only_when_open() {
+    use openroom_proto::datachannel::ReactionKind;
+
     let mut app = app::test_model(Screen::Meeting);
     app.meeting = Some(Meeting {
         grid: Grid::new(30),
@@ -2852,34 +3256,336 @@ fn the_reaction_picker_draws_its_four_gestures_only_when_open() {
         render: Default::default(),
     });
 
-    // Closed: no picker, no gesture names anywhere on the screen.
+    let gestures = [
+        ReactionKind::ThumbsUp,
+        ReactionKind::Clap,
+        ReactionKind::Heart,
+        ReactionKind::Laugh,
+    ];
+
+    // Closed: no picker, no gesture buttons anywhere on the screen.
     {
         let mut ui = simulator(app::view(&app));
-        for key in [
-            K::ReactionThumbsUp,
-            K::ReactionClap,
-            K::ReactionHeart,
-            K::ReactionLaugh,
-        ] {
+        for kind in gestures {
             assert!(
-                ui.find(i18n::t(Lang::Vi, key)).is_err(),
-                "a closed picker drew {key:?}"
+                ui.find(crate::screens::meeting::reaction_button_id(kind))
+                    .is_err(),
+                "a closed picker drew {kind:?}"
             );
         }
     }
 
-    // Open: every gesture is drawn and named.
+    // Open: every gesture is drawn (its Fluffy glyph in the button, its name in
+    // the tooltip, which the headless tree does not hold - so the button's id
+    // is what is found).
     app.reactions_picker_open = true;
     let mut ui = simulator(app::view(&app));
-    for key in [
-        K::ReactionThumbsUp,
-        K::ReactionClap,
-        K::ReactionHeart,
-        K::ReactionLaugh,
-    ] {
+    for kind in gestures {
         assert!(
-            ui.find(i18n::t(Lang::Vi, key)).is_ok(),
-            "the open picker misses {key:?}"
+            ui.find(crate::screens::meeting::reaction_button_id(kind))
+                .is_ok(),
+            "the open picker misses {kind:?}"
         );
     }
+}
+
+// -- the final desktop polish ------------------------------------------------
+//
+// Four defects, each pinned by the test that would go red if it came back:
+// a fullscreen Stage that cropped, a Pre-Join Join that did nothing at the
+// default window, an annotation bar with the wrong face and no grip, and a
+// notice that took a row from the screen it was reporting on.
+
+/// The operator's P0: at the default 1180x820 window (no maximize) the
+/// Pre-Join Join button did nothing, while it worked maximized. The action bar
+/// used to be a row of the same column as the Fill scrollable; it is its own
+/// bottom-anchored Stack layer now, so its hit box is its own at every window
+/// size. This presses it by id at the shipped default and at the minimum
+/// window and asserts the Join message is actually emitted - the click, not
+/// merely the box.
+#[test]
+fn the_prejoin_join_action_is_live_at_the_default_and_minimum_window() {
+    for (w, h) in [(1180.0_f32, 820.0_f32), (760.0, 520.0)] {
+        let mut app = app::test_model(Screen::Prejoin);
+        app.prejoin = Prejoin {
+            room: "HOP-1234".into(),
+            passcode: String::new(),
+            mic: true,
+            cam: false,
+        };
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (w, h),
+            app::view(&app),
+        );
+        let join = ui
+            .find(crate::screens::prejoin::join_button_id())
+            .unwrap_or_else(|_| panic!("no Join action at {w}x{h}"))
+            .bounds();
+        assert!(
+            inside_window(join, w, h),
+            "the Join action is not inside the {w}x{h} window: {join:?}"
+        );
+        ui.click(crate::screens::prejoin::join_button_id())
+            .expect("the Join action is not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [app::Message::PrejoinJoin]),
+            "the Join action sent {messages:?} at {w}x{h}"
+        );
+    }
+}
+
+/// Zero-crop fullscreen: the picture keeps the room's `Contain` (whole content,
+/// exact aspect - the pure pin is `fullscreen_never_crops_the_shared_picture`
+/// in meeting.rs) and the field behind its letterbox bars is pure #000, the
+/// whole window. The picture's own box is the window, so nothing is clipped
+/// before the fit even runs.
+#[test]
+fn a_fullscreen_stage_is_a_black_window_with_the_whole_picture_in_it() {
+    for (w, h) in [(1180.0_f32, 820.0_f32), (760.0, 520.0)] {
+        let mut app = app::test_model(Screen::Meeting);
+        app.meeting = Some(presenting_meeting());
+        app.window_fullscreen = true;
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (w, h),
+            app::view(&app),
+        );
+        for (what, id) in [
+            (
+                "the fullscreen field",
+                crate::screens::meeting::fullscreen_field_id(),
+            ),
+            (
+                "the Stage picture",
+                crate::screens::meeting::stage_picture_id(),
+            ),
+        ] {
+            let b = ui
+                .find(id)
+                .unwrap_or_else(|_| panic!("{what} is missing at {w}x{h}"))
+                .bounds();
+            assert!(
+                b.x.abs() < 0.5
+                    && b.y.abs() < 0.5
+                    && (b.width - w).abs() < 0.5
+                    && (b.height - h).abs() < 0.5,
+                "{what} is not the window at {w}x{h}: {b:?}"
+            );
+        }
+    }
+}
+
+/// In Fit (not fullscreen) the picture takes the whole Stage above the camera
+/// strip: the Stage bar floats over it instead of taking a row, so the
+/// picture's box is the Stage minus the strip - the constraining axis is
+/// fully used, well past the 96% floor.
+#[test]
+fn the_windowed_stage_picture_fills_the_stage_above_the_camera_strip() {
+    use crate::screens::meeting::THUMB_H;
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    for (w, h) in [(1180.0_f32, 820.0_f32), (760.0, 520.0)] {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (w, h),
+            app::view(&app),
+        );
+        let area = ui
+            .find(crate::screens::meeting::stage_area_id())
+            .unwrap_or_else(|_| panic!("no Stage area at {w}x{h}"))
+            .bounds();
+        let picture = ui
+            .find(crate::screens::meeting::stage_picture_id())
+            .unwrap_or_else(|_| panic!("no Stage picture at {w}x{h}"))
+            .bounds();
+        // The bar floats: no row sits between the Stage's top and the picture.
+        assert!(
+            (picture.y - area.y).abs() < 0.5,
+            "a row sits above the picture at {w}x{h}: {picture:?} in {area:?}"
+        );
+        assert!(
+            (picture.width - area.width).abs() < 0.5,
+            "the picture does not span the Stage at {w}x{h}: {picture:?} in {area:?}"
+        );
+        // The strip is the only thing under it, so the picture takes the whole
+        // Stage minus the strip and its gap.
+        let boxed = area.height - THUMB_H - crate::theme::size::S2;
+        assert!(
+            picture.height >= 0.96 * boxed,
+            "the picture is {} px of a {boxed} px Stage at {w}x{h}",
+            picture.height
+        );
+        assert!(
+            picture.height <= boxed + 0.5,
+            "the picture overflows the Stage at {w}x{h}: {picture:?} in {area:?}"
+        );
+    }
+}
+
+/// The annotation bar's face and grip: the card draws at a real box and its
+/// top band anchors a drag at the pointer's window position
+/// (`StageMsg::AnnBarDragStart`) for the app to follow globally. The indigo
+/// face itself is a style unit test
+/// (`the_annotation_bar_is_the_flat_indigo_with_white_ink`).
+#[test]
+fn the_annotation_bar_draws_and_drags_by_its_grip() {
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    app.ann.active = true;
+    // A viewer with drawing rights: not the presenter, but allowed to annotate.
+    app.ann.presenter_id = 7;
+    app.ann.local_author = 3;
+    app.ann.allow_viewers = true;
+    let (w, h) = (1180.0_f32, 820.0_f32);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (w, h),
+        app::view(&app),
+    );
+    let bar = ui
+        .find(crate::screens::meeting::ann_bar_id())
+        .expect("no annotation bar")
+        .bounds();
+    assert!(
+        inside_window(bar, w, h),
+        "the annotation bar starts outside the window: {bar:?}"
+    );
+
+    // Press the grip band (the bar's empty top strip): the grip anchors the
+    // drag at the pointer's window position and hands it to the app, which
+    // follows the pointer globally from then on - the canvas publishes no
+    // per-move position itself.
+    let from = iced::Point::new(bar.x + 10.0, bar.y + 4.0);
+    ui.point_at(from);
+    ui.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+        iced::mouse::Button::Left,
+    ))]);
+    let moved_to = iced::Point::new(from.x - 60.0, from.y - 40.0);
+    ui.point_at(moved_to);
+    ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+        position: moved_to,
+    })]);
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    let started: Vec<iced::Point> = messages
+        .iter()
+        .filter_map(|message| match message {
+            app::Message::Stage(crate::screens::meeting::StageMsg::AnnBarDragStart(at)) => {
+                Some(*at)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        vec![from],
+        "the grip did not anchor the drag at the pointer's window position: {messages:?}"
+    );
+    assert_eq!(
+        messages.len(),
+        1,
+        "the canvas published more than the drag anchor: {messages:?}"
+    );
+}
+
+/// The notice is a floating card now, not a row: the Close `x` floats at the
+/// top right and sends the existing `DismissError`, and the Join action under
+/// it is exactly where it was without a notice - zero layout push.
+#[test]
+fn the_error_notice_floats_over_the_page_and_its_close_dismisses() {
+    let mut app = app::test_model(Screen::Prejoin);
+    app.prejoin = Prejoin {
+        room: "HOP-1234".into(),
+        passcode: String::new(),
+        mic: true,
+        cam: false,
+    };
+    let (w, h) = (1180.0_f32, 820.0_f32);
+
+    // The same screen without a notice: the Join action's box is the baseline.
+    let plain_join = {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (w, h),
+            app::view(&app),
+        );
+        ui.find(crate::screens::prejoin::join_button_id())
+            .expect("no Join action")
+            .bounds()
+    };
+
+    app.notice = Some(app::Notice {
+        heading: "Phòng đã bị khoá".into(),
+        detail: Some("Chủ phòng đã khoá phòng này. Hãy thử lại sau.".into()),
+        retryable: false,
+    });
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (w, h),
+        app::view(&app),
+    );
+    let with_notice = ui
+        .find(crate::screens::prejoin::join_button_id())
+        .expect("no Join action with a notice")
+        .bounds();
+    assert_eq!(
+        plain_join, with_notice,
+        "the notice moved the Pre-Join actions"
+    );
+
+    let close = ui
+        .find(crate::screens::notice_close_id())
+        .expect("the notice has no Close")
+        .bounds();
+    assert!(
+        close.x > w / 2.0 && close.y < h / 2.0,
+        "the notice is not floating at the top right: {close:?}"
+    );
+    ui.click(crate::screens::notice_close_id())
+        .expect("the notice Close is not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::DismissError]),
+        "the Close sent {messages:?}"
+    );
+}
+
+/// A notice over a live meeting takes no row from the Stage: the picture's box
+/// is identical with and without it, and the card really is drawn.
+#[test]
+fn a_meeting_notice_floats_without_shrinking_the_stage() {
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    let (w, h) = (1180.0_f32, 820.0_f32);
+    let plain = {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (w, h),
+            app::view(&app),
+        );
+        ui.find(crate::screens::meeting::stage_picture_id())
+            .expect("no Stage picture")
+            .bounds()
+    };
+
+    app.notice = Some(app::Notice {
+        heading: "Cuộc họp đã kết thúc".into(),
+        detail: None,
+        retryable: false,
+    });
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (w, h),
+        app::view(&app),
+    );
+    let with_notice = ui
+        .find(crate::screens::meeting::stage_picture_id())
+        .expect("no Stage picture with a notice")
+        .bounds();
+    assert_eq!(plain, with_notice, "the notice shrank the Stage");
+    assert!(
+        ui.find(crate::screens::notice_close_id()).is_ok(),
+        "the notice is not drawn over the meeting"
+    );
 }

@@ -1,12 +1,19 @@
 # The design system, and where it came from
 
-The shell is **monochrome**: white and black, one hairline weight, one card
-radius, and red kept for destructive actions and errors. The proportions,
-tokens and screen skeletons are ported from the four HTML prototypes the
-operator supplied in `docs/ui/prototype/` (Vietnamese, "Monochrome & QR
-Powered"). That directory is reference material, not shipped code: nothing under
-`web/` loads it, and `qrcode.min.js` next to it is not the encoder the shell
-uses (it uses the `qrcode-generator` package — see `THIRD-PARTY-NOTICES.md`).
+The shell's base layer is **monochrome**: white and black, one hairline weight,
+one card radius. The proportions, tokens and screen skeletons are ported from
+the four HTML prototypes the operator supplied in `docs/ui/prototype/`
+(Vietnamese, "Monochrome & QR Powered"). That directory is reference material,
+not shipped code: nothing under `web/` loads it, and `qrcode.min.js` next to it
+is not the encoder the shell uses (it uses the `qrcode-generator` package — see
+`THIRD-PARTY-NOTICES.md`).
+
+On top of that base sits the **Liquid Metal × Deep Red** direction, ported from
+the two redesign prototypes in `.ui-out/ui-web-desktop/`
+(`desktop-ui-redesign.html`, `web-ui-redesign.html`). Like the originals, it is
+an *override layer*: the base tokens keep their values and the redesign adds
+material tokens and re-skins the chrome. The desktop client mirrors the same
+table in `crates/openroom-desktop/src/theme.rs` and spends it in `style.rs`.
 
 This file records what was taken, what was changed, and what was deliberately
 left out, so the port is auditable rather than remembered.
@@ -33,9 +40,48 @@ Defined once, in `web/src/styles/base.css`; every component reads them.
 | `--dock` / `--dock-ink` | `rgba(18,18,20,.85)` / `#f2f2f3` | `rgba(18,18,20,.85)` / `#f2f2f3` | the in-meeting dock |
 
 Shape: `--radius-sm: 6px` (controls), `--radius: 12px` (panels, previews),
-`--radius-lg: 18px` (cards, dialogs). Controls are 44 px, buttons 46 px, the top
-bar 64 px. Borders are 1.5 px on cards, inputs and buttons; 1 px on structural
-hairlines.
+`--radius-lg: 18px` (cards, dialogs); the redesign adds `10px` (small controls),
+`16px` (inputs, popovers), `22px` (cards, drawer, modal) and `26px` (the pen
+dock). Controls are 44 px, buttons 46 px, the top bar 54 px. Borders are 1.5 px
+on cards, inputs and buttons; 1 px on structural hairlines.
+
+### The redesign layer
+
+Three materials only, exactly as in the prototype:
+
+| token | light | dark | used for |
+|---|---|---|---|
+| `--red` / `--red-hi` / `--red-lo` | `#9e0f1f` / `#d02737` / `#560610` | `#c4172a` / `#f2495b` / `#600711` | the Deep Red family |
+| `--lacquer` | gradient of the three reds, 46 %/53 % horizon | same formula | primary buttons, active controls, Leave, the lock state |
+| `--chrome` / `--chrome-hi` | white → `#d3d3db` → white metal | `#42424b` → `#040405` → `#24242c` | secondary buttons, dock controls |
+| `--glass` | translucent white | translucent black | the dock, pen dock, toolbars, pickers |
+| `--edge` / `--rim` / `--glow` | metal hairline / highlight / ambient glow | same roles, dimmer | card edges, floating-bar rims, the stage's corner glows |
+| `--stage-metal` | `#f0f0f3` | `#030304` | the brushed Stage backdrop |
+
+The 46% → 53% hard stop is what makes the metal look liquid: keep those
+percentages exact. `--stage` itself is unchanged; `--stage-metal` is the
+redesign's backdrop, so the base token and the parity roles that pin it keep
+their values.
+
+Two rules govern the red family:
+
+- **The reflective lacquer is Leave's alone.** Leave Room (the one irreversible
+  control) keeps the deep mirror/glass gradient; every other red control -
+  primary CTAs, active dock and pen toggles, checked switches, selected chips -
+  is the bright signal red (`#ff1e2d`, hover `#ff3342`, active `#e61020`) with
+  white ink and no dark horizon. The tokens are `red_bright*` on the desktop
+  and `--red-bright*` on the web.
+- **The pen is off on entry.** Joining a room never arms the pen or shows its
+  dock. The meeting's Pen control (and the `P` key) toggles it: armed shows the
+  floating dock and mounts the ink layer; disarmed hides the dock and unmounts
+  the layer, keeping existing strokes on screen. Ink on a shared screen is
+  normalised to the video content rectangle, so Fit, 1:1 and a resize keep a
+  stroke on the same pixel of the picture.
+
+Typography is **Inter** (OFL), shipped rather than assumed: the TTF files live in
+`assets/fonts/` with their license, the desktop embeds them through iced's
+`.font()` and the web build copies them into `dist/fonts/` (see
+`web/scripts/build.mjs`).
 
 Two deviations from the prototypes, both deliberate:
 
@@ -70,6 +116,14 @@ Two deviations from the prototypes, both deliberate:
   measure), 750-weight headings with tight tracking, 650-weight labels, mono for
   every ID and passcode. Card titles are 1.25 rem on the welcome, 1.2 rem on the
   dashboard, and selects draw 2 px shorter than inputs, as the prototypes do.
+- The redesign's **always-on pen dock**: a floating, foldable, draggable toolbar
+  with seven tools, three thicknesses, six swatches and undo/redo/clear, drawing
+  on a local canvas over the Stage (`web/src/pen.ts`, `pen.css`; the desktop twin
+  is `crates/openroom-desktop/src/pen.rs`). Its ink is local-only and layered per
+  surface (Stage, share session, whiteboard page). The desktop whiteboard
+  sheet's own toolbar is reduced to Lock / Export / Close (the web sheet keeps
+  its full toolbar); on the desktop the dock is the shared tool palette, so the
+  board keeps every tool.
 
 ## What was not ported, and why
 
@@ -92,6 +146,8 @@ Two deviations from the prototypes, both deliberate:
   themes, regenerated by `.\scripts\e2e.ps1 -Audit`.
 - `docs/ui/a11y.md` — axe-core over the same states; it reports contrast, so a
   palette change that breaks AA shows up here rather than in review.
-- `web/src/styles/` is four files in load order: `base`, `layout`, `components`,
-  `screens`. A token is added to `base` first; a screen file may only consume
-  tokens, never introduce a raw colour.
+- `web/src/styles/` is five files in load order: `base`, `layout`, `components`,
+  `screens`, `pen`. A token is added to `base` first; a screen file may only
+  consume tokens, never introduce a raw colour. The material values are appended
+  as an override layer at the end of each file, the same structure the redesign
+  prototypes use.

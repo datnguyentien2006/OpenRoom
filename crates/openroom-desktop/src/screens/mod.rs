@@ -17,7 +17,7 @@ pub mod share;
 pub mod welcome;
 
 use iced::widget::qr_code;
-use iced::widget::{button, container, row, text};
+use iced::widget::{MouseArea, button, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{App, Message, Notice};
@@ -551,6 +551,10 @@ pub struct Live {
     /// indexed by camera slot and empty until the first sync. The diff against
     /// this is what keeps a sync that changes nothing from sending anything.
     pub gallery_priority_shadow: Vec<openroom_client_media::policy::Priority>,
+    /// The monotonic clock reading when this session was built, so the dock can
+    /// show the time in this meeting. It restarts only when the session itself
+    /// is rebuilt (a Tier-2 reseat), which is when the call really restarts.
+    pub joined_ms: u64,
 }
 
 /// A share opens whole, not cropped: the Stage's first fit is `Contain`, the
@@ -593,6 +597,7 @@ impl Live {
             gallery_page: 0,
             gallery_page_size: gallery_page_size_from_env(),
             gallery_priority_shadow: Vec::new(),
+            joined_ms: crate::app::reaction_now_ms(),
         }
     }
 
@@ -712,68 +717,200 @@ pub fn frame<'a>(
 
 /// The top bar. It names the client, the deployment it is pointed at (a user who
 /// cannot reach a meeting should be able to see *which* server this build talks
-/// to), and offers the two settings toggles.
+/// to), and offers the two settings toggles. The 54 px chrome, the brand, the
+/// room-meta pill and the centre-fading red hairline are the prototype's
+/// `.topbar`.
 fn chrome<'a>(tokens: Tokens, app: &App) -> Element<'a, Message> {
-    let title = text(crate::i18n::t(app.lang, crate::i18n::K::AppTitle)).size(18);
-    let server = text(format!(
-        "{}: {}",
-        crate::i18n::t(app.lang, crate::i18n::K::CommonServer),
-        app.server
-    ))
-    .size(13)
-    .color(color(tokens.text_muted));
+    let lang = app.lang;
+    // The mark and the wordmark: the 3D squircle logo is the embedded
+    // `#icon-room` vector, not a text stand-in.
+    let brand = row![
+        crate::ui::icons::svg_icon(crate::ui::icons::Icon::RoomLogo, 30.0),
+        text(crate::i18n::t(lang, crate::i18n::K::AppTitle))
+            .size(15)
+            .font(iced::Font {
+                weight: iced::font::Weight::ExtraBold,
+                ..iced::Font::with_name("Inter")
+            }),
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center);
 
-    let language = chip(tokens, tokens_language_label(app), Message::ToggleLanguage);
-    let theme = chip(
-        tokens,
-        if app.dark { "☾" } else { "☀" },
-        Message::ToggleTheme,
+    // The room-meta pill: the red live dot, the room this client is in (the
+    // deployment it is pointed at before a room exists), and the measured
+    // latency while a call is live. The prototype's `.room-meta`.
+    let room = if app.screen == Screen::Meeting && !app.prejoin.room.is_empty() {
+        app.prejoin.room.clone()
+    } else {
+        app.server.clone()
+    };
+    let latency = if app.screen == Screen::Meeting {
+        app.net_rtt_ms
+            .map(|ms| format!(" · {ms:.0} ms"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let meta = container(
+        row![
+            container(
+                iced::widget::Space::new()
+                    .width(Length::Fixed(7.0))
+                    .height(Length::Fixed(7.0)),
+            )
+            .style(move |_| style::pulse_dot(tokens)),
+            text(format!("{room}{latency}")).size(12),
+        ]
+        .spacing(size::S2)
+        .align_y(Alignment::Center),
+    )
+    .padding([size::S1, size::S3])
+    .style(move |_| style::room_meta(tokens));
+
+    // The two switches are icon-only, their words in the floating tooltip (the
+    // prototype's `data-tip`). The language control keeps its short tag as its
+    // face: there is no globe glyph, and "EN"/"VI" is what it means.
+    let language = tip(
+        button(text(app.lang.toggle().tag()).size(11))
+            .padding([size::S1, size::S2])
+            .on_press(Message::ToggleLanguage)
+            .style(move |_, status| style::quiet(tokens, status)),
+        crate::i18n::t(lang, crate::i18n::K::CommonLanguage),
+    );
+    let theme = tip(
+        button(tinted_icon(
+            if app.dark {
+                crate::ui::icons::Icon::Sun
+            } else {
+                crate::ui::icons::Icon::Moon
+            },
+            color(tokens.text),
+            15.0,
+        ))
+        .padding([size::S1, size::S2])
+        .on_press(Message::ToggleTheme)
+        .style(move |_, status| style::quiet(tokens, status)),
+        crate::i18n::t(lang, crate::i18n::K::CommonTheme),
     );
 
     let bar = row![
-        title,
+        brand,
+        meta,
         iced::widget::Space::new().width(Length::Fill),
-        server,
         language,
         theme
     ]
-    .spacing(size::S2)
+    .spacing(size::S3)
     .align_y(Alignment::Center)
     .padding([size::S3, size::S4])
     .width(Length::Fill);
 
-    container(bar)
+    let bar = container(bar)
         .width(Length::Fill)
-        .style(move |_| style::bar(tokens))
-        .into()
+        .style(move |_| style::bar(tokens));
+    // The redesign's red hairline under the chrome, fading out at both ends
+    // (the prototype's gradient rule at 60% opacity). A canvas because a
+    // container can paint one flat colour only.
+    let hairline = iced::widget::canvas::Canvas::new(TopHairline {
+        ink: color(tokens.red),
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(size::BORDER_HAIRLINE));
+
+    iced::widget::column![bar, hairline].into()
 }
 
-fn tokens_language_label(app: &App) -> &'static str {
-    // The chip shows the language you would switch *to*, not the one you are in:
-    // a button labelled with its current state is the classic toggle bug.
-    app.lang.toggle().tag()
+/// The 1 px rule under the top bar: transparent at both ends, the Deep Red in
+/// the middle, exactly as the prototype's `.topbar::after`.
+struct TopHairline {
+    ink: iced::Color,
 }
 
-/// A small bordered button for the chrome.
-fn chip<'a>(tokens: Tokens, label: &'a str, press: Message) -> Element<'a, Message> {
-    button(text(label).size(14))
-        .padding([size::S1, size::S3])
-        .on_press(press)
-        .style(move |_, status| style::quiet(tokens, status))
-        .into()
+impl<Message> iced::widget::canvas::Program<Message> for TopHairline {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
+        let width = bounds.width.max(1.0);
+        let line = iced::widget::canvas::Path::rectangle(
+            iced::Point::new(0.0, 0.0),
+            iced::Size::new(width, bounds.height.max(1.0)),
+        );
+        let ink = iced::Color { a: 0.6, ..self.ink };
+        let clear = iced::Color { a: 0.0, ..ink };
+        let gradient = iced::widget::canvas::gradient::Linear::new(
+            iced::Point::new(0.0, 0.0),
+            iced::Point::new(width, 0.0),
+        )
+        .add_stop(0.0, clear)
+        .add_stop(0.5, ink)
+        .add_stop(1.0, clear);
+        frame.fill(&line, gradient);
+        vec![frame.into_geometry()]
+    }
 }
 
-/// The error banner: a heading and the server's own sentence underneath,
+/// A floating tooltip over `content`: the inverted pill [`style::tooltip`]
+/// draws, so a one-word label stays legible over the chrome.
+fn tip<'a>(content: impl Into<Element<'a, Message>>, label: &str) -> Element<'a, Message> {
+    iced::widget::tooltip(
+        content,
+        text(label.to_string()).size(11),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .gap(6.0)
+    .style(style::tooltip)
+    .into()
+}
+
+/// One glyph tinted with the ink a control's state resolves.
+fn tinted_icon(
+    icon: crate::ui::icons::Icon,
+    ink: iced::Color,
+    size: f32,
+) -> iced::widget::svg::Svg<'static> {
+    crate::ui::icons::svg_icon(icon, size)
+        .style(move |_, _| iced::widget::svg::Style { color: Some(ink) })
+}
+
+/// The error notice: a heading and the server's own sentence underneath,
 /// because the server is the authority on why it said no. The heading is
 /// already localised by whoever built the [`Notice`] — a sentence with numbers
 /// in it (`err.roomIdLen`) cannot be a bare key, so the construction site fills
 /// it and this function only draws the string.
+///
+/// Drawn as a floating card (the Close `x` is the existing
+/// [`DismissError`](crate::app::Message::DismissError)) and placed by
+/// [`notice_layer`] when a screen wants it over the page instead of in a row.
+/// It dismisses itself after six seconds (the web toast's rule), paused while
+/// the pointer is over it; the Close dismisses it at once.
 pub fn notice<'a>(
     tokens: Tokens,
     lang: crate::i18n::Lang,
     notice: &Notice,
 ) -> Element<'a, Message> {
-    let mut body = iced::widget::column![text(notice.heading.clone()).size(15)].spacing(size::S1);
+    let mut body = iced::widget::column![
+        iced::widget::row![
+            text(notice.heading.clone()).size(15),
+            iced::widget::Space::new().width(Length::Fill),
+            container(
+                button(text("\u{00D7}").size(15))
+                    .padding([0.0, size::S1])
+                    .on_press(Message::DismissError)
+                    .style(move |_, status| style::quiet(tokens, status)),
+            )
+            .id(notice_close_id()),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(size::S1);
     if let Some(detail) = &notice.detail {
         body = body.push(
             text(detail.clone())
@@ -792,9 +929,37 @@ pub fn notice<'a>(
 
     container(body)
         .padding(size::S3)
-        .width(Length::Fill)
-        .style(move |_| style::inset(tokens))
+        .max_width(560.0)
+        .style(move |_| style::toast(tokens))
         .into()
+}
+
+/// The notice as a Stack layer: the floating card at the window's top right,
+/// over the page. A screen pushes it after its content and before its modals,
+/// so an error never takes a row from the layout under it.
+pub fn notice_layer<'a>(
+    tokens: Tokens,
+    lang: crate::i18n::Lang,
+    card: &Notice,
+) -> Element<'a, Message> {
+    // `card`, not `notice`: the parameter would shadow the function below.
+    container(
+        MouseArea::new(notice(tokens, lang, card))
+            .on_enter(Message::NoticeHover(true))
+            .on_exit(Message::NoticeHover(false)),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(size::S4)
+    .align_x(iced::alignment::Horizontal::Right)
+    .align_y(iced::alignment::Vertical::Top)
+    .into()
+}
+
+/// The `widget::Id` of the notice's Close control, so a UI test presses the `x`
+/// rather than guessing its corner.
+pub fn notice_close_id() -> iced::widget::Id {
+    iced::widget::Id::from("notice-close")
 }
 
 #[cfg(test)]

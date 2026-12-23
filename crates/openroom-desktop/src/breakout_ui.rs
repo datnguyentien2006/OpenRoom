@@ -817,7 +817,7 @@ pub fn on_join_reply(app: &mut App, result: Result<Issued, ApiError>) {
                 app.meeting = None;
                 app.phase = JoinPhase::Failed(failure);
                 app.screen = Screen::Prejoin;
-                app.notice = Some(Notice {
+                app.show_notice(Notice {
                     heading: i18n::t(app.lang, K::ErrJoinFailed).to_string(),
                     detail: Some(reason),
                     retryable: error_retryable(&error),

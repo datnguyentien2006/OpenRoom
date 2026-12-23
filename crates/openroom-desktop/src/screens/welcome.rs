@@ -38,6 +38,8 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     let busy = app.phase.is_busy();
 
     let hero = column![
+        // The mark at the prototype's lobby size, above the words.
+        crate::ui::icons::svg_icon(crate::ui::icons::Icon::RoomLogo, 64.0),
         container(
             text(i18n::t(lang, K::WelcomeEyebrow))
                 .size(12)
@@ -64,7 +66,13 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         .width(Length::Fill)
         .align_x(Alignment::Center);
     if let Some(card) = &app.notice {
-        body = body.push(notice(tokens, lang, card));
+        // The same hover rule as the floating layer: a pointer over the notice
+        // pauses its 6 s auto-dismiss.
+        body = body.push(
+            iced::widget::MouseArea::new(notice(tokens, lang, card))
+                .on_enter(Message::NoticeHover(true))
+                .on_exit(Message::NoticeHover(false)),
+        );
     }
     body = body.push(
         column![label(tokens, lang, K::WelcomeName), name_field]
@@ -77,13 +85,39 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             .width(Length::Fill),
     );
 
-    frame(
-        tokens,
-        app,
-        container(body)
-            .max_width(880.0)
-            .padding([size::S4, size::S6]),
-    )
+    // The liquid-mercury backdrop under the cards, as in the prototype. The
+    // body scrolls: at 150% DPI or on a short panel the window can be shorter
+    // than the two cards, and the Create & Share / Join buttons must stay
+    // reachable rather than being clipped.
+    let lobby = iced::widget::Stack::new()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .push(crate::ui::mercury::mercury_layer(tokens))
+        .push(
+            iced::widget::scrollable(
+                container(body)
+                    .id(welcome_content_id())
+                    .max_width(880.0)
+                    .padding([size::S4, size::S6]),
+            )
+            .id(welcome_body_id())
+            .width(Length::Fill)
+            .height(Length::Fill),
+        );
+    frame(tokens, app, lobby)
+}
+
+/// The lobby body's scroll container, for the headless layout tests: at the
+/// minimum window the two cards are taller than the viewport, and this is what
+/// keeps both buttons reachable.
+pub(crate) fn welcome_body_id() -> iced::widget::Id {
+    iced::widget::Id::from("welcome-body")
+}
+
+/// The scrolling content inside [`welcome_body_id`], so a test can compare the
+/// content's height with the viewport it scrolls in.
+pub(crate) fn welcome_content_id() -> iced::widget::Id {
+    iced::widget::Id::from("welcome-content")
 }
 
 fn create_card<'a>(app: &'a App, tokens: Tokens, busy: bool) -> Element<'a, Message> {

@@ -179,30 +179,16 @@ pub enum WbMsg {
     PointerMoved(NormPoint, bool),
     /// Left release on the sheet at a normalised point.
     PointerReleased(NormPoint),
-    /// A toolbar tool was selected.
-    Tool(WbTool),
-    /// A toolbar colour swatch was selected (`0xRRGGBBAA`).
-    Color(u32),
-    /// A toolbar thickness preset was selected (wire basis points).
-    Width(u16),
     /// The inline text field's value changed.
     TextInput(String),
     /// The inline text field was submitted (Enter): commit the text object.
     TextSubmit,
     /// The inline text field was cancelled (Esc or its Cancel button).
     TextCancel,
-    /// Undo the newest live local commit on the active page (Ctrl+Z).
-    Undo,
-    /// Redo the most recently undone commit (Ctrl+Y / Ctrl+Shift+Z).
-    Redo,
     /// Erase every object of this participant on the active page.
     ClearMine,
     /// Erase every object on the active page.
     ClearPage,
-    /// Select the previous page.
-    PrevPage,
-    /// Select the next page (only within the existing page count).
-    NextPage,
     /// Select page `page` (0-based) from the filmstrip.
     SelectPage(u8),
     /// Append a new page (the wire caps a board at ten).

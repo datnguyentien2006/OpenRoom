@@ -37,60 +37,60 @@ The blocks the design fixes, ±4 px. `—` marks an edge the design does not fix
 
 | screen / viewport | block | prototype W×H | shell W×H | compared (shell − prototype) |
 |---|---|---|---|---|
-| welcome / phone | topbar | 390×64 | 390×64 | W 0, H 0 |
+| welcome / phone | topbar | 390×64 | 390×54 | W 0, H -10 |
 | welcome / phone | hero | 342×310.3 | 342×304 | W 0 |
 | welcome / phone | grid | 342×1536.8 | 342×909.6 | W 0 |
 | welcome / phone | card | 342×752.2 | 342×473 | W 0 |
-| welcome / tablet | topbar | 820×64 | 820×64 | W 0, H 0 |
+| welcome / tablet | topbar | 820×64 | 820×54 | W 0, H -10 |
 | welcome / tablet | hero | 720×195.2 | 720×234.3 | W 0 |
 | welcome / tablet | grid | 772×1258.8 | 772×832.4 | W 0 |
 | welcome / tablet | card | 772×605 | 772×417 | W 0 |
-| welcome / desktop | topbar | 1440×64 | 1440×64 | W 0, H 0 |
+| welcome / desktop | topbar | 1440×64 | 1440×54 | W 0, H -10 |
 | welcome / desktop | hero | 720×195.2 | 720×234.3 | W 0 |
 | welcome / desktop | grid | 1040×640.5 | 1040×455.5 | W 0 |
 | welcome / desktop | card | 504×640.5 | 504×455.5 | W 0 |
-| share / phone | topbar | 390×64 | 390×64 | H 0 |
-| share / phone | hero | 342×255.7 | 342×259.4 | — |
-| share / phone | grid | 342×1042.9 | 342×1141.1 | — |
-| share / phone | card | 759.9×473.6 | 342×582.3 | — |
-| share / phone | qrFrame | 240×240 | 240×240 | H 0 |
-| share / tablet | topbar | 820×64 | 820×64 | W 0, H 0 |
+| share / phone | topbar | 390×64 | 390×54 | H -10 |
+| share / phone | hero | 342×255.7 | 342×278.4 | — |
+| share / phone | grid | 342×1042.9 | 342×1135.5 | — |
+| share / phone | card | 759.9×473.6 | 342×599.8 | — |
+| share / phone | qrFrame | 240×240 | 216×216 | H -24 |
+| share / tablet | topbar | 820×64 | 820×54 | W 0, H -10 |
 | share / tablet | hero | 772×145.1 | 772×214.8 | W 0 |
-| share / tablet | grid | 772×1042.9 | 772×1020.9 | W 0 |
+| share / tablet | grid | 772×1042.9 | 772×997.9 | W 0 |
 | share / tablet | card | 772×473.6 | 772×500.8 | W 0 |
-| share / tablet | qrFrame | 240×240 | 240×240 | W 0, H 0 |
-| share / desktop | topbar | 1440×64 | 1440×64 | W 0, H 0 |
+| share / tablet | qrFrame | 240×240 | 216×216 | W -24, H -24 |
+| share / desktop | topbar | 1440×64 | 1440×54 | W 0, H -10 |
 | share / desktop | hero | 800×145.1 | 800×214.8 | W 0 |
 | share / desktop | grid | 1040×606.2 | 1040×518.3 | W 0 |
 | share / desktop | card | 759.9×606.2 | 504×518.3 | W -255.9 |
-| share / desktop | qrFrame | 240×240 | 240×240 | W 0, H 0 |
-| prejoin / phone | topbar | 390×64 | 390×64 | H 0 |
+| share / desktop | qrFrame | 240×240 | 216×216 | W -24, H -24 |
+| prejoin / phone | topbar | 390×64 | 390×54 | H -10 |
 | prejoin / phone | grid | 342×1157.1 | 342×709.3 | — |
 | prejoin / phone | previewCard | 418×352.9 | 342×214.3 | — |
 | prejoin / phone | preview | 368×207 | 292×164.3 | — |
 | prejoin / phone | setupCard | 418×772.2 | 342×371.8 | — |
-| prejoin / tablet | topbar | 820×64 | 820×64 | W 0, H 0 |
+| prejoin / tablet | topbar | 820×64 | 820×54 | W 0, H -10 |
 | prejoin / tablet | grid | 772×1299.3 | 772×909 | W 0 |
 | prejoin / tablet | previewCard | 772×552 | 772×456.1 | W 0 |
 | prejoin / tablet | preview | 722×406.1 | 722×406.1 | W 0, H 0 |
 | prejoin / tablet | setupCard | 772×715.3 | 772×371.8 | W 0 |
-| prejoin / desktop | topbar | 1440×64 | 1440×64 | W 0, H 0 |
+| prejoin / desktop | topbar | 1440×64 | 1440×54 | W 0, H -10 |
 | prejoin / desktop | grid | 1080×736.4 | 1080×442 | W 0 |
 | prejoin / desktop | previewCard | 573.9×736.4 | 573.9×442 | W 0 |
 | prejoin / desktop | preview | 523.9×294.7 | 523.9×294.7 | W 0, H 0 |
 | prejoin / desktop | setupCard | 474.1×736.4 | 474.1×371.8 | W 0 |
 | meeting / phone | topbar | 390×56 | 390×56 | H 0 |
-| meeting / phone | grid | 350×410 | 350×650 | — |
-| meeting / phone | tile | 350×263 | 350×315 | — |
-| meeting / phone | dock | 432×62 | 358×62 | H 0 |
+| meeting / phone | grid | 350×410 | 350×672 | — |
+| meeting / phone | tile | 350×263 | 350×326 | — |
+| meeting / phone | dock | 432×62 | 342×62 | H 0 |
 | meeting / tablet | topbar | 820×56 | 820×56 | W 0, H 0 |
-| meeting / tablet | grid | 780×732.5 | 780×986 | W 0 |
+| meeting / tablet | grid | 780×732.5 | 780×1008 | W 0 |
 | meeting / tablet | tile | 780×585.5 | 380×640 | W -400 |
-| meeting / tablet | dock | 432×62 | 432×62 | H 0 |
+| meeting / tablet | dock | 432×62 | 748×62 | H 0 |
 | meeting / desktop | topbar | 1440×56 | 1440×56 | W 0, H 0 |
-| meeting / desktop | grid | 1300×740 | 1300×706 | W 0 |
+| meeting / desktop | grid | 1300×740 | 1300×728 | W 0 |
 | meeting / desktop | tile | 640×640 | 640×640 | W 0 |
-| meeting / desktop | dock | 432×62 | 432×62 | H 0 |
+| meeting / desktop | dock | 432×62 | 748×62 | H 0 |
 
 ## Fidelity thresholds
 
@@ -98,10 +98,10 @@ Separate from the regression guard, and the number that answers "does this look 
 
 | screen | phone | tablet | desktop | measured | why the threshold is where it is |
 |---|---|---|---|---|---|
-| welcome | 4% | 4% | 3% | 0.27% / 0.49% / 0.44% | the bar, the 1040 px two-column grid, the 504 px columns and the card chrome are identical; the number is the vertical offset the hero's extra name field introduces |
-| share | 4% | 4% | 3% | 0.50% / 0.47% / 0.69% | the dashboard is the same 1040 px grid, the same 504 px columns and the same 240 px QR mat; the phone number carries the mockup's 394 px overflow |
-| prejoin | 4% | 4% | 3% | 0.76% / 0.46% / 0.41% | grid columns, gutter, page pad, card chrome and the 16:9 well all match; the phone number carries the mockup's 52 px overflow |
-| meeting | 8% | 8% | 4% | 2.71% / 1.54% / 1.08% | black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's width now measures the mockup's 432 px (the share control brought it to parity), so no dock deviation is recorded and the fidelity is the bar's and the grid's drawing alone |
+| welcome | 4% | 4% | 3% | 0.49% / 1.36% / 1.31% | the bar, the 1040 px two-column grid, the 504 px columns and the card chrome are identical; the number is the vertical offset the hero's extra name field introduces |
+| share | 4% | 4% | 3% | 0.59% / 1.37% / 1.42% | the dashboard is the same 1040 px grid, the same 504 px columns and the same 240 px QR mat; the phone number carries the mockup's 394 px overflow |
+| prejoin | 4% | 4% | 3% | 1.18% / 1.33% / 1.37% | grid columns, gutter, page pad, card chrome and the 16:9 well all match; the phone number carries the mockup's 52 px overflow |
+| meeting | 8% | 8% | 4% | 8.70% / 4.70% / 3.54% | black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's width now measures the mockup's 432 px (the share control brought it to parity), so no dock deviation is recorded and the fidelity is the bar's and the grid's drawing alone |
 
 ## Measured drift
 
@@ -109,18 +109,18 @@ Every screen at every viewport, with the baseline the regression guard pins. The
 
 | screen | viewport | differs | baseline (regression) | causes, largest first |
 |---|---|---|---|---|
-| welcome | phone | 0.27% | 0.27% | a.brand ↔ span.brand (214 px) |
-| welcome | tablet | 0.49% | 0.49% | spread thin — no 16 px cell dominates |
-| welcome | desktop | 0.44% | 0.44% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (470 px); svg ↔ svg (282 px) |
-| share | phone | 0.50% | 0.55% | spread thin — no 16 px cell dominates |
-| share | tablet | 0.47% | 0.53% | spread thin — no 16 px cell dominates |
-| share | desktop | 0.69% | 0.75% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
-| prejoin | phone | 0.76% | 0.77% | spread thin — no 16 px cell dominates |
-| prejoin | tablet | 0.46% | 0.46% | spread thin — no 16 px cell dominates |
-| prejoin | desktop | 0.41% | 0.41% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
-| meeting | phone | 2.71% | 3.35% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1882 px); button.ctl-btn ↔ button#b-leave.ctl (322 px); polyline ↔ span (163 px) |
-| meeting | tablet | 1.54% | 1.76% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); rect ↔ span.title (256 px) |
-| meeting | desktop | 1.08% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); rect ↔ span.title (256 px) |
+| welcome | phone | 0.49% | 0.49% | a.brand ↔ span.brand (125 px); a.brand ↔ header.topbar (80 px) |
+| welcome | tablet | 1.36% | 1.36% | span ↔ div.mercury (3030 px); div.modal-content ↔ form#create-form.card (2384 px); label.checkbox-row ↔ div.mercury (1864 px) |
+| welcome | desktop | 1.31% | 1.31% | div.modal-content ↔ div.mercury (3072 px); div.portal-grid ↔ div.mercury (1209 px); p ↔ input#f-name (1168 px) |
+| share | phone | 0.59% | 0.59% | a.brand ↔ header.topbar (80 px); svg ↔ span.brand (77 px) |
+| share | tablet | 1.37% | 1.37% | div.card-title-group ↔ div.mercury (3758 px); h2#qr-heading ↔ div.card (1500 px); div.card-head ↔ div.mercury (1296 px) |
+| share | desktop | 1.42% | 1.42% | div#displayInviteUrl.info-value-box ↔ div.mercury (1332 px); div#displayRoomPass.info-value-box ↔ div.mercury (1154 px); div.card-head ↔ div.mercury (1028 px) |
+| prejoin | phone | 1.18% | 1.18% | a.brand ↔ header.topbar (80 px); svg ↔ span.brand (77 px) |
+| prejoin | tablet | 1.33% | 1.33% | div.audio-meter-wrap ↔ div.mercury (2653 px); div.meter-bar ↔ div.mercury (2397 px); div#audioMeterBars.audio-meter-bars ↔ div.mercury (201 px) |
+| prejoin | desktop | 1.37% | 1.37% | div.prejoin-grid ↔ div.mercury (4609 px); section.preview-card ↔ div.mercury (1517 px); section.setup-card ↔ p.section-note (594 px) |
+| meeting | phone | 8.70% | 8.70% | main.room-stage ↔ button.pd-btn (4216 px); main.room-stage ↔ div#pen-dock.pen-dock (2744 px); main.room-stage ↔ svg (1241 px) |
+| meeting | tablet | 4.70% | 4.70% | main.room-stage ↔ button.pd-btn (4371 px); main.room-stage ↔ div#pen-dock.pen-dock (2680 px); main.room-stage ↔ svg (1433 px) |
+| meeting | desktop | 3.54% | 3.54% | main.room-stage ↔ button.pd-btn (2913 px); main.room-stage ↔ div.dock-center (2784 px); main.room-stage ↔ span (2473 px) |
 
 ## Masked regions
 

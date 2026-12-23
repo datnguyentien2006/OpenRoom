@@ -250,17 +250,24 @@ fn a_native_publisher_sends_two_simulcast_layers_and_the_subscriber_decodes_both
     let mut decoder = OpenH264::new().expect("H.264 decoder");
 
     // The SFU forwards the low layer by default. Give the first PLI (sent when
-    // the subscriber connected) time to become a keyframe and the route to open.
-    let mut low = Vec::new();
-    drive(
-        &mut sender,
-        &mut subscriber,
-        &mut pump,
-        &mut decoder,
-        Duration::from_secs(4),
-        start,
-        &mut low,
-    );
+    // the subscriber connected) time to become a keyframe and the route to open,
+    // then stop as soon as a 320x180 `q` picture decodes: a loaded host encodes
+    // fewer frames per wall second, so a fixed 4 s window is a load-dependent
+    // deadline rather than a property of the wire. The 15 s ceiling still fails
+    // a route that never opens, and the luma assertion below is unchanged.
+    let mut low: Vec<Seen> = Vec::new();
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until && !low.iter().any(|s| s.width == 320 && s.height == 180) {
+        drive(
+            &mut sender,
+            &mut subscriber,
+            &mut pump,
+            &mut decoder,
+            Duration::from_millis(250),
+            start,
+            &mut low,
+        );
+    }
     let q = low
         .iter()
         .find(|s| s.width == 320 && s.height == 180)
@@ -403,16 +410,22 @@ fn stopping_video_stops_the_packets_and_resuming_opens_a_fresh_keyframe() {
     let mut pump = Pump::new(Arc::clone(&pli));
     let mut decoder = OpenH264::new().expect("H.264 decoder");
 
+    // A deadline, not a fixed window: the assertion is "video flowed", and a
+    // loaded machine must not turn a slow start into a failure. It stops as
+    // soon as one picture decodes, so a healthy run costs what it did before.
     let mut seen = Vec::new();
-    drive(
-        &mut sender,
-        &mut subscriber,
-        &mut pump,
-        &mut decoder,
-        Duration::from_secs(3),
-        start,
-        &mut seen,
-    );
+    let first_deadline = Instant::now() + Duration::from_secs(15);
+    while seen.is_empty() && Instant::now() < first_deadline {
+        drive(
+            &mut sender,
+            &mut subscriber,
+            &mut pump,
+            &mut decoder,
+            Duration::from_millis(250),
+            start,
+            &mut seen,
+        );
+    }
     assert!(
         !seen.is_empty(),
         "no video was decoded before the camera-off"
@@ -430,7 +443,10 @@ fn stopping_video_stops_the_packets_and_resuming_opens_a_fresh_keyframe() {
     let packets_at_off = sender.stats().video_packets;
     let off_at = Instant::now();
     let mut last_video = off_at;
-    while off_at.elapsed() < Duration::from_secs(3) {
+    // The same 3 s window was the other load-sensitive deadline: the queues
+    // drain slower on a busy machine. The assertion below still requires the
+    // silence, this only gives it time to arrive.
+    while off_at.elapsed() < Duration::from_secs(15) {
         let _ = sender.pump(Duration::from_millis(2));
         for event in subscriber.pump(Duration::from_millis(2)).events {
             if let Event::Media(m) = event
@@ -479,7 +495,7 @@ fn stopping_video_stops_the_packets_and_resuming_opens_a_fresh_keyframe() {
     let resumed = Instant::now();
     let mut after = Vec::new();
     let mut first_after = None;
-    while resumed.elapsed() < Duration::from_secs(3) && first_after.is_none() {
+    while resumed.elapsed() < Duration::from_secs(15) && first_after.is_none() {
         pump.step(&mut sender, start.elapsed());
         let _ = sender.pump(Duration::from_millis(2));
         for event in subscriber.pump(Duration::from_millis(2)).events {

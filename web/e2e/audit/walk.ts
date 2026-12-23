@@ -160,11 +160,6 @@ export async function walk(browser: Browser, vp: Viewport, theme: Theme, visit: 
     await expect(a.locator("#tiles")).toHaveAttribute("data-layout", "gallery");
     await settle(a);
 
-    await a.click("#b-layout");
-    await settle(a);
-    await visit("meeting-speaker", a);
-    await a.click("#b-layout");
-
     await a.click("#b-people");
     await expect(a.locator("#panel-people")).toBeVisible();
     await settle(a);

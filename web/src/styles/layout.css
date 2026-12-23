@@ -20,7 +20,7 @@
   left: var(--sp-2);
 }
 
-/* 64px, and its content sits on the shell's 1200px axis with a 24px gutter —
+/* 54px, and its content sits on the shell's 1200px axis with a 24px gutter —
    the prototypes' nav does the same, and screens centre their own narrower
    column (the welcome's cards are 1040px) inside it. */
 .topbar {
@@ -28,7 +28,7 @@
   align-items: center;
   gap: var(--sp-3);
   padding: 0 max(var(--sp-5), calc((100vw - 1200px) / 2));
-  min-height: 64px;
+  min-height: 54px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   position: sticky;
@@ -40,25 +40,30 @@
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  font-size: 1.15rem;
-  font-weight: 750;
+  font-size: 15px;
+  font-weight: 800;
   letter-spacing: -0.02em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-/* The glyph sits in a solid ink square, as in the prototypes: the mark reads as
-   a tile, not as a floating line drawing. Padding on the svg keeps the drawing
-   area inset; `box-sizing: border-box` applies to it like any other box. */
-.topbar .brand svg {
-  width: 32px;
-  height: 32px;
-  padding: 7px;
-  background: var(--text);
-  color: var(--bg);
-  border-radius: 8px;
+/* The product mark is the app's own logo (icons.ts `roomLogo`), drawn as a
+   squircle with its own paint: the slot only sizes it. No ink tile, no padding,
+   no inversion - that treatment belonged to the old 24px line-art glyph and
+   would squash and recolour the mark. */
+.topbar .brand .brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
   flex: none;
+}
+
+.topbar .brand .brand-mark svg {
+  width: 30px;
+  height: 30px;
 }
 
 .topbar .spacer {
@@ -79,8 +84,109 @@
   gap: var(--sp-2);
 }
 
+/* The top-right controls are chrome pills in the redesign: the settings word
+   button and the theme switch are the same capsule as an icon button. */
+.topbar .controls .icon-btn,
+.topbar .controls .btn-ghost {
+  height: 38px;
+  min-height: 38px;
+  padding: 0 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--chrome);
+  color: var(--text);
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 -1px 0 rgba(0, 0, 0, 0.14), 0 2px 7px rgba(0, 0, 0, 0.16);
+}
+
+.topbar .controls .icon-btn {
+  width: 38px;
+  padding: 0;
+}
+
+.topbar .controls .icon-btn:hover:not(:disabled),
+.topbar .controls .btn-ghost:hover:not(:disabled) {
+  background: var(--chrome-hi);
+}
+
+/* The room/connection capsule from the redesign's topbar: one glass pill
+   around the live dot and the state badges. Its markup lives in the meeting
+   header (index.html), where the room's own facts are. */
+.room-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--glass);
+  box-shadow: inset 0 1px 0 var(--rim);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.room-meta .pulse-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--red-hi);
+  animation: slowPulse 3.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* The dot is the connection's quality at a glance: green good, amber fair,
+   red poor. The text keeps its own token colour (the badge classes). */
+.room-meta[data-quality="good"] .pulse-dot {
+  background: #16a34a;
+}
+
+.room-meta[data-quality="fair"] .pulse-dot {
+  background: #d97706;
+}
+
+.room-meta[data-quality="poor"] .pulse-dot {
+  background: #dc2626;
+}
+
+@keyframes slowPulse {
+  0%,
+  100% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+}
+
+/* Inside the capsule the badges drop their own chip so the pill is the one
+   surface; their state colours still read (the classes are repainted by JS). */
+.room-meta .badge {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 11px;
+  color: inherit;
+}
+
+.room-meta .badge.ok,
+.room-meta .badge.warn,
+.room-meta .badge.danger {
+  background: transparent;
+  color: var(--text);
+}
+
+.room-meta .badge.warn {
+  color: var(--warn);
+}
+
+.room-meta .badge.danger {
+  color: var(--danger);
+}
+
 #main {
-  min-height: calc(100vh - 64px);
+  min-height: calc(100vh - 54px);
 }
 
 /* The meeting owns the whole viewport: its own header replaces the app's. */
@@ -107,7 +213,7 @@ body[data-view="view-room"] .view-room {
 @media (min-width: 700px) {
   .view-center {
     align-items: center;
-    min-height: calc(100vh - 64px);
+    min-height: calc(100vh - 54px);
   }
 }
 
@@ -140,4 +246,18 @@ body[data-view="view-room"] .view-room {
 
 .measure {
   max-width: 720px;
+}
+
+/* The redesign's red hairline under the chrome: a gradient rule over the
+   structural border, which keeps its own value. */
+.topbar::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--red) 50%, transparent);
+  opacity: 0.6;
+  pointer-events: none;
 }

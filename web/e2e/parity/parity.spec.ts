@@ -393,7 +393,12 @@ for (const screen of SCREENS) {
           const widthComparable = spill === 0 && block.parts.includes("width");
           if (widthComparable && Math.abs(p.w - s.w) > BOX_TOLERANCE) {
             const dev = deviation(screen.id, `block.${block.id}`, "box.width", vp.name);
-            if (!(dev && Math.abs(Number.parseFloat(dev.proto) - p.w) < 0.5)) {
+            // Both sides pinned: a stale shell value is a real drift too.
+            const declared =
+              dev &&
+              Math.abs(Number.parseFloat(dev.proto) - p.w) < 0.5 &&
+              Math.abs(Number.parseFloat(dev.shell) - s.w) <= BOX_TOLERANCE;
+            if (!declared) {
               failures.push(row(screen.id, vp.name, `block.${block.id}`, "box.width", `${p.w}px`, `${s.w}px`));
             }
           }
@@ -401,7 +406,16 @@ for (const screen of SCREENS) {
           // same reason: both edges describe a width the design never had.
           const heightComparable = block.parts.includes("height") && !(spill > 0 && block.aspect);
           if (heightComparable && Math.abs(p.h - s.h) > BOX_TOLERANCE) {
-            failures.push(row(screen.id, vp.name, `block.${block.id}`, "box.height", `${p.h}px`, `${s.h}px`));
+            // Same rule as the width above: a declared deviation that still
+            // pins BOTH sides silences the row; a stale one does not.
+            const dev = deviation(screen.id, `block.${block.id}`, "box.height", vp.name);
+            const declared =
+              dev &&
+              Math.abs(Number.parseFloat(dev.proto) - p.h) < 0.5 &&
+              Math.abs(Number.parseFloat(dev.shell) - s.h) <= BOX_TOLERANCE;
+            if (!declared) {
+              failures.push(row(screen.id, vp.name, `block.${block.id}`, "box.height", `${p.h}px`, `${s.h}px`));
+            }
           }
           geometry.push({
             screen: screen.id,

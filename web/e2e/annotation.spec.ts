@@ -97,9 +97,15 @@ test.describe.serial("screen annotation", () => {
       expectClose(rect.h, expected.h, who + ": rect.h");
     }
 
-    // The controls follow the role: the presenter gets the allow/clear block,
-    // the viewer a quiet view-only pill instead of a dead toolbar.
-    await expect(pair.alice.locator(".ann-presenter")).toBeVisible();
+    // The controls follow the role: the presenter never gets viewer-draw
+    // verbs on Web, the viewer a quiet view-only pill instead of a dead toolbar.
+    await expect(pair.alice.locator(".ann-presenter")).toHaveCount(0);
+    // Scoped to the annotation bar: the whiteboard's own lock button keeps the
+    // "Allow participants to draw" label elsewhere in the room.
+    await expect(
+      pair.alice.locator(".ann-bar").getByText("Allow participants to draw"),
+    ).toHaveCount(0);
+    await expect(pair.alice.locator(".ann-bar").getByText("Clear viewers")).toHaveCount(0);
     await expect(pair.alice.locator(".ann-viewonly")).toBeHidden();
     await expect(pair.bob.locator(".ann-viewonly")).toBeVisible();
     await expect(pair.bob.locator(".ann-viewer")).toBeHidden();

@@ -37,9 +37,12 @@ import { clearBanner, setBanner } from "../components/banner";
 import { closeDialog, openDialog } from "../components/dialog";
 import { isPanelOpen, setPanelOpen } from "../components/panel";
 import { button } from "../components/button";
+import { initPen, togglePen } from "../pen";
+import { shareFace } from "../share-face";
 import { openSettings } from "./settings";
 import { inviteLink } from "./share";
 import { drawQr } from "../qr";
+import { getPreferred, listDevices, setPreferred } from "../devices";
 
 let roster: signal.RosterEntry[] = [];
 let room: string | null = null;
@@ -64,14 +67,26 @@ let presenterId: string | null = null;
 let sharePolicy: signal.SharePolicy = "all";
 /// This participant is presenting and the display track is live.
 let sharing = false;
+/// A share is being acquired/claimed/published: the control shows it busy.
+let startingShare = false;
 /// Re-entrancy guard: stopping the display track fires `ended`, which would
 /// otherwise POST a second stop for a share that is already gone.
 let stoppingShare = false;
-/// The screen tile's zoom mode: letterboxed ("fit") or native pixels ("native").
+/// The screen tile's zoom mode: letterboxed ("fit") or native pixels
+/// ("native"). There is no crop mode: a share is read, never cut, so
+/// fullscreen is Fit too.
 let screenZoom: "fit" | "native" = "fit";
 let removeTarget: signal.RosterEntry | null = null;
 let bannerTimer: number | null = null;
 let clockTimer: number | null = null;
+/// The room-error toast's auto-dismiss timer, and whether the pointer is
+/// holding it open (a hover pauses the countdown).
+let roomErrorTimer: number | null = null;
+/// The fullscreen HUD's idle timer (fades the pill after 2.5 s).
+let hudTimer: number | null = null;
+/// How long a room error stays up, and how long the HUD stays before fading.
+const ROOM_ERROR_MS = 6000;
+const HUD_IDLE_MS = 2500;
 /// Chat lines in the server's order: the ring buffer's history, then each
 /// `chat` frame. Rendered as text only, never markup.
 let chatLines: signal.ChatLine[] = [];
@@ -166,19 +181,59 @@ export function initRoom(): void {
   byId("b-chat").addEventListener("click", () => toggleChat());
   byId("b-hand").addEventListener("click", () => toggleHand());
   byId("b-reaction").addEventListener("click", () => toggleReactionPicker());
+  byId("b-pen").addEventListener("click", () => togglePen());
   initWhiteboard();
   initAnnotation();
+  // The always-on pen floats over the Stage: one local layer per surface, so
+  // ink over a share never lands in the whiteboard and undo stays contextual.
+  const stageEl = document.querySelector<HTMLElement>(".stage");
+  if (stageEl) {
+    initPen({
+      stage: stageEl,
+      surfaceKey: () =>
+        wbBoard.open
+          ? `wb:${wbBoard.activePage}`
+          : annState.active
+            ? `share:${annState.shareSession}`
+            : "stage",
+      // The annotation layer already derives the video's picture rect; the pen
+      // only translates it from the tile into the Stage's coordinates.
+      contentRect: () => penContentRect(stageEl),
+    });
+  }
   initFiles();
   initBreakout();
   // Esc closes the pill first, like every other overlay in the room; dialogs
   // keep their own native Esc handling.
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && reactionPickerOpen) closeReactionPicker();
+    if (event.key !== "Escape") return;
+    if (reactionPickerOpen) closeReactionPicker();
+    if (quickDevicesOpen) toggleQuickDevices(false);
   });
+  // The two carets beside the mic/cam pills are the quick device popover's
+  // doors, and a click anywhere else puts it away.
+  byId("b-mic-devices").addEventListener("click", () => toggleQuickDevices());
+  byId("b-cam-devices").addEventListener("click", () => toggleQuickDevices());
+  document.addEventListener("click", (event) => {
+    if (!quickDevicesOpen) return;
+    const target = event.target as HTMLElement;
+    if (target.closest("#p-quick, #b-mic-devices, #b-cam-devices")) return;
+    toggleQuickDevices(false);
+  });
+  byId("p-quick-refresh").addEventListener("click", () => void fillQuickDevices());
+  byId("p-quick-settings").addEventListener("click", () => {
+    toggleQuickDevices(false);
+    openSettings();
+  });
+  byId("p-quick-ns").addEventListener("click", () => void toggleMicSetting("p-quick-ns", "noiseSuppression"));
+  byId("p-quick-aec").addEventListener("click", () => void toggleMicSetting("p-quick-aec", "echoCancellation"));
   for (const btn of document.querySelectorAll<HTMLButtonElement>("#reaction-picker [data-reaction]")) {
     btn.addEventListener("click", () => {
       const kind = Number(btn.dataset.reaction);
-      if (kind >= 1 && kind <= 4) media.sendReaction(kind as 1 | 2 | 3 | 4);
+      if (kind >= 1 && kind <= 4) {
+        showReactionBurst(kind);
+        media.sendReaction(kind as 1 | 2 | 3 | 4);
+      }
       closeReactionPicker();
     });
   }
@@ -196,10 +251,6 @@ export function initRoom(): void {
     closeDialog(byId<HTMLDialogElement>("dlg-remove"));
     if (target) void moderate("remove", target.participant_id);
   });
-  byId("b-layout").addEventListener("click", () => {
-    layout = layout === "gallery" ? "speaker" : "gallery";
-    paintLayout();
-  });
   byId("b-screen").addEventListener("click", () => void toggleSharing());
   byId("b-copy").addEventListener("click", () => void copyLink());
   byId("b-share").addEventListener("click", () => openInvite());
@@ -211,9 +262,39 @@ export function initRoom(): void {
   });
   byId("b-more-close").addEventListener("click", () => closeDialog(byId<HTMLDialogElement>("dlg-more")));
   byId("b-fit").addEventListener("click", () => setScreenZoom("fit"));
-  byId("b-native").addEventListener("click", () => setScreenZoom("native"));
   byId("b-fullscreen").addEventListener("click", () => void toggleScreenFullscreen());
-  document.addEventListener("fullscreenchange", () => paintStageTools());
+  // The fullscreen HUD: it lives inside #tiles, so it is the one chrome the
+  // browser keeps while #tiles is fullscreened. Its buttons mirror the stage
+  // tools, plus 1:1 and the pen, which the stage head does not carry.
+  // `#b-pen` is painted by the pen module; the HUD copy follows its state.
+  const penBtn = byId("b-pen");
+  byId("b-fs-exit").addEventListener("click", () => void document.exitFullscreen().catch(() => undefined));
+  byId("b-fs-fit").addEventListener("click", () => setScreenZoom("fit"));
+  byId("b-fs-native").addEventListener("click", () => setScreenZoom("native"));
+  byId("b-fs-pen").addEventListener("click", () => {
+    // The ink layer (canvas, dock, text field) lives on the Stage, outside the
+    // fullscreen element, so the HUD's Pen hands the Stage back and arms it
+    // there rather than toggling an invisible layer.
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+    if (penBtn.getAttribute("aria-pressed") !== "true") togglePen();
+  });
+  new MutationObserver(() => {
+    byId("b-fs-pen").setAttribute("aria-pressed", penBtn.getAttribute("aria-pressed") ?? "false");
+  }).observe(penBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
+  document.addEventListener("fullscreenchange", () => onFullscreenChange());
+  document.addEventListener("mousemove", () => pokeHud());
+  document.addEventListener("pointerdown", () => pokeHud());
+  // The room error is a floating toast: hover pauses its auto-dismiss, the X
+  // closes it, and the timer is the only thing that ever hides it.
+  const errorToast = byId("room-error");
+  errorToast.addEventListener("mouseenter", () => {
+    if (roomErrorTimer !== null) window.clearTimeout(roomErrorTimer);
+    roomErrorTimer = null;
+  });
+  errorToast.addEventListener("mouseleave", () => {
+    if (!errorToast.hidden) scheduleRoomErrorDismiss();
+  });
+  byId("b-room-error-close").addEventListener("click", () => setRoomError(null));
 
   const wbMediaEvents: media.MediaEvents & {
     onCanvas: (label: string, data: ArrayBuffer) => void;
@@ -252,14 +333,16 @@ export function initRoom(): void {
       paintStage();
     },
     onRemoteAudio: (track) => {
-      attachRemoteAudio(byId("tiles"), track, (error) => setError("room-error", t("room.playbackBlocked", { error })));
+      attachRemoteAudio(byId("tiles"), track, (error) =>
+        flashMessage(t("room.playbackBlocked", { error }), "warn"),
+      );
     },
     onResubscribe: () => {
       const keep = document.fullscreenElement instanceof HTMLElement ? document.fullscreenElement : null;
       clearRemoteTiles(byId("tiles"), keep);
       tileIndex = new Map();
     },
-    onAudioBlocked: (error) => setError("room-error", t("room.playbackBlocked", { error })),
+    onAudioBlocked: (error) => flashMessage(t("room.playbackBlocked", { error }), "warn"),
     onScreenEnded: () => void endLocalShare(true),
     onReaction: (event) => onReaction(event),
     // Whiteboard (Wave4-T2): validated canvas payloads off the data channels.
@@ -326,7 +409,7 @@ export async function enterRoom(id: string): Promise<void> {
   roster = [];
   remotes = [];
   tileIndex = new Map();
-  setError("room-error", null);
+  setRoomError(null);
   clearBanner();
   setText("room-id", id);
   setConn("connecting");
@@ -352,16 +435,18 @@ export async function enterRoom(id: string): Promise<void> {
   presenterId = null;
   sharePolicy = "all";
   sharing = false;
+  startingShare = false;
   stoppingShare = false;
   screenZoom = "fit";
   removeTarget = null;
   closeReactionPicker();
+  toggleQuickDevices(false);
   clearReactionSurfaces();
   resetWhiteboard();
   resetAnnotation();
   resetFiles();
   enterBreakoutRoom(id);
-  byId("tiles").replaceChildren();
+  clearTiles();
   byId("stage-empty").hidden = true;
   byId("stage-head").hidden = true;
   byId("panel-share").hidden = true;
@@ -424,9 +509,13 @@ export async function enterRoom(id: string): Promise<void> {
     localTile.dataset.participant = getMe()?.participant_id ?? "";
   } else {
     // The receiver case: capture failed before joining. Say why, keep the room.
+    // This is informational, not a failure of the room, so it is a warn toast
+    // (auto-dismissing, dismissible) rather than the permanent red alert it
+    // used to be. It stays in #room-error because the E2E contract reads it
+    // there; #room-banner carries the other non-fatal warnings.
     micOn = false;
     camOn = false;
-    setError("room-error", t("room.captureFailed", { error: media.getCaptureError() ?? "" }));
+    setRoomError(t("room.captureFailed", { error: media.getCaptureError() ?? "" }), "warn");
   }
   paintMicCam();
   paintFlags();
@@ -691,6 +780,10 @@ function paintMicCam(): void {
     "room.mic",
   );
   paintControl("b-cam", "camera", "cameraOff", !camOn, "room.camOff", "room.cam");
+  // The pill around each control carries the redesign's off state (chrome with
+  // a dashed red hairline); the button itself keeps its own aria-pressed.
+  byId("b-mic").closest(".split-ctl")?.classList.toggle("off", !micOn || forcedDown);
+  byId("b-cam").closest(".split-ctl")?.classList.toggle("off", !camOn);
   const disabled = media.getLocalStream() === null || forcedDown;
   byId<HTMLButtonElement>("b-mic").disabled = disabled;
   byId<HTMLButtonElement>("b-cam").disabled = media.getLocalStream() === null;
@@ -714,6 +807,117 @@ function paintControl(
   const name = t(off ? offLabel : onLabel);
   el.setAttribute("aria-label", name);
   el.title = name;
+}
+
+/* -- quick device popover --------------------------------------------------- */
+
+/// The popover is up. It shares the room's one-overlay rule with the picker.
+let quickDevicesOpen = false;
+
+/** The device rows' value for "no constraint": the same "" the selects use. */
+const DEFAULT_DEVICE = "";
+
+/**
+ * Show or hide the quick device popover. Opening it closes the reaction pill,
+ * the side panel and the overflow, fills the lists from `enumerateDevices`, and
+ * paints the two switches from the live track's actual settings.
+ */
+function toggleQuickDevices(open?: boolean): void {
+  quickDevicesOpen = open ?? !quickDevicesOpen;
+  if (quickDevicesOpen) {
+    closeReactionPicker();
+    openDrawer(false);
+    closeDialog(byId<HTMLDialogElement>("dlg-more"));
+    void fillQuickDevices();
+    paintQuickSwitches();
+  }
+  byId("p-quick").hidden = !quickDevicesOpen;
+  for (const id of ["b-mic-devices", "b-cam-devices"]) {
+    byId(id).setAttribute("aria-expanded", String(quickDevicesOpen));
+  }
+}
+
+/** One row per device, the current preference checked; the default is "" . */
+async function fillQuickDevices(): Promise<void> {
+  const lists: Array<[string, "audioinput" | "videoinput"]> = [
+    ["p-quick-mics", "audioinput"],
+    ["p-quick-cams", "videoinput"],
+  ];
+  for (const [boxId, kind] of lists) {
+    const devices = await listDevices(kind);
+    const preferred = getPreferred(kind) ?? DEFAULT_DEVICE;
+    // The checked row is the device the live track is actually on; without a
+    // track (before capture) the remembered preference stands in for it.
+    const track = kind === "audioinput" ? media.micTrack() : media.camTrack();
+    const active = track?.getSettings().deviceId ?? preferred;
+    const row = (value: string, label: string): HTMLElement => {
+      const on = active === value;
+      const el = h("button", { type: "button", class: "dev-item", title: label });
+      el.classList.toggle("on", on);
+      el.append(icon(on ? "check" : kind === "audioinput" ? "mic" : "camera"), h("span", { class: "dev-name", text: label }));
+      el.addEventListener("click", () => void chooseDevice(kind, value));
+      return el;
+    };
+    const rows = [row(DEFAULT_DEVICE, t("common.defaultDevice"))];
+    devices.forEach((device, index) => {
+      rows.push(row(device.deviceId, device.label || `${device.kind} ${index + 1}`));
+    });
+    byId(boxId).replaceChildren(...rows);
+  }
+}
+
+/**
+ * Remember the choice and, where the browser allows it, move the live track to
+ * it now (`applyConstraints`); a refused constraint keeps the old device and
+ * says so. The preference alone still applies to the next capture.
+ */
+async function chooseDevice(kind: "audioinput" | "videoinput", deviceId: string): Promise<void> {
+  setPreferred(kind, deviceId);
+  const track = kind === "audioinput" ? media.micTrack() : media.camTrack();
+  if (track && deviceId !== DEFAULT_DEVICE) {
+    try {
+      await track.applyConstraints({ deviceId: { exact: deviceId } });
+    } catch (error) {
+      flashMessage(t("devices.applyFailed", { error: (error as Error).message }), "warn");
+    }
+  }
+  await fillQuickDevices();
+}
+
+/** The switches mirror the live audio track, not a stored wish. */
+function paintQuickSwitches(): void {
+  const settings = media.micTrack()?.getSettings();
+  const pairs: Array<[string, boolean | undefined]> = [
+    ["p-quick-ns", settings?.noiseSuppression],
+    ["p-quick-aec", settings?.echoCancellation],
+  ];
+  for (const [id, value] of pairs) {
+    const el = byId<HTMLButtonElement>(id);
+    // Unknown (no track yet) reads as off and disabled; a live track reports
+    // the browser's real setting.
+    const on = value === true;
+    el.classList.toggle("on", on);
+    el.setAttribute("aria-checked", String(on));
+    el.disabled = settings === undefined;
+  }
+}
+
+/** Flip one audio-processor constraint on the live microphone track. */
+async function toggleMicSetting(
+  id: "p-quick-ns" | "p-quick-aec",
+  constraint: "noiseSuppression" | "echoCancellation",
+): Promise<void> {
+  const el = byId<HTMLButtonElement>(id);
+  const track = media.micTrack();
+  if (!track) return;
+  const next = !el.classList.contains("on");
+  try {
+    await track.applyConstraints({ [constraint]: next });
+    el.classList.toggle("on", next);
+    el.setAttribute("aria-checked", String(next));
+  } catch (error) {
+    flashMessage(t("devices.applyFailed", { error: (error as Error).message }), "warn");
+  }
 }
 
 /** `hh:mm:ss`, hours uncapped: a meeting that runs past a day says so. */
@@ -803,14 +1007,6 @@ function paintLayout(): void {
   // A live share outranks the gallery/speaker choice: the stage belongs to the
   // screen, and the cameras move to the strip beneath it.
   tiles.dataset["layout"] = presenterId !== null ? "stage" : layout;
-  const btn = byId<HTMLButtonElement>("b-layout");
-  btn.setAttribute("aria-pressed", String(layout === "speaker"));
-  btn.disabled = presenterId !== null;
-  const slot = btn.querySelector<HTMLElement>("[data-icon]");
-  if (slot) setIcon(slot, layout === "speaker" ? "speaker" : "gallery");
-  const label = t(layout === "speaker" ? "room.layoutSpeaker" : "room.layoutGallery");
-  btn.setAttribute("title", label);
-  btn.setAttribute("aria-label", label);
 
   const all = [...tiles.querySelectorAll<HTMLElement>(".tile")];
   for (const tile of all) tile.classList.remove("primary");
@@ -891,16 +1087,17 @@ function shareBlockReason(): string | null {
 
 function paintShareControls(): void {
   const btn = byId<HTMLButtonElement>("b-screen");
-  btn.setAttribute("aria-pressed", String(sharing));
+  const view = shareFace({ sharing, starting: startingShare, stopping: stoppingShare });
+  btn.setAttribute("aria-pressed", String(view.pressed));
   // A live share is not a "muted" state: it gets its own accent tint rather
   // than the red the mic uses for off.
   btn.classList.toggle("sharing", sharing);
   // A live share is always the seat's own to stop; otherwise the block reason
   // (if any) is both the gate and the tooltip, so a disabled control explains
   // itself on hover instead of failing silently on click.
-  const blocked = sharing ? null : shareBlockReason();
-  btn.disabled = blocked !== null;
-  const label = blocked ?? t(sharing ? "room.shareScreenStop" : "room.shareScreenStart");
+  const blocked = view.face === "idle" ? shareBlockReason() : null;
+  btn.disabled = blocked !== null || view.disabled;
+  const label = blocked ?? t(view.labelKey);
   btn.setAttribute("aria-label", label);
   btn.title = label;
   const slot = btn.querySelector<HTMLElement>("[data-icon]");
@@ -930,7 +1127,8 @@ async function toggleSharing(): Promise<void> {
   // Whether `publishScreen` is mid-flight: a failure there leaves the publisher
   // half-rebuilt, which the catch must repair, unlike an earlier failure.
   let screenPublishing = false;
-  byId<HTMLButtonElement>("b-screen").disabled = true;
+  startingShare = true;
+  paintShareControls();
   try {
     const stream = await media.acquireScreen();
     if (!stream) {
@@ -982,6 +1180,7 @@ async function toggleSharing(): Promise<void> {
       await stopShare(target, me).catch(() => undefined);
     }
   } finally {
+    startingShare = false;
     paintShareControls();
     paintStage();
     renderSharePanel();
@@ -1006,6 +1205,8 @@ function showLocalScreen(stream: MediaStream): void {
 async function endLocalShare(fromBrowser: boolean): Promise<void> {
   if (!room || stoppingShare) return;
   stoppingShare = true;
+  // The face flips to its stop-in-flight branch before the first await.
+  paintShareControls();
   const target = room;
   const me = getMe()?.participant_id ?? "";
   const presenter = presenterId ?? me;
@@ -1109,18 +1310,25 @@ async function moderateStopShare(participantId: string): Promise<void> {
 function paintStageTools(): void {
   const screen = byId("tiles").querySelector<HTMLElement>(".tile.screen");
   const fit = byId<HTMLButtonElement>("b-fit");
-  const native = byId<HTMLButtonElement>("b-native");
   fit.setAttribute("aria-pressed", String(screenZoom === "fit"));
-  native.setAttribute("aria-pressed", String(screenZoom === "native"));
   fit.disabled = !screen;
-  native.disabled = !screen;
   screen?.classList.toggle("native", screenZoom === "native");
+  screen?.classList.toggle("fit", screenZoom === "fit");
 
   const full = byId<HTMLButtonElement>("b-fullscreen");
   const fullscreen = document.fullscreenElement !== null;
   full.setAttribute("aria-pressed", String(fullscreen));
-  full.textContent = t(fullscreen ? "room.exitFullscreen" : "room.fullscreen");
+  // Icon-only: the label goes to the attributes, never the button's text, which
+  // would wipe the glyph slot.
+  const fullLabel = t(fullscreen ? "room.exitFullscreen" : "room.fullscreen");
+  full.setAttribute("aria-label", fullLabel);
+  full.title = fullLabel;
   full.disabled = !screen && !fullscreen;
+
+  // The HUD mirrors the same state; its Pen copy follows #b-pen's press.
+  byId("b-fs-fit").setAttribute("aria-pressed", String(screenZoom === "fit"));
+  byId("b-fs-native").setAttribute("aria-pressed", String(screenZoom === "native"));
+  byId("b-fs-pen").setAttribute("aria-pressed", byId("b-pen").getAttribute("aria-pressed") ?? "false");
 }
 
 function setScreenZoom(zoom: "fit" | "native"): void {
@@ -1145,6 +1353,46 @@ async function toggleScreenFullscreen(): Promise<void> {
   } catch (error) {
     setRoomError(t("room.fullscreenFailed", { error: (error as Error).message }));
   }
+}
+
+/**
+ * Entry and exit of fullscreen: the share stays on Fit in both directions (a
+ * share is never cropped to fill, in fullscreen least of all), and the HUD
+ * starts its idle countdown on entry. The browser's Esc, the HUD's Exit and
+ * the stage-head button all land here.
+ */
+function onFullscreenChange(): void {
+  const tiles = byId("tiles");
+  const fullscreen = document.fullscreenElement === tiles;
+  if (hudTimer !== null) window.clearTimeout(hudTimer);
+  hudTimer = null;
+  tiles.classList.remove("hud-idle");
+  screenZoom = "fit";
+  if (fullscreen) pokeHud();
+  paintStageTools();
+  // The tile changed box and fit mode: the ink layer's picture rect follows.
+  sizeAnnCanvas();
+}
+
+/** Show the fullscreen HUD and restart its 2.5 s idle countdown. */
+function pokeHud(): void {
+  if (document.fullscreenElement === null) return;
+  const tiles = byId("tiles");
+  if (document.fullscreenElement !== tiles) return;
+  tiles.classList.remove("hud-idle");
+  if (hudTimer !== null) window.clearTimeout(hudTimer);
+  hudTimer = window.setTimeout(() => {
+    tiles.classList.add("hud-idle");
+    hudTimer = null;
+  }, HUD_IDLE_MS);
+}
+
+/** Empty the tile container but keep the fullscreen HUD that lives inside it. */
+function clearTiles(): void {
+  const tiles = byId("tiles");
+  const hud = document.getElementById("fs-hud");
+  tiles.replaceChildren();
+  if (hud) tiles.append(hud);
 }
 
 function renderRoster(): void {
@@ -1419,7 +1667,7 @@ export function fnv1a64(text: string): bigint {
   return hash;
 }
 
-/** A gesture's icon, in the filled reaction set. */
+/** A gesture's icon, in the clay reaction set. */
 function reactionIconName(kind: number): IconName {
   return kind === 1
     ? "reactionThumbsUp"
@@ -1428,11 +1676,6 @@ function reactionIconName(kind: number): IconName {
       : kind === 3
         ? "reactionHeart"
         : "reactionLaugh";
-}
-
-/** A gesture's colour-class suffix (the palette lives in CSS). */
-function reactionClass(kind: number): string {
-  return kind === 1 ? "thumbsUp" : kind === 2 ? "clap" : kind === 3 ? "heart" : "laugh";
 }
 
 /**
@@ -1451,10 +1694,8 @@ function onReaction(event: media.ReactionEvent): void {
 
 /** A floating badge on a tile, removed when its animation ends. */
 function showTileReaction(tile: HTMLElement, kind: number): void {
-  const badge = h("span", { class: "tile-reaction" });
-  const glyph = icon(reactionIconName(kind));
-  glyph.classList.add(`reaction-${reactionClass(kind)}`);
-  badge.append(glyph);
+  const badge = h("span", { class: "tile-reaction tile-react-badge" });
+  badge.append(icon(reactionIconName(kind)));
   tile.append(badge);
   const timer = window.setTimeout(() => {
     badge.remove();
@@ -1463,13 +1704,27 @@ function showTileReaction(tile: HTMLElement, kind: number): void {
   reactionTimers.add(timer);
 }
 
+/** The picker's click echo: the same clay glyph rising off the stage. The
+ *  broadcast is still the only thing that draws a badge - this is the button's
+ *  own press, not a claim that the gesture was accepted. */
+function showReactionBurst(kind: number): void {
+  const stage = document.querySelector<HTMLElement>(".stage");
+  if (!stage) return;
+  const burst = h("div", { class: "float-burst" });
+  burst.append(icon(reactionIconName(kind)));
+  stage.append(burst);
+  const timer = window.setTimeout(() => {
+    burst.remove();
+    reactionTimers.delete(timer);
+  }, 2700);
+  reactionTimers.add(timer);
+}
+
 /** A lane row for a sender with no tile, capped to the latest few. */
 function showLaneReaction(name: string, kind: number): void {
   const lane = byId("reaction-lane");
-  const entry = h("div", { class: "lane-reaction" });
-  const glyph = icon(reactionIconName(kind));
-  glyph.classList.add(`reaction-${reactionClass(kind)}`);
-  entry.append(glyph, h("span", { class: "lane-name", text: name }));
+  const entry = h("div", { class: "lane-reaction lane-pill" });
+  entry.append(icon(reactionIconName(kind)), h("span", { class: "lane-name", text: name }));
   lane.append(entry);
   while (lane.children.length > REACTION_LANE_MAX) lane.firstElementChild?.remove();
   const timer = window.setTimeout(() => {
@@ -1484,6 +1739,9 @@ function clearReactionSurfaces(): void {
   for (const timer of reactionTimers) window.clearTimeout(timer);
   reactionTimers.clear();
   for (const badge of document.querySelectorAll(".tile-reaction")) badge.remove();
+  // The rising burst has its own removal timer: cancelling the timers above
+  // would otherwise leave a burst on the Stage into the next room.
+  for (const burst of document.querySelectorAll(".float-burst")) burst.remove();
   byId("reaction-lane").replaceChildren();
 }
 
@@ -1955,7 +2213,10 @@ function paintBreakoutHud(): void {
   help.hidden = snap.is_host;
   const wait = Math.ceil(Math.max(0, bHelpCooldownUntil - Date.now()) / 1000);
   help.disabled = wait > 0;
-  help.textContent = wait > 0 ? t("breakout.helpCooldown", { n: wait }) : t("breakout.askHelp");
+  // Icon-only: the cooldown is the label, and it lives in the attributes.
+  const helpLabel = wait > 0 ? t("breakout.helpCooldown", { n: wait }) : t("breakout.askHelp");
+  help.setAttribute("aria-label", helpLabel);
+  help.title = helpLabel;
   byId<HTMLButtonElement>("b-breakout-return").hidden = !snap.active;
 }
 
@@ -2637,10 +2898,44 @@ function setConn(state: "connecting" | "connected" | "reconnecting" | "closed"):
   const el = byId("conn");
   el.className = state === "connected" ? "badge ok" : state === "closed" ? "badge danger" : "badge warn";
   el.textContent = t(`conn.${state}`);
+  // The header dot reads the connection as a quality: green when the socket is
+  // live, amber while it is being (re)established, red once it is gone. The
+  // text keeps its own token colour from the badge class.
+  el.closest(".room-meta")?.setAttribute(
+    "data-quality",
+    state === "connected" ? "good" : state === "closed" ? "poor" : "fair",
+  );
 }
 
-function setRoomError(message: string): void {
-  setError("room-error", message);
+/**
+ * The room error toast: one message, a close button, and a 6 s auto-dismiss
+ * (paused while hovered, see initRoom). It floats, so it never takes a row
+ * from the stage; `null` hides it. `kind` is the toast's own severity - a
+ * non-fatal warning ("no camera, you can still hear others") is not the same
+ * red as a refused share.
+ */
+function scheduleRoomErrorDismiss(): void {
+  if (roomErrorTimer !== null) window.clearTimeout(roomErrorTimer);
+  roomErrorTimer = window.setTimeout(() => {
+    byId("room-error").hidden = true;
+    roomErrorTimer = null;
+  }, ROOM_ERROR_MS);
+}
+
+function setRoomError(message: string | null, kind: "danger" | "warn" = "danger"): void {
+  const el = byId("room-error");
+  if (roomErrorTimer !== null) window.clearTimeout(roomErrorTimer);
+  roomErrorTimer = null;
+  if (message === null) {
+    el.hidden = true;
+    setText("room-error-text", "");
+    return;
+  }
+  el.classList.toggle("toast-danger", kind === "danger");
+  el.classList.toggle("toast-warn", kind === "warn");
+  setText("room-error-text", message);
+  el.hidden = false;
+  scheduleRoomErrorDismiss();
 }
 
 /** The invite link for this room, with the passcode in the fragment. */
@@ -2728,10 +3023,12 @@ function leaveRoom(notice?: string): void {
   presenterId = null;
   sharePolicy = "all";
   sharing = false;
+  startingShare = false;
   stoppingShare = false;
   screenZoom = "fit";
   removeTarget = null;
   closeReactionPicker();
+  toggleQuickDevices(false);
   clearReactionSurfaces();
   resetWhiteboard();
   resetAnnotation();
@@ -2746,9 +3043,12 @@ function leaveRoom(notice?: string): void {
   localSpeaking = false;
   if (bannerTimer !== null) window.clearTimeout(bannerTimer);
   bannerTimer = null;
+  if (hudTimer !== null) window.clearTimeout(hudTimer);
+  hudTimer = null;
+  byId("tiles").classList.remove("hud-idle");
   clearBanner();
-  byId("tiles").replaceChildren();
-  setError("room-error", null);
+  clearTiles();
+  setRoomError(null);
   byId("lock-badge").hidden = true;
   byId("stage-empty").hidden = true;
   byId("stage-head").hidden = true;
@@ -3500,16 +3800,28 @@ function drawWbBoard(
   cssW: number,
   cssH: number,
   rect: wbcodec.ContentRect,
-  opts: { live: boolean; lasers: boolean },
+  opts: { live: boolean; lasers: boolean; paper?: boolean },
 ): void {
-  ctx.fillStyle = "#26262b";
-  ctx.fillRect(0, 0, cssW, cssH);
+  // The live canvas is a transparent sheet over the CSS dot grid
+  // (.wb-canvas-wrap::before): the letterbox is dimmed and the sheet rect is
+  // punched back out, so the paper's dots read through it. The PNG export has
+  // no CSS under it, so it asks for `paper` and gets an opaque white sheet.
+  ctx.clearRect(0, 0, cssW, cssH);
+  if (opts.paper) {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, cssW, cssH);
+  } else {
+    ctx.fillStyle = "rgba(9, 9, 11, 0.14)";
+    ctx.fillRect(0, 0, cssW, cssH);
+    ctx.save();
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    ctx.restore();
+  }
   ctx.save();
   ctx.beginPath();
   ctx.rect(rect.x, rect.y, rect.w, rect.h);
   ctx.clip();
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
   for (const obj of wbActiveObjects()) drawWbObject(ctx, rect, obj.data);
   if (opts.live) {
     // Remote in-flight strokes, each tagged with its author's name at the
@@ -4129,7 +4441,7 @@ function wbExportCanvas(): HTMLCanvasElement | null {
   off.height = 1080;
   const ctx = off.getContext("2d");
   if (!ctx) return null;
-  drawWbBoard(ctx, 1920, 1080, { x: 0, y: 0, w: 1920, h: 1080 }, { live: false, lasers: false });
+  drawWbBoard(ctx, 1920, 1080, { x: 0, y: 0, w: 1920, h: 1080 }, { live: false, lasers: false, paper: true });
   return off;
 }
 
@@ -4394,6 +4706,9 @@ let annObjects = new Map<string, wbcodec.CommittedObject>();
 let annLive = new Map<string, AnnLiveStroke>();
 let annLasers = new Map<string, AnnLaserTrail>();
 let annTags = new Map<string, { anchor: wbcodec.NormPoint; expiresAt: number }>();
+/// The last annotation author, kept after their cursor tag expires so the
+/// stage badge keeps naming the right person.
+let annLastAuthor: bigint | null = null;
 let annPending = new Map<string, number>();
 let annMySeq = 0;
 let annLocalZ = 0n;
@@ -4404,6 +4719,10 @@ let annErasing = false;
 let annTextAt: wbcodec.NormPoint | null = null;
 let annCanvas: HTMLCanvasElement | null = null;
 let annBar: HTMLElement | null = null;
+/// The bar's dragged spot, in the screen tile's padding-box space. Kept for the
+/// session: it survives tile rebuilds, language switches and new shares, and is
+/// deliberately not persisted to storage.
+let annBarPos: { x: number; y: number } | null = null;
 let annTextInput: HTMLInputElement | null = null;
 let annObserver: ResizeObserver | null = null;
 let annObservedTile: HTMLElement | null = null;
@@ -4466,7 +4785,11 @@ function maybeRequestAnnState(): void {
 
 function initAnnotation(): void {
   document.addEventListener("fullscreenchange", () => syncAnnLayer());
-  window.addEventListener("resize", () => sizeAnnCanvas());
+  window.addEventListener("resize", () => {
+    sizeAnnCanvas();
+    // The bar is clamped to the window: a resize can leave it outside.
+    if (annBar && !annBar.hidden) applyAnnBarPos(annBar);
+  });
 }
 
 /** Forget the layer: room entered or left, no object carries over. */
@@ -4476,6 +4799,7 @@ function resetAnnotation(): void {
   annLive = new Map();
   annLasers = new Map();
   annTags = new Map();
+  annLastAuthor = null;
   for (const timer of annPending.values()) window.clearTimeout(timer);
   annPending = new Map();
   annMySeq = 0;
@@ -4516,6 +4840,47 @@ function annTile(): HTMLElement | null {
 }
 
 /**
+ * Clamp the bar's spot so the bar stays inside the screen tile AND the window,
+ * in the tile's padding-box coordinates (what `left`/`top` mean here).
+ */
+function annClampBar(bar: HTMLElement, x: number, y: number): { x: number; y: number } {
+  const tile = bar.parentElement instanceof HTMLElement ? bar.parentElement : null;
+  const box = tile?.getBoundingClientRect();
+  // The padding box starts at the tile's border edge plus its border, and does
+  // not move when the tile scrolls (1:1 mode).
+  const originX = (box?.left ?? 0) + (tile?.clientLeft ?? 0);
+  const originY = (box?.top ?? 0) + (tile?.clientTop ?? 0);
+  const axis = (v: number, origin: number, tileSize: number, viewSize: number, size: number): number => {
+    // If the tile hangs off-screen, the window edge (not the tile edge) is the
+    // floor; the ceiling is whichever of the two is nearer.
+    const min = Math.max(0, -origin);
+    const max = Math.max(min, Math.min(tileSize, viewSize - origin) - size);
+    return Math.round(Math.max(min, Math.min(v, max)));
+  };
+  return {
+    x: axis(x, originX, tile?.clientWidth ?? window.innerWidth, window.innerWidth, bar.offsetWidth),
+    y: axis(y, originY, tile?.clientHeight ?? window.innerHeight, window.innerHeight, bar.offsetHeight),
+  };
+}
+
+/**
+ * Write the remembered spot onto the bar, if it has one.
+ *
+ * Deliberately not `annClampBar`: that clamp depends on the bar's current
+ * width, so a rebuild with different labels (a language switch) moved the
+ * bar by the width delta. The stored spot was already valid when it was
+ * recorded; here it is only kept from leaving the window, with a minimum of
+ * 24 px still visible, which does not depend on the bar's size.
+ */
+function applyAnnBarPos(bar: HTMLElement): void {
+  if (!annBarPos) return;
+  const x = Math.max(0, Math.min(annBarPos.x, window.innerWidth - 24));
+  const y = Math.max(0, Math.min(annBarPos.y, window.innerHeight - 24));
+  bar.style.left = `${x}px`;
+  bar.style.top = `${y}px`;
+}
+
+/**
  * Attach the layer to the screen tile (creating it once) and re-derive its
  * geometry. Called whenever the Stage repaints: a subscriber rebuild can
  * replace the tile under it, and the canvas has to follow.
@@ -4549,6 +4914,8 @@ function syncAnnLayer(): void {
   annCanvas.style.visibility = annLayerVisible ? "" : "hidden";
   if (!annBar) annBar = buildAnnBar();
   if (annBar.parentElement !== tile) tile.append(annBar);
+  // A rebuilt or re-parented bar starts at its last dragged spot.
+  applyAnnBarPos(annBar);
 
   const video = tile.querySelector("video");
   if (video !== annVideoEl) {
@@ -4608,6 +4975,8 @@ function sizeAnnCanvas(): void {
       cssW = Math.max(cssW, Math.ceil(rect.x + rect.w));
       cssH = Math.max(cssH, Math.ceil(rect.y + rect.h));
     } else {
+      // Contain is the only fit a share has (fullscreen included): the picture
+      // is letterboxed inside the video's box, never cropped.
       const fit = wbcodec.fitContain(videoBox.width, videoBox.height, aspect);
       rect = { x: vx + fit.x, y: vy + fit.y, w: fit.w, h: fit.h };
     }
@@ -4622,6 +4991,31 @@ function sizeAnnCanvas(): void {
   canvas.style.width = `${cssW}px`;
   canvas.style.height = `${cssH}px`;
   renderAnn();
+  // The pen normalises its ink to this same rect; tell it the picture moved.
+  document.dispatchEvent(new CustomEvent("or:stagerect"));
+}
+
+/**
+ * The shared video's rendered content rect in Stage CSS px, or null when
+ * nothing is shared.
+ *
+ * `annRect` is the annotation layer's picture rect, in the screen tile's
+ * padding-box space (content space, scrolled, in 1:1 mode). The pen canvas is
+ * the Stage's padding box, so this only shifts the origin - the video aspect,
+ * the contain letterboxing and the zoom mode stay `sizeAnnCanvas`'s answer.
+ */
+function penContentRect(stage: HTMLElement): { x: number; y: number; w: number; h: number } | null {
+  const tile = annCanvas?.parentElement;
+  if (!(tile instanceof HTMLElement)) return null;
+  if (!(annRect.w > 0) || !(annRect.h > 0)) return null;
+  const tileBox = tile.getBoundingClientRect();
+  const stageBox = stage.getBoundingClientRect();
+  return {
+    x: tileBox.left + tile.clientLeft - tile.scrollLeft - (stageBox.left + stage.clientLeft) + annRect.x,
+    y: tileBox.top + tile.clientTop - tile.scrollTop - (stageBox.top + stage.clientTop) + annRect.y,
+    w: annRect.w,
+    h: annRect.h,
+  };
 }
 
 /* -- rendering ---------------------------------------------------------------- */
@@ -4793,6 +5187,9 @@ function applyAnnMsg(msg: wbcodec.CanvasMsg): void {
         trail.points.splice(0, trail.points.length - wbcodec.LASER_TRAIL_POINTS);
       }
       annTags.set(key, { anchor: { x: msg.x, y: msg.y }, expiresAt: now + ANN_TAG_MS });
+      // Recorded at the source, not inferred from the map's key order: Map.set
+      // on an existing key does not move it, so A, B, A would still name B.
+      annLastAuthor = BigInt(key);
       ensureWbAnim();
       return;
     }
@@ -4834,6 +5231,7 @@ function applyAnnMsg(msg: wbcodec.CanvasMsg): void {
       annLive.delete(key);
       if (msg.zOrder > annLocalZ) annLocalZ = msg.zOrder;
       annTags.set(obj.author.toString(), { anchor: annAnchorOf(msg.data), expiresAt: now + ANN_TAG_MS });
+      annLastAuthor = obj.author;
       ensureWbAnim();
       return;
     }
@@ -4998,6 +5396,7 @@ function annSendLaser(x: number, y: number): void {
     trail.points.splice(0, trail.points.length - wbcodec.LASER_TRAIL_POINTS);
   }
   annTags.set(key, { anchor: { x, y }, expiresAt: at + ANN_TAG_MS });
+  annLastAuthor = BigInt(key);
   ensureWbAnim();
 }
 
@@ -5117,9 +5516,7 @@ function onAnnBarClick(event: MouseEvent): void {
   );
   if (!el) return;
   const action = el.dataset.annAction;
-  if (action === "allow") annSetAllow(!annState.allow);
-  else if (action === "clearViewers") annClearViewers();
-  else if (action === "undo") annUndo();
+  if (action === "undo") annUndo();
   else if (action === "redo") annRedo();
   else if (action === "clearMine") annClearMine();
   else if (el.dataset.wbTool) whiteboardSetTool(el.dataset.wbTool);
@@ -5140,6 +5537,59 @@ function onAnnBarClick(event: MouseEvent): void {
 
 function buildAnnBar(): HTMLElement {
   const bar = h("div", { class: "ann-bar", role: "toolbar", "aria-label": t("wb.tools") });
+
+  // The drag handle: pointer-dragged and arrow-key movable, clamped to the
+  // window; the spot lives in `annBarPos` for the session (no storage).
+  const grip = h("span", {
+    class: "ann-drag",
+    role: "group",
+    tabindex: "0",
+    "aria-label": t("pen.drag"),
+    title: t("pen.drag"),
+  });
+  grip.append(icon("grip", { size: 14 }));
+  let from: { px: number; py: number; x: number; y: number } | null = null;
+  const moveTo = (x: number, y: number): void => {
+    annBarPos = annClampBar(bar, x, y);
+    applyAnnBarPos(bar);
+  };
+  grip.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    grip.setPointerCapture(event.pointerId);
+    from = {
+      px: event.clientX,
+      py: event.clientY,
+      x: annBarPos?.x ?? bar.offsetLeft,
+      y: annBarPos?.y ?? bar.offsetTop,
+    };
+    bar.classList.add("dragging");
+  });
+  grip.addEventListener("pointermove", (event) => {
+    if (!from) return;
+    moveTo(from.x + event.clientX - from.px, from.y + event.clientY - from.py);
+  });
+  const endDrag = (): void => {
+    if (!from) return;
+    from = null;
+    bar.classList.remove("dragging");
+  };
+  grip.addEventListener("pointerup", endDrag);
+  grip.addEventListener("pointercancel", endDrag);
+  grip.addEventListener("keydown", (event) => {
+    const step = event.shiftKey ? 24 : 8;
+    const moves: Record<string, { x: number; y: number }> = {
+      ArrowLeft: { x: -step, y: 0 },
+      ArrowRight: { x: step, y: 0 },
+      ArrowUp: { x: 0, y: -step },
+      ArrowDown: { x: 0, y: step },
+    };
+    const move = moves[event.key];
+    if (!move) return;
+    event.preventDefault();
+    const base = annBarPos ?? { x: bar.offsetLeft, y: bar.offsetTop };
+    moveTo(base.x + move.x, base.y + move.y);
+  });
 
   const viewer = h("div", { class: "ann-viewer" });
   const tools = h("div", { class: "ann-group" });
@@ -5207,24 +5657,7 @@ function buildAnnBar(): HTMLElement {
   // No draw rights: a quiet pill instead of a dead toolbar.
   const viewOnly = h("span", { class: "ann-viewonly", text: t("wb.viewOnly") });
 
-  const presenter = h("div", { class: "ann-presenter" });
-  presenter.append(
-    h("button", {
-      type: "button",
-      class: "btn btn-secondary",
-      dataset: { annAction: "allow" },
-      "aria-pressed": "false",
-      text: t("wb.allowDraw"),
-    }),
-    h("button", {
-      type: "button",
-      class: "btn btn-secondary",
-      dataset: { annAction: "clearViewers" },
-      text: t("wb.clearViewers"),
-    }),
-  );
-
-  bar.append(viewer, viewOnly, presenter);
+  bar.append(grip, viewer, viewOnly);
   bar.addEventListener("click", onAnnBarClick);
   return bar;
 }
@@ -5238,18 +5671,25 @@ function rebuildAnnBar(): void {
 
 /** Repaint the layer's controls from the state (also on language change). */
 function paintAnnChrome(): void {
+  // The author badge names whoever last touched the layer, and keeps their
+  // name after the little cursor tag expires; with no annotation yet there is
+  // nobody to name, so it stays hidden rather than guessing. `annLastAuthor`
+  // is recorded where tags are set, so re-drawing by an earlier author wins.
+  const authorBadge = byId("ann-author");
+  authorBadge.hidden = !annState.active || annLastAuthor === null;
+  if (!authorBadge.hidden && annLastAuthor !== null) {
+    authorBadge.textContent = wbAuthorName(annLastAuthor);
+  }
   const bar = annBar;
   if (!bar) return;
-  bar.hidden = !annState.active;
   const presenter = annIsPresenter();
+  bar.hidden = !annState.active;
+  // The bar's size changes with what it shows: re-clamp once it is visible.
+  if (!bar.hidden) applyAnnBarPos(bar);
   const viewer = bar.querySelector<HTMLElement>(".ann-viewer");
   const viewOnly = bar.querySelector<HTMLElement>(".ann-viewonly");
-  const presenterBox = bar.querySelector<HTMLElement>(".ann-presenter");
   if (viewer) viewer.hidden = presenter || !annState.allow;
   if (viewOnly) viewOnly.hidden = presenter || annState.allow;
-  if (presenterBox) presenterBox.hidden = !presenter;
-  const allow = bar.querySelector<HTMLButtonElement>('[data-ann-action="allow"]');
-  if (allow) allow.setAttribute("aria-pressed", String(annState.allow));
   const undo = bar.querySelector<HTMLButtonElement>('[data-ann-action="undo"]');
   const redo = bar.querySelector<HTMLButtonElement>('[data-ann-action="redo"]');
   if (undo) undo.disabled = annUndoStack.length === 0;

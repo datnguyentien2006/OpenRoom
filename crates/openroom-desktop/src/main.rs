@@ -56,6 +56,7 @@ mod logging;
 mod media;
 mod net;
 mod net_quality;
+mod pen;
 mod probe;
 mod procstat;
 mod reconnect;
@@ -64,16 +65,24 @@ mod screen_overlay_win;
 mod screens;
 mod settings;
 mod signal;
+mod stage_backdrop;
 mod stream_once;
 mod style;
 mod theme;
 mod tile;
 mod timer;
+mod ui;
 #[cfg(test)]
 mod uitest;
 mod video;
 mod whiteboard;
 mod win_timer;
+
+/// The product's typeface, embedded at build time (the OFL license sits
+/// beside the files in `assets/fonts`).
+const INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-Bold.ttf");
 
 use std::time::Instant;
 
@@ -182,7 +191,22 @@ fn main() -> iced::Result {
         .title(|state: &App| state.title())
         .theme(|state: &App| state.theme())
         .subscription(app::subscription)
-        .window_size((980.0, 640.0))
+        // Inter, the product's typeface, embedded rather than assumed: the
+        // web client ships the same face, and a host without it installed
+        // still renders the design's typography.
+        .font(INTER_REGULAR)
+        .font(INTER_SEMIBOLD)
+        .font(INTER_BOLD)
+        .default_font(iced::Font::with_name("Inter"))
+        // A lobby-sized window: the welcome cards and their Create & Share /
+        // Join buttons fit at 100% without stretching, and the minimum keeps
+        // them reachable (the welcome body also scrolls) on a small panel or
+        // at 150% DPI.
+        .window(iced::window::Settings {
+            size: iced::Size::new(1180.0, 820.0),
+            min_size: Some(iced::Size::new(760.0, 520.0)),
+            ..iced::window::Settings::default()
+        })
         .centered()
         // MSAAx4 is off by default (the live A/B/C proof at 789f327 showed
         // smooth playback and fullscreen with it both on and off); only an

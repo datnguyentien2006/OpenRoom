@@ -1,0 +1,235 @@
+/* The always-on pen: the floating dock, the local ink canvas and the inline
+ * text field. Styled after the reference prototype's pen dock
+ * (`.ui-out/ui-web-desktop/web-ui-redesign.html`), on the redesign's material
+ * tokens from base.css. */
+
+/* The ink canvas and the dock anchor to the Stage. */
+.stage {
+  position: relative;
+}
+
+/* The Stage's own controls stay above the ink layer, so arming the pen never
+ * makes the fit/fullscreen buttons unclickable. The head's own box (a floating
+ * pill in the Stage layout) is drawn in screens.css; only its stacking is
+ * restated here because the ink layers are this file's.
+ */
+.stage-head {
+  z-index: 6;
+}
+
+.pen-dock {
+  position: absolute;
+  left: 14px;
+  top: 96px;
+  z-index: 12;
+  width: 88px;
+  padding: 8px;
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: 26px;
+  border: 1px solid var(--border-strong);
+  background: var(--glass);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), inset 0 1px 0 var(--rim);
+  touch-action: none;
+  user-select: none;
+}
+
+body[data-view="view-room"] .pen-dock.pen-open {
+  display: flex;
+}
+
+.pen-dock.fold {
+  width: auto;
+}
+
+.pen-dock.fold .pd-body {
+  display: none;
+}
+
+.pen-dock.fold .pd-fold svg {
+  transform: rotate(180deg);
+}
+
+.pd-grip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 26px;
+  padding-left: 4px;
+  color: var(--text);
+  cursor: grab;
+}
+
+.pd-grip.dragging {
+  cursor: grabbing;
+}
+
+.pd-grip:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+  border-radius: 999px;
+}
+
+.pd-fold {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* 24x24: the WCAG 2.2 target-size floor. */
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.pd-fold:hover {
+  background: var(--surface-2);
+}
+
+.pd-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pd-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 32px);
+  gap: 6px;
+  justify-content: center;
+}
+
+.pd-grid.sw {
+  align-items: center;
+  justify-items: center;
+}
+
+.pd-row {
+  display: flex;
+  justify-content: center;
+  gap: 2px;
+}
+
+.pd-btn,
+.pd-size,
+.pd-swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--chrome);
+  color: var(--text);
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 -1px 0 rgba(0, 0, 0, 0.14), 0 2px 7px rgba(0, 0, 0, 0.16);
+}
+
+/* The tool grid is 2 x 32 px; the size row fits three 22 px dots in the 72 px
+   content width. */
+.pd-btn {
+  width: 32px;
+  height: 32px;
+}
+
+.pd-size {
+  /* 24x24: the WCAG 2.2 target-size floor. */
+  width: 24px;
+  height: 24px;
+}
+
+.pd-btn:hover,
+.pd-size:hover,
+.pd-swatch:hover {
+  background: var(--chrome-hi);
+}
+
+.pd-btn[aria-pressed="true"],
+.pd-size[aria-pressed="true"] {
+  background: var(--red-bright);
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: var(--red-bright-glow);
+}
+
+.pd-btn[aria-pressed="true"]:hover,
+.pd-size[aria-pressed="true"]:hover {
+  background: var(--red-bright-hover);
+}
+
+.pd-swatch {
+  width: 26px;
+  height: 24px;
+}
+
+.pd-swatch i {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.pd-swatch[aria-pressed="true"] {
+  outline: 2px solid var(--red);
+  outline-offset: 1px;
+}
+
+.pd-size i {
+  display: block;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* The ink layer: click-through until a tool arms it. z-index 1 keeps it under
+ * the annotation canvas (2) and the annotation toolbar (3), which live inside
+ * the shared-screen tile: an armed pen must never make them unclickable. */
+.pen-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  pointer-events: none;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+/* A click that dismisses the quick device popover is not also an ink dot. */
+.stage:has(#p-quick:not([hidden])) .pen-canvas {
+  pointer-events: none;
+}
+
+.pen-canvas.armed {
+  pointer-events: auto;
+}
+
+/* While the whiteboard owns the Stage its own canvas takes the input. */
+.stage.wb-open .pen-canvas {
+  display: none;
+}
+
+.pen-text-host {
+  position: absolute;
+  inset: 0;
+  z-index: 13;
+  pointer-events: none;
+}
+
+.pen-text {
+  position: absolute;
+  min-width: 220px;
+  padding: 4px 8px;
+  border: 0;
+  border-bottom: 1.5px dashed var(--red);
+  background: transparent;
+  color: var(--text);
+  font: 600 18px "Inter", system-ui, sans-serif;
+  outline: none;
+  pointer-events: auto;
+}

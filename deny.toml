@@ -36,6 +36,12 @@ ignore = [
   # parser would have is not present here.
   # Retires when cosmic-text/fontdb move to a maintained parser.
   { id = "RUSTSEC-2026-0192", reason = "unmaintained, no CVE; parses only the fonts we embed, no untrusted input" },
+  # `rustybuzz` (via resvg -> usvg -> iced's `svg` feature). The maintainer has
+  # declared it unmaintained; no CVE is recorded. It shapes the text inside SVG
+  # icons we embed ourselves, never remote content, and the suggested successor
+  # (harfrust) is not what iced's renderer uses.
+  # Retires when iced's svg stack moves off rustybuzz.
+  { id = "RUSTSEC-2026-0206", reason = "unmaintained, no CVE; shapes only embedded SVG icons, no untrusted input" },
 ]
 
 [bans]

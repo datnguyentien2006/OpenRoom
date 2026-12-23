@@ -16,9 +16,10 @@
 //! a share never hides the people.
 
 use iced::widget::{
-    Stack, button, canvas, checkbox, column, container, row, scrollable, shader, text, text_input,
+    MouseArea, Stack, button, canvas, checkbox, column, container, row, scrollable, shader, text,
+    text_input, tooltip,
 };
-use iced::{Alignment, Element, Length, Task};
+use iced::{Alignment, Element, Length, Task, mouse};
 
 use openroom_client_core::breakout::transition::{
     TimerTone, countdown_tone, format_mmss, toast_alive,
@@ -37,20 +38,21 @@ use openroom_proto::datachannel::{ReactionKind, sender_id_for_participant};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::app::{App, Message};
+use crate::app::{App, CopyKind, Message};
 use crate::breakout_ui::BreakoutMsg;
 use crate::i18n::{self, K, Lang};
 use crate::net;
 use crate::net_quality::{NetQuality, metrics_suffix};
+use crate::pen::{DOCK_W, GripProgram, PenColor, PenMsg, PenProgram, PenSize, PenState, PenTool};
 use crate::screens::Meeting;
 use crate::screens::PanelTab;
 use crate::screens::STAGE_FIT;
 use crate::screens::frame;
-use crate::screens::notice;
 use crate::screens::presenter_label;
 use crate::style;
 use crate::theme::{Tokens, color, size};
 use crate::tile::{self, Fit, GalleryTile, Tile};
+use crate::ui::icons::{Icon, svg_icon};
 use crate::whiteboard::{AnnMsg, AnnotationProgram, WbMsg, WbTool};
 
 /// Columns in the grid. 25 tiles is 5×5, so the shape is square and every tile
@@ -60,7 +62,7 @@ const COLUMNS: usize = 5;
 
 /// The camera strip's height under a shared screen, in logical pixels. Fixed so
 /// the Stage takes every pixel the strip does not, whatever the room's size.
-const THUMB_H: f32 = 112.0;
+pub(crate) const THUMB_H: f32 = 112.0;
 
 /// One thumbnail's width: 16:9 at [`THUMB_H`], the shape a camera is captured
 /// in. The strip scrolls horizontally when the room holds more people than fit,
@@ -76,9 +78,9 @@ pub(crate) const MAX_THUMBS: usize = 12;
 /// One press of a pan control, in source pixels.
 const PAN_STEP: f32 = 120.0;
 
-/// The Stage bar's height. Fixed, and applied to the bar itself, because the
-/// bar's own space is what the pan controls are gated on: the picture's box is
-/// the Stage minus this row and the strip, and both are exact.
+/// The Stage bar's height. Fixed, and applied to the bar itself: the bar is the
+/// floating pill over the picture (windowed and fullscreen), and its fixed
+/// height keeps it one predictable row whatever the controls it carries.
 const BAR_H: f32 = 28.0;
 
 /// The scale factor the view assumes when it decides whether a 1:1 picture is
@@ -113,6 +115,313 @@ const CARD_INSET: f32 = 6.0;
 /// columns, and this keeps those two cards a normal size rather than filling the
 /// window.
 const MAX_CELL_W: f32 = 640.0;
+
+// -- control chrome ---------------------------------------------------------
+//
+// The redesign draws controls as glyphs, with the words in a floating tooltip
+// (the prototype's `.ibtn` + `[data-tip]`). These helpers are that pattern:
+// one tinted SVG, wrapped in `iced::widget::tooltip` with the same i18n label
+// the control used to print. Every call site keeps its `widget::Id` and its
+// `on_press` message, so a test that used to find the button by its text finds
+// it by id instead.
+
+/// One glyph, tinted and optionally turned. The embedded line icons are
+/// symbolic (`currentColor`), so the tint is the ink the button's state
+/// resolves; `turn` is radians, clockwise on screen (a chevron points up at
+/// 0, right at +90°, down at 180°, left at -90°).
+fn control_icon(
+    icon: Icon,
+    ink: iced::Color,
+    size: f32,
+    turn: f32,
+) -> iced::widget::svg::Svg<'static> {
+    svg_icon(icon, size)
+        .rotation(turn)
+        .style(move |_, _| iced::widget::svg::Style { color: Some(ink) })
+}
+
+/// A control with its label as a floating tooltip. The label is the same
+/// catalogue sentence the control used to show, so nothing new needs a
+/// translation. The tooltip is the inverted pill (`style::tooltip`), since
+/// iced's default tooltip has no background at all.
+fn tip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: &str,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(content, text(label.to_string()).size(11), position)
+        .gap(6.0)
+        .style(style::tooltip)
+        .into()
+}
+
+/// An icon-only button: the glyph on a `face` style, the label in a tooltip.
+/// `press` is `None` for a disabled control, matching the text buttons it
+/// replaces (iced reports `Disabled` to the style, so a dead control still
+/// reads as dead rather than as a hoverable one that does nothing).
+fn glyph_button<'a>(
+    icon: Icon,
+    ink: iced::Color,
+    size: f32,
+    label: &str,
+    press: Option<Message>,
+    position: tooltip::Position,
+    // `'static`: the button's own content is static (an embedded SVG), so iced
+    // fixes the widget's lifetime there and the style closure must outlive it.
+    // Every caller captures only `Copy` data (tokens, a bool), so this costs
+    // nothing.
+    face: impl Fn(button::Status) -> button::Style + 'static,
+) -> Element<'a, Message> {
+    let mut control = button(control_icon(icon, ink, size, 0.0))
+        .padding([size::S1, size::S2])
+        .style(move |_, status| face(status));
+    if let Some(message) = press {
+        control = control.on_press(message);
+    }
+    tip(control, label, position)
+}
+
+/// The split mic/camera pill's geometry, from the prototype's `.split-ctl`: a
+/// 30 px main toggle, a one-pixel hairline, a 16 px caret, and 2 px of padding.
+const SPLIT_MAIN: f32 = 30.0;
+const SPLIT_CARET: f32 = 16.0;
+const SPLIT_PAD: f32 = 2.0;
+const SPLIT_W: f32 = SPLIT_PAD * 2.0 + SPLIT_MAIN + 1.0 + SPLIT_CARET;
+const SPLIT_H: f32 = SPLIT_MAIN + SPLIT_PAD * 2.0;
+
+/// The dashed red edge of an "off" split pill.
+///
+/// iced's `Border` has no dash pattern, so the stroke is a canvas program.
+/// It is drawn between the pill's chrome face and its buttons: `Stack`
+/// hit-tests topmost first, and this program ignores input, so every press
+/// still lands on the button it is aimed at.
+struct DashedPill {
+    ink: iced::Color,
+}
+
+impl<Message> canvas::Program<Message> for DashedPill {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        // Half the stroke inside the bounds, so the edge is not clipped.
+        let inset = 0.75;
+        let width = (bounds.width - inset * 2.0).max(1.0);
+        let height = (bounds.height - inset * 2.0).max(1.0);
+        let path = canvas::Path::rounded_rectangle(
+            iced::Point::new(inset, inset),
+            iced::Size::new(width, height),
+            iced::border::Radius::from(height / 2.0),
+        );
+        frame.stroke(
+            &path,
+            canvas::Stroke {
+                width: 1.5,
+                line_dash: canvas::LineDash {
+                    segments: &[4.0, 3.0],
+                    offset: 0,
+                },
+                ..canvas::Stroke::default().with_color(self.ink)
+            },
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The unified device pill: the main toggle, a hairline, and the caret that
+/// opens the device picker (`Message::ToggleDevices`, the same message the
+/// header's device control sends). Off draws chrome with the dashed red edge
+/// and the red-highlight glyph; on keeps the plain metal face.
+fn split_control<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    icon: Icon,
+    off: bool,
+    main_label: K,
+    main_press: Option<Message>,
+) -> Element<'a, Message> {
+    let ink = if off {
+        color(tokens.red_hi)
+    } else {
+        color(tokens.text)
+    };
+    let mut main = button(control_icon(icon, ink, 18.0, 0.0))
+        .width(Length::Fixed(SPLIT_MAIN))
+        .height(Length::Fixed(SPLIT_MAIN))
+        .padding(0.0)
+        .style(move |_, status| style::split_main(tokens, status, off));
+    if let Some(message) = main_press {
+        main = main.on_press(message);
+    }
+    let caret = button(control_icon(
+        Icon::Chevron,
+        color(tokens.text_muted),
+        12.0,
+        0.0,
+    ))
+    .width(Length::Fixed(SPLIT_CARET))
+    .height(Length::Fixed(SPLIT_MAIN))
+    .padding(0.0)
+    .on_press(Message::ToggleDevices)
+    .style(move |_, status| style::split_caret(tokens, status));
+    let hairline = container(
+        iced::widget::Space::new()
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(18.0)),
+    )
+    .style(move |_| style::split_hairline(tokens));
+    let face = row![
+        tip(main, i18n::t(lang, main_label), tooltip::Position::Top),
+        hairline,
+        tip(
+            caret,
+            i18n::t(lang, K::RoomDevicesButton),
+            tooltip::Position::Top,
+        ),
+    ]
+    .align_y(Alignment::Center);
+    // Layered: the pill's chrome face, then the dashed edge (only when off),
+    // then the buttons. The edge is drawn *under* the buttons, and a canvas
+    // captures no pointer input, so every press lands on the button it aims at.
+    let base = container(iced::widget::Space::new())
+        .width(Length::Fixed(SPLIT_W))
+        .height(Length::Fixed(SPLIT_H))
+        .style(move |_| style::split_pill(tokens, off));
+    let buttons = container(face)
+        .width(Length::Fixed(SPLIT_W))
+        .height(Length::Fixed(SPLIT_H))
+        .padding(SPLIT_PAD);
+    let mut stack = Stack::new().push(base);
+    if off {
+        stack = stack.push(
+            canvas::Canvas::new(DashedPill {
+                ink: iced::Color {
+                    a: 0.65,
+                    ..color(tokens.red)
+                },
+            })
+            .width(Length::Fixed(SPLIT_W))
+            .height(Length::Fixed(SPLIT_H)),
+        );
+    }
+    stack.push(buttons).into()
+}
+
+/// One dock toggle, icon-only: the glyph on the dock's own button material,
+/// with the label in a tooltip above it (the dock sits at the window's foot).
+fn dock_toggle<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    icon: Icon,
+    label: K,
+    press: Option<Message>,
+    on: bool,
+) -> Element<'a, Message> {
+    // The ink follows the face the style will paint: white on the lacquer,
+    // the text ink on chrome, muted when the control is disabled.
+    let ink = if press.is_none() {
+        color(tokens.text_muted)
+    } else if on {
+        color(tokens.text)
+    } else {
+        iced::Color::WHITE
+    };
+    let mut control = button(control_icon(icon, ink, 18.0, 0.0))
+        .padding(size::S2)
+        .style(move |_, status| style::dock_button(tokens, status, on));
+    if let Some(message) = press {
+        control = control.on_press(message);
+    }
+    tip(control, i18n::t(lang, label), tooltip::Position::Top)
+}
+
+/// The Leave control: the one red button that keeps the deep reflective
+/// lacquer. Every other red control in the app is the bright signal red.
+fn dock_leave_toggle<'a>(tokens: Tokens, lang: Lang, press: Message) -> Element<'a, Message> {
+    tip(
+        button(control_icon(Icon::Leave, iced::Color::WHITE, 18.0, 0.0))
+            .padding(size::S2)
+            .on_press(press)
+            .style(move |_, status| style::dock_leave(tokens, status)),
+        i18n::t(lang, K::RoomLeave),
+        tooltip::Position::Top,
+    )
+}
+
+/// An icon with a count badge pinned to its top-right corner (the prototype's
+/// `.badge-num` on an icon-only control). Zero draws the bare glyph. The outer
+/// container only places the badge; the inner one is the badge itself, so the
+/// red pill is numeral-sized rather than covering the glyph.
+fn badged_icon(
+    tokens: Tokens,
+    icon: Icon,
+    ink: iced::Color,
+    size: f32,
+    count: usize,
+) -> Element<'static, Message> {
+    let glyph = control_icon(icon, ink, size, 0.0);
+    if count == 0 {
+        return glyph.into();
+    }
+    Stack::new()
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .push(glyph)
+        .push(
+            container(
+                container(text(count.to_string()).size(9).color(iced::Color::WHITE))
+                    .padding([0.0, 3.0])
+                    .style(move |_| style::count_badge(tokens)),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Top),
+        )
+        .into()
+}
+
+/// An icon with a small red dot pinned to its top-right corner (the
+/// prototype's `.badge-dot`), for unread chat. `show` false draws the bare
+/// glyph.
+fn dotted_icon(
+    tokens: Tokens,
+    icon: Icon,
+    ink: iced::Color,
+    size: f32,
+    show: bool,
+) -> Element<'static, Message> {
+    let glyph = control_icon(icon, ink, size, 0.0);
+    if !show {
+        return glyph.into();
+    }
+    Stack::new()
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .push(glyph)
+        .push(
+            container(
+                container(
+                    iced::widget::Space::new()
+                        .width(Length::Fixed(6.0))
+                        .height(Length::Fixed(6.0)),
+                )
+                .style(move |_| style::pulse_dot(tokens)),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Top),
+        )
+        .into()
+}
 
 /// What the Stage is showing. Pure, so the view's three arms are testable
 /// without a session, a decoder or a GPU.
@@ -176,6 +485,14 @@ pub enum StageMsg {
     ResetPan,
     /// Ask the window for fullscreen (`true`) or windowed (`false`).
     SetFullscreen(bool),
+    /// A pointer move over the fullscreen Stage resets the HUD's idle clock.
+    HudPoke,
+    /// A drag on the bar's grip started at this pointer position, in window
+    /// coordinates. The app remembers the bar's origin and follows the
+    /// pointer globally, so leaving the grip band does not end the drag.
+    AnnBarDragStart(iced::Point),
+    /// The drag ended (release, focus loss or cancel): forget it.
+    AnnBarDragEnd,
 }
 
 /// Apply a Stage action. A meeting with no live session — the synthetic budget
@@ -194,6 +511,10 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
         // that drops the session can still give the window back
         // (`app::restore_windowed`).
         app.window_fullscreen = on;
+        // Entering fullscreen shows the HUD and starts its idle countdown.
+        if on {
+            app.stage_hud.poke();
+        }
         // Entering fullscreen refits the Stage; leaving it does not, so a 1:1
         // the user chose inside fullscreen survives the way back.
         let entering = if on {
@@ -220,6 +541,32 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
             .and_then(move |id| iced::window::set_mode::<Message>(id, mode));
     }
 
+    // The annotation bar's drag is a placement, not a media control: it is
+    // handled even when no live session is up (the bar's layer is only drawn
+    // over a share, but a release that lands as the share ends must not be
+    // lost), and it never touches the Stage's fit. It is app state, not canvas
+    // state: the press anchors it in window space and the global pointer
+    // subscription moves it, so a pointer that leaves the grip band (or the
+    // Stage) keeps dragging. The release only drops it; the last position is
+    // already stored.
+    if let StageMsg::AnnBarDragStart(anchor) = msg {
+        let origin = ann_bar_place_for(ann_bar_stage_size());
+        app.ann_drag = Some(crate::pen::DragState { anchor, origin });
+        return Task::none();
+    }
+    if let StageMsg::AnnBarDragEnd = msg {
+        ann_bar_drag_end(&mut app.ann_drag);
+        return Task::none();
+    }
+
+    // A pointer move over the fullscreen HUD is a placement, not a media
+    // control: it must land even while a breakout drain has no live session
+    // (the window is still fullscreen and the HUD is still the only way back).
+    if let StageMsg::HudPoke = msg {
+        app.stage_hud.poke();
+        return Task::none();
+    }
+
     let Some(live) = app
         .meeting
         .as_mut()
@@ -232,7 +579,10 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
         StageMsg::Pan(dx, dy) => live.pan_by(dx, dy),
         StageMsg::ResetPan => live.pan = [0.0, 0.0],
         // Handled above.
-        StageMsg::SetFullscreen(_) => {}
+        StageMsg::SetFullscreen(_)
+        | StageMsg::AnnBarDragStart(_)
+        | StageMsg::AnnBarDragEnd
+        | StageMsg::HudPoke => {}
     }
     Task::none()
 }
@@ -326,12 +676,15 @@ fn host_strip<'a>(
             K::RoomLockRoom
         };
         bar = bar.push(
-            container(
-                button(text(i18n::t(lang, lock_key)).size(11))
-                    .padding([size::S1, size::S3])
-                    .on_press(Message::Moderate(net::ModAction::Lock(!locked)))
-                    .style(move |_, status| style::segment(tokens, status, locked)),
-            )
+            container(glyph_button(
+                Icon::Lock,
+                color(tokens.text),
+                14.0,
+                i18n::t(lang, lock_key),
+                Some(Message::Moderate(net::ModAction::Lock(!locked))),
+                tooltip::Position::Bottom,
+                move |status| style::segment(tokens, status, locked),
+            ))
             .id(host_lock_id()),
         );
         let host_only = meeting
@@ -344,12 +697,15 @@ fn host_strip<'a>(
             (K::RoomSharePolicyHostOnly, SharePolicy::HostOnly)
         };
         bar = bar.push(
-            container(
-                button(text(i18n::t(lang, policy_key)).size(11))
-                    .padding([size::S1, size::S3])
-                    .on_press(Message::Moderate(net::ModAction::SharePolicy(next)))
-                    .style(move |_, status| style::segment(tokens, status, host_only)),
-            )
+            container(glyph_button(
+                Icon::Share,
+                color(tokens.text),
+                14.0,
+                i18n::t(lang, policy_key),
+                Some(Message::Moderate(net::ModAction::SharePolicy(next))),
+                tooltip::Position::Bottom,
+                move |status| style::segment(tokens, status, host_only),
+            ))
             .id(host_share_policy_id()),
         );
         if let Some(presenter) = meeting
@@ -375,16 +731,15 @@ fn host_strip<'a>(
                     .filter(|name| !name.trim().is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| presenter.clone());
-                let stop = button(
-                    text(i18n::fill(
-                        i18n::t(lang, K::RoomStopPresenter),
-                        &[("name", name)],
-                    ))
-                    .size(11),
-                )
-                .padding([size::S1, size::S3])
-                .on_press(Message::Moderate(net::ModAction::StopShare(presenter)))
-                .style(move |_, status| style::dock_button(tokens, status, true));
+                let stop = glyph_button(
+                    Icon::Close,
+                    iced::Color::WHITE,
+                    14.0,
+                    &i18n::fill(i18n::t(lang, K::RoomStopPresenter), &[("name", name)]),
+                    Some(Message::Moderate(net::ModAction::StopShare(presenter))),
+                    tooltip::Position::Bottom,
+                    move |status| style::dock_button(tokens, status, false),
+                );
                 bar = bar.push(container(stop).id(host_stop_presenter_id()));
             }
         }
@@ -493,6 +848,49 @@ fn overlay_layer<'a>(
     }
 }
 
+/// The whiteboard's dot matrix: the prototype's 22x22 `--wb-dot` grid on the
+/// board's paper. A texture only — it paints dots and takes no pointer input,
+/// so every press still lands on the canvas under it.
+struct DotGrid {
+    ink: iced::Color,
+}
+
+impl<Message> canvas::Program<Message> for DotGrid {
+    // The matrix is static, so it is drawn once per sheet size and reused:
+    // rebuilding nine hundred circles every frame would be pure waste.
+    type State = canvas::Cache;
+
+    fn draw(
+        &self,
+        state: &canvas::Cache,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        // The grid pitch and the dot radius, from the prototype's
+        // `background-size: 22px 22px` with a 2.2 px dot.
+        const STEP: f32 = 22.0;
+        const RADIUS: f32 = 1.1;
+        vec![state.draw(renderer, bounds.size(), |frame| {
+            // One path for every dot: a few hundred circles filled in one call
+            // rather than one draw each.
+            let dots = canvas::Path::new(|builder| {
+                let mut y = STEP / 2.0;
+                while y < bounds.height {
+                    let mut x = STEP / 2.0;
+                    while x < bounds.width {
+                        builder.circle(iced::Point::new(x, y), RADIUS);
+                        x += STEP;
+                    }
+                    y += STEP;
+                }
+            });
+            frame.fill(&dots, self.ink);
+        })]
+    }
+}
+
 /// The whiteboard sheet, centred in the main stage over whatever is behind
 /// it (camera grid, or a peer's Stage a host opened the board over): the
 /// 16:9 canvas with its floating toolbar and inline text field, the compact
@@ -506,6 +904,17 @@ fn whiteboard_sheet<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a,
         .width(Length::Fill)
         .height(Length::Fill)
         .push(canvas_widget);
+    // The dot matrix over the board's paper. It is drawn above the canvas
+    // because the board paints its own white sheet (whiteboard.rs) and would
+    // hide a layer beneath it; the dots are a texture that takes no input, so
+    // every press still lands on the canvas under it.
+    stack = stack.push(
+        canvas::Canvas::new(DotGrid {
+            ink: iced::Color::from_rgba8(9, 9, 11, 0.12),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill),
+    );
     // The inline text field, offset to the click that opened it: this layer
     // measures the sheet (Responsive), fits the same 16:9 ContentRect the
     // canvas maps through, and pads the field to the normalised point. A
@@ -602,95 +1011,46 @@ fn whiteboard_sheet<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a,
 fn whiteboard_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     let wb = &app.wb;
     let mut bar = row![].spacing(size::S1).align_y(Alignment::Center);
-    for tool in WbTool::ALL {
-        let pressed = wb.tool == tool;
-        bar = bar.push(
-            container(
-                button(text(i18n::t(lang, tool.label_key())).size(11))
-                    .padding([size::S1, size::S2])
-                    .on_press(Message::Whiteboard(WbMsg::Tool(tool)))
-                    .style(move |_, status| style::segment(tokens, status, pressed)),
-            )
-            .id(whiteboard_tool_id(tool)),
-        );
-    }
-    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
-    for (index, rgba) in crate::whiteboard::WB_COLORS.iter().enumerate() {
-        let selected = wb.color_rgba == *rgba;
-        bar = bar.push(
-            container(
-                button(
-                    text("\u{25CF}")
-                        .size(16)
-                        .color(crate::whiteboard::color_from_rgba(*rgba)),
-                )
-                .padding([0, size::S1 as u16])
-                .on_press(Message::Whiteboard(WbMsg::Color(*rgba)))
-                .style(move |_, status| style::segment(tokens, status, selected)),
-            )
-            .id(whiteboard_color_id(index)),
-        );
-    }
-    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
-    for (index, bp) in crate::whiteboard::WIDTH_PRESETS_BP.iter().enumerate() {
-        let key = [K::WbThin, K::WbMedium, K::WbThick][index];
-        let pressed = wb.width_bp == *bp;
-        bar = bar.push(
-            button(text(i18n::t(lang, key)).size(11))
-                .padding([size::S1, size::S2])
-                .on_press(Message::Whiteboard(WbMsg::Width(*bp)))
-                .style(move |_, status| style::segment(tokens, status, pressed)),
-        );
-    }
-    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
-    for (label_key, msg, name) in [
-        (K::WbUndo, WbMsg::Undo, "undo"),
-        (K::WbRedo, WbMsg::Redo, "redo"),
-        (K::WbClearMine, WbMsg::ClearMine, "clear-mine"),
-        (K::WbClearPage, WbMsg::ClearPage, "clear-page"),
-        (K::WbExportPng, WbMsg::ExportPng, "export"),
-    ] {
-        bar = bar.push(
-            container(
-                button(text(i18n::t(lang, label_key)).size(11))
-                    .padding([size::S1, size::S2])
-                    .on_press(Message::Whiteboard(msg))
-                    .style(move |_, status| style::outlined(tokens, status)),
-            )
-            .id(whiteboard_id(name)),
-        );
-    }
-    bar = bar.push(
-        button(text(i18n::t(lang, K::GalleryPrev)).size(11))
-            .padding([size::S1, size::S2])
-            .on_press(Message::Whiteboard(WbMsg::PrevPage))
-            .style(move |_, status| style::outlined(tokens, status)),
-    );
-    bar = bar.push(text(format!("{} / {}", wb.active_page + 1, wb.page_count)).size(11));
-    bar = bar.push(
-        button(text(i18n::t(lang, K::GalleryNext)).size(11))
-            .padding([size::S1, size::S2])
-            .on_press(Message::Whiteboard(WbMsg::NextPage))
-            .style(move |_, status| style::outlined(tokens, status)),
-    );
+    // The sheet's toolbar is the three board-level actions only: lock, export,
+    // close. Tools, colours and widths now live in the always-on pen dock, and
+    // pages in the filmstrip under the canvas.
     if crate::whiteboard::is_privileged(app) {
+        // A toggle, not a checkbox: the lock glyph is filled while drawing is
+        // closed. The message is the checkbox's own - `SetAllowDraw` with the
+        // *new* permission - so a press flips it exactly as the tick did.
+        let locked = !wb.allow_draw;
         bar = bar.push(
-            container(
-                checkbox(wb.allow_draw)
-                    .label(i18n::t(lang, K::WbAllowDraw))
-                    .style(move |_, status| style::toggle(tokens, status))
-                    .on_toggle(|on| Message::Whiteboard(WbMsg::SetAllowDraw(on))),
-            )
-            .id(whiteboard_id("allow-draw")),
+            container(tip(
+                button(control_icon(Icon::Lock, color(tokens.text), 14.0, 0.0))
+                    .padding(size::S1)
+                    .on_press(Message::Whiteboard(WbMsg::SetAllowDraw(locked)))
+                    .style(move |_, status| style::segment(tokens, status, locked)),
+                i18n::t(lang, K::WbLock),
+                tooltip::Position::Bottom,
+            ))
+            .id(whiteboard_id("lock")),
         );
     }
     bar = bar.push(
-        container(
-            button(text(i18n::t(lang, K::CommonClose)).size(11))
-                .padding([size::S1, size::S2])
+        container(tip(
+            button(control_icon(Icon::ExportPng, color(tokens.text), 14.0, 0.0))
+                .padding(size::S1)
+                .on_press(Message::Whiteboard(WbMsg::ExportPng))
+                .style(move |_, status| style::outlined(tokens, status)),
+            i18n::t(lang, K::WbExportPng),
+            tooltip::Position::Bottom,
+        ))
+        .id(whiteboard_id("export")),
+    );
+    bar = bar.push(
+        container(tip(
+            button(control_icon(Icon::Close, color(tokens.text), 14.0, 0.0))
+                .padding(size::S1)
                 .on_press(Message::Whiteboard(WbMsg::Toggle))
                 .style(move |_, status| style::outlined(tokens, status)),
-        )
+            i18n::t(lang, K::CommonClose),
+            tooltip::Position::Bottom,
+        ))
         .id(whiteboard_id("close")),
     );
     container(bar)
@@ -699,38 +1059,104 @@ fn whiteboard_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'
         .into()
 }
 
-/// The compact page filmstrip under the sheet: one numbered thumb per page
-/// (the active page pressed), plus Add Page until the wire's ten-page cap.
+/// The floating pager under the sheet: Prev, the page counter, Next, Add page,
+/// the numbered page thumbs and the two clear actions, in the prototype's glass
+/// `.wb-pager` pill centred at the bottom of the board.
 fn whiteboard_filmstrip<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     let wb = &app.wb;
-    let mut thumbs = row![].spacing(size::S1).align_y(Alignment::Center);
+    let active = usize::from(wb.active_page);
+    let count = usize::from(wb.page_count);
+    let mut bar = row![].spacing(size::S1).align_y(Alignment::Center);
+    bar = bar.push(
+        container(tip(
+            button(control_icon(Icon::Prev, color(tokens.text), 13.0, 0.0))
+                .padding(size::S1)
+                .on_press(Message::Whiteboard(WbMsg::SelectPage(
+                    active.saturating_sub(1) as u8,
+                )))
+                .style(move |_, status| style::dock_button(tokens, status, true)),
+            i18n::t(lang, K::GalleryPrev),
+            tooltip::Position::Top,
+        ))
+        .id(whiteboard_id("prev")),
+    );
+    bar = bar.push(
+        text(i18n::fill(
+            i18n::t(lang, K::WbPageOf),
+            &[
+                ("page", (active + 1).to_string()),
+                ("total", count.to_string()),
+            ],
+        ))
+        .size(12),
+    );
+    bar = bar.push(
+        container(tip(
+            button(control_icon(Icon::Next, color(tokens.text), 13.0, 0.0))
+                .padding(size::S1)
+                .on_press(Message::Whiteboard(WbMsg::SelectPage(
+                    (active + 1).min(count.saturating_sub(1)) as u8,
+                )))
+                .style(move |_, status| style::dock_button(tokens, status, true)),
+            i18n::t(lang, K::GalleryNext),
+            tooltip::Position::Top,
+        ))
+        .id(whiteboard_id("next")),
+    );
+    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
     for page in 0..wb.page_count {
-        let active = page == wb.active_page;
-        thumbs = thumbs.push(
+        let is_active = page == wb.active_page;
+        bar = bar.push(
             container(
                 button(text((page + 1).to_string()).size(11))
                     .padding([size::S1, size::S2])
                     .on_press(Message::Whiteboard(WbMsg::SelectPage(page)))
-                    .style(move |_, status| style::segment(tokens, status, active)),
+                    .style(move |_, status| style::segment(tokens, status, is_active)),
             )
             .id(whiteboard_page_id(page)),
         );
     }
     if wb.page_count < openroom_proto::canvas::MAX_WHITEBOARD_PAGES {
-        thumbs = thumbs.push(
-            container(
-                button(text(i18n::t(lang, K::WbAddPage)).size(11))
-                    .padding([size::S1, size::S2])
+        bar = bar.push(
+            container(tip(
+                button(control_icon(Icon::Plus, color(tokens.text), 13.0, 0.0))
+                    .padding(size::S1)
                     .on_press(Message::Whiteboard(WbMsg::AddPage))
                     .style(move |_, status| style::outlined(tokens, status)),
-            )
+                i18n::t(lang, K::WbAddPage),
+                tooltip::Position::Top,
+            ))
             .id(whiteboard_id("add-page")),
         );
     }
-    container(thumbs)
-        .width(Length::Fill)
-        .align_x(iced::alignment::Horizontal::Center)
-        .into()
+    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+    // Board actions that are not tools: they belong with the pages they act
+    // on, not in the sheet's toolbar (which is lock/export/close only).
+    for (key, icon, msg, name) in [
+        (K::WbClearMine, Icon::Trash, WbMsg::ClearMine, "clear-mine"),
+        (K::WbClearPage, Icon::Eraser, WbMsg::ClearPage, "clear-page"),
+    ] {
+        bar = bar.push(
+            container(tip(
+                button(control_icon(icon, color(tokens.text), 13.0, 0.0))
+                    .padding(size::S1)
+                    .on_press(Message::Whiteboard(msg))
+                    .style(move |_, status| style::outlined(tokens, status)),
+                i18n::t(lang, key),
+                tooltip::Position::Top,
+            ))
+            .id(whiteboard_id(name)),
+        );
+    }
+    container(
+        container(bar)
+            .padding([size::S1, size::S2])
+            .style(move |_| style::glass_pill(tokens))
+            .id(whiteboard_id("pager")),
+    )
+    .width(Length::Fill)
+    .align_x(iced::alignment::Horizontal::Center)
+    .into()
 }
 
 /// The viewer's annotation toolbar over the Stage: tool, colour and width
@@ -742,126 +1168,707 @@ fn whiteboard_filmstrip<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element
 /// than the sheet's own toolbar (which is written against `WbState`); the
 /// labels are the same i18n keys, and the status line is a catalogue key the
 /// layer stores, rendered here in the current language.
+///
+/// The bar is the prototype's flat indigo (`#4655D5`) with white ink and no
+/// border or shadow of its own ([`style::ann_bar`]), and it is draggable: the
+/// grip band across its top moves it, clamped into the Stage, and the place is
+/// kept for the session ([`ANN_BAR_PLACE`]).
 fn ann_viewer_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    ann_toolbar_layer(tokens, lang, app)
+}
+
+/// The bar's card itself: the tools, colours, widths and actions on the indigo
+/// face.
+fn ann_toolbar_card<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     let ann = &app.ann;
     let mut bar = row![].spacing(size::S1).align_y(Alignment::Center);
     if !ann.allow_viewers {
         bar = bar.push(
             text(i18n::t(lang, K::WbViewOnly))
                 .size(11)
-                .color(color(tokens.text_muted)),
+                .color(iced::Color::WHITE),
         );
         if let Some(status) = ann.status {
             bar = bar.push(
                 text(i18n::t(lang, status))
                     .size(11)
-                    .color(color(tokens.text_muted)),
+                    .color(iced::Color::WHITE),
             );
         }
-        return ann_toolbar_layer(
-            container(bar)
-                .padding([size::S1, size::S2])
-                .style(move |_| style::card(tokens))
-                .into(),
-        );
-    }
-    for tool in WbTool::ALL {
-        let pressed = ann.tool == tool;
-        bar = bar.push(
-            button(text(i18n::t(lang, tool.label_key())).size(11))
-                .padding([size::S1, size::S2])
+    } else {
+        for tool in WbTool::ALL {
+            let pressed = ann.tool == tool;
+            bar = bar.push(tip(
+                button(control_icon(
+                    wb_tool_icon(tool),
+                    iced::Color::WHITE,
+                    14.0,
+                    0.0,
+                ))
+                .padding(size::S1)
                 .on_press(Message::Ann(AnnMsg::Tool(tool)))
-                .style(move |_, status| style::segment(tokens, status, pressed)),
-        );
+                .style(move |_, status| style::ann_segment(status, pressed)),
+                i18n::t(lang, tool.label_key()),
+                tooltip::Position::Top,
+            ));
+        }
+        bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+        for rgba in crate::whiteboard::WB_COLORS {
+            let selected = ann.color_rgba == rgba;
+            bar = bar.push(
+                button(
+                    text("\u{25CF}")
+                        .size(16)
+                        .color(crate::whiteboard::color_from_rgba(rgba)),
+                )
+                .padding([0, size::S1 as u16])
+                .on_press(Message::Ann(AnnMsg::Color(rgba)))
+                .style(move |_, status| style::ann_segment(status, selected)),
+            );
+        }
+        bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+        for bp in crate::whiteboard::WIDTH_PRESETS_BP {
+            let pressed = ann.width_bp == bp;
+            bar = bar.push(
+                button(text(bp.to_string()).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::Ann(AnnMsg::Width(bp)))
+                    .style(move |_, status| style::ann_segment(status, pressed)),
+            );
+        }
+        bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
+        for (key, icon, msg) in [
+            (K::WbUndo, Icon::Undo, AnnMsg::Undo),
+            (K::WbRedo, Icon::Redo, AnnMsg::Redo),
+            (K::WbClearMine, Icon::Trash, AnnMsg::ClearMine),
+        ] {
+            bar = bar.push(tip(
+                button(control_icon(icon, iced::Color::WHITE, 14.0, 0.0))
+                    .padding(size::S1)
+                    .on_press(Message::Ann(msg))
+                    .style(move |_, status| style::ann_segment(status, false)),
+                i18n::t(lang, key),
+                tooltip::Position::Top,
+            ));
+        }
+        if let Some(edit) = &ann.text_edit {
+            bar = bar.push(
+                text_input(i18n::t(lang, K::WbTextPlaceholder), &edit.value)
+                    .id(ann_text_input_id())
+                    .width(Length::Fixed(180.0))
+                    .padding([size::S1, size::S2])
+                    .on_input(|value| Message::Ann(AnnMsg::TextInput(value)))
+                    .on_submit(Message::Ann(AnnMsg::TextSubmit)),
+            );
+            bar = bar.push(tip(
+                button(control_icon(Icon::Close, iced::Color::WHITE, 14.0, 0.0))
+                    .padding(size::S1)
+                    .on_press(Message::Ann(AnnMsg::TextCancel))
+                    .style(move |_, status| style::ann_segment(status, false)),
+                i18n::t(lang, K::RoomRemoveCancel),
+                tooltip::Position::Top,
+            ));
+        }
+        if let Some(status) = ann.status {
+            bar = bar.push(
+                text(i18n::t(lang, status))
+                    .size(11)
+                    .color(iced::Color::WHITE),
+            );
+        }
     }
-    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
-    for rgba in crate::whiteboard::WB_COLORS {
-        let selected = ann.color_rgba == rgba;
-        bar = bar.push(
-            button(
-                text("\u{25CF}")
-                    .size(16)
-                    .color(crate::whiteboard::color_from_rgba(rgba)),
-            )
-            .padding([0, size::S1 as u16])
-            .on_press(Message::Ann(AnnMsg::Color(rgba)))
-            .style(move |_, status| style::segment(tokens, status, selected)),
-        );
-    }
-    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
-    for bp in crate::whiteboard::WIDTH_PRESETS_BP {
-        let pressed = ann.width_bp == bp;
-        bar = bar.push(
-            button(text(bp.to_string()).size(11))
-                .padding([size::S1, size::S2])
-                .on_press(Message::Ann(AnnMsg::Width(bp)))
-                .style(move |_, status| style::segment(tokens, status, pressed)),
-        );
-    }
-    bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
-    for (key, msg) in [
-        (K::WbUndo, AnnMsg::Undo),
-        (K::WbRedo, AnnMsg::Redo),
-        (K::WbClearMine, AnnMsg::ClearMine),
-    ] {
-        bar = bar.push(
-            button(text(i18n::t(lang, key)).size(11))
-                .padding([size::S1, size::S2])
-                .on_press(Message::Ann(msg))
-                .style(move |_, status| style::outlined(tokens, status)),
-        );
-    }
-    if let Some(edit) = &ann.text_edit {
-        bar = bar.push(
-            text_input(i18n::t(lang, K::WbTextPlaceholder), &edit.value)
-                .id(ann_text_input_id())
-                .width(Length::Fixed(180.0))
-                .padding([size::S1, size::S2])
-                .on_input(|value| Message::Ann(AnnMsg::TextInput(value)))
-                .on_submit(Message::Ann(AnnMsg::TextSubmit)),
-        );
-        bar = bar.push(
-            button(text(i18n::t(lang, K::RoomRemoveCancel)).size(11))
-                .padding([size::S1, size::S2])
-                .on_press(Message::Ann(AnnMsg::TextCancel))
-                .style(move |_, status| style::outlined(tokens, status)),
-        );
-    }
-    if let Some(status) = ann.status {
-        bar = bar.push(
-            text(i18n::t(lang, status))
-                .size(11)
-                .color(color(tokens.text_muted)),
-        );
-    }
-    ann_toolbar_layer(
-        container(bar)
-            .padding(size::S1)
-            .style(move |_| style::card(tokens))
-            .into(),
+    container(bar)
+        // The grip band stays empty: the drag handle is the top strip of the
+        // card, and no control may sit under it.
+        .padding(iced::Padding {
+            top: ANN_GRIP_H,
+            right: size::S2,
+            bottom: size::S1,
+            left: size::S2,
+        })
+        .max_width(ANN_CARD_MAX_W)
+        .style(move |_| style::ann_bar(tokens))
+        .id(ann_bar_id())
+        .into()
+}
+
+/// The `widget::Id` of the annotation toolbar's card, so a headless test can
+/// read where it was placed and drive its grip.
+pub(crate) fn ann_bar_id() -> iced::widget::Id {
+    iced::widget::Id::from("ann-bar")
+}
+
+/// How far above the window's bottom edge the dock region reaches: the dock's
+/// height plus a margin. The bar's default seat is at the top, so this is the
+/// bound its non-overlap test checks against rather than a layout input.
+#[allow(dead_code)]
+const ANN_TOOLBAR_DOCK_CLEARANCE: f32 = 96.0;
+
+/// The annotation bar's grip band: the top strip of the card a drag starts on.
+/// The card pads its controls below it, so the band is never over a button.
+const ANN_GRIP_H: f32 = 14.0;
+
+/// The widest the annotation bar draws (the card's `max_width`) and the
+/// tallest it can be. The drag clamp treats them as the card's size: they are
+/// upper bounds, so a narrower bar is clamped conservatively and the whole bar
+/// always stays inside the Stage.
+const ANN_CARD_MAX_W: f32 = 720.0;
+const ANN_CARD_MAX_H: f32 = 52.0;
+
+/// Where the floating annotation bar was last dragged to, kept for the session:
+/// the toolbar outlives share sessions and window resizes, so a viewer who
+/// moves it out of the picture's way does not repeat it. `pos` is the card's
+/// top-left in the Stage's coordinates; `None` is the default seat.
+#[derive(Clone, Copy, Debug, Default)]
+struct AnnBarPlace {
+    pos: Option<iced::Point>,
+    /// The Stage the bar was last laid out in: a drag that leaves the grip
+    /// canvas still clamps into the space actually on screen.
+    avail: Option<iced::Size>,
+}
+
+static ANN_BAR_PLACE: std::sync::Mutex<AnnBarPlace> = std::sync::Mutex::new(AnnBarPlace {
+    pos: None,
+    avail: None,
+});
+
+/// The furthest top-left a bar of at most [`ANN_CARD_MAX_W`] x
+/// [`ANN_CARD_MAX_H`] may take in a Stage of `avail`.
+fn ann_bar_clamp_max(avail: iced::Size) -> iced::Point {
+    iced::Point::new(
+        (avail.width - avail.width.min(ANN_CARD_MAX_W)).max(0.0),
+        (avail.height - ANN_CARD_MAX_H).max(0.0),
     )
 }
 
-/// How far above the window's bottom edge the annotation toolbar sits: the
-/// dock's height plus a margin, so the toolbar never covers the call controls
-/// (and simply floats near the bottom in the fullscreen layout, which has no
-/// dock).
-const ANN_TOOLBAR_DOCK_CLEARANCE: f32 = 96.0;
+/// The bar's default seat in a Stage of `avail`: centred horizontally at the
+/// very top. The foot of the Stage is where the dock, the camera strip and the
+/// call controls live, so the top edge is the one band the bar can always open
+/// in without covering any of them.
+fn ann_bar_default_place(avail: iced::Size) -> iced::Point {
+    iced::Point::new(
+        ((avail.width - avail.width.min(ANN_CARD_MAX_W)) / 2.0).max(0.0),
+        size::S3,
+    )
+}
 
-/// Place an annotation toolbar card at the bottom centre of its layer.
-fn ann_toolbar_layer<'a>(card: Element<'a, Message>) -> Element<'a, Message> {
-    container(card)
+/// The bar's top-left for a Stage of `avail`: the position it was dragged to
+/// (clamped into the Stage, so a stored position from a larger window cannot
+/// put it off screen), or its default seat.
+fn ann_bar_place_for(avail: iced::Size) -> iced::Point {
+    let mut place = ANN_BAR_PLACE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Remember the space the bar was laid out in: a drag that leaves the grip
+    // canvas is clamped against it.
+    place.avail = Some(avail);
+    match place.pos {
+        Some(pos) => ann_bar_clamp_place(pos, avail),
+        None => ann_bar_default_place(avail),
+    }
+}
+
+/// A stored top-left clamped into a Stage of `avail`: a position kept from a
+/// larger window can never strand the bar off screen.
+fn ann_bar_clamp_place(pos: iced::Point, avail: iced::Size) -> iced::Point {
+    let max = ann_bar_clamp_max(avail);
+    iced::Point::new(pos.x.clamp(0.0, max.x), pos.y.clamp(0.0, max.y))
+}
+
+/// The Stage size the bar was last laid out in.
+fn ann_bar_stage_size() -> iced::Size {
+    ANN_BAR_PLACE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .avail
+        .unwrap_or(iced::Size::ZERO)
+}
+
+/// A drag's new top-left: `origin + (at - anchor)`, clamped into a Stage of
+/// `avail`. `at` and `anchor` are window space while `origin` is Stage space,
+/// but a delta is the same in both (the Stage is offset, never scaled), so the
+/// pointer's travel adds straight to the card's origin.
+fn ann_bar_drag_place(
+    origin: iced::Point,
+    anchor: iced::Point,
+    at: iced::Point,
+    avail: iced::Size,
+) -> iced::Point {
+    let max = ann_bar_clamp_max(avail);
+    iced::Point::new(
+        (origin.x + at.x - anchor.x).clamp(0.0, max.x),
+        (origin.y + at.y - anchor.y).clamp(0.0, max.y),
+    )
+}
+
+/// Follow a global pointer move for an in-flight bar drag and store the new
+/// top-left. A no-op when no drag is running.
+pub(crate) fn ann_bar_drag_to(app: &App, at: iced::Point) {
+    let Some(drag) = app.ann_drag else {
+        return;
+    };
+    let next = ann_bar_drag_place(drag.origin, drag.anchor, at, ann_bar_stage_size());
+    ANN_BAR_PLACE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pos = Some(next);
+}
+
+/// Drop the bar's in-flight drag: a release, a cancel or a lost focus.
+pub(crate) fn ann_bar_drag_end(drag: &mut Option<crate::pen::DragState>) {
+    *drag = None;
+}
+
+/// Whether the grip owns the pointer between events. The drag itself lives on
+/// the app (`App::ann_drag`), so it survives the pointer leaving this canvas.
+#[derive(Debug, Default)]
+struct AnnBarGripState {
+    on: bool,
+}
+
+/// The annotation bar's drag grip: an invisible full-Stage layer above the
+/// toolbar. It claims the pointer only on the bar's top band, so a press
+/// anywhere else falls through to the controls under it; a press on the band
+/// anchors the drag ([`StageMsg::AnnBarDragStart`]) and the app follows the
+/// pointer globally from then on.
+struct AnnBarGrip {
+    at: iced::Point,
+    width: f32,
+}
+
+impl AnnBarGrip {
+    /// Whether a point is on the bar's grip band.
+    fn on_grip(&self, at: iced::Point) -> bool {
+        at.x >= self.at.x
+            && at.x <= self.at.x + self.width
+            && at.y >= self.at.y
+            && at.y <= self.at.y + ANN_GRIP_H
+    }
+}
+
+impl canvas::Program<Message> for AnnBarGrip {
+    type State = AnnBarGripState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: iced::Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let canvas::Event::Mouse(mouse_event) = event else {
+            return None;
+        };
+        match mouse_event {
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                let at = cursor.position_in(bounds)?;
+                if !self.on_grip(at) {
+                    return None;
+                }
+                state.on = true;
+                // Window space: the drag is followed globally from here on,
+                // so its anchor must not be relative to this canvas.
+                let anchor = cursor.position().unwrap_or_default();
+                Some(
+                    canvas::Action::publish(Message::Stage(StageMsg::AnnBarDragStart(anchor)))
+                        .and_capture(),
+                )
+            }
+            // The move itself is handled by the app's global pointer
+            // subscription, which keeps the drag alive past this canvas; the
+            // grip only holds the capture so the Stage under it stays still.
+            mouse::Event::CursorMoved { .. } if state.on => Some(canvas::Action::capture()),
+            // A release only belongs to the grip if the press did: capturing
+            // every release would swallow ordinary clicks on the bar below.
+            mouse::Event::ButtonReleased(mouse::Button::Left) if state.on => {
+                state.on = false;
+                Some(canvas::Action::publish(Message::Stage(StageMsg::AnnBarDragEnd)).and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        _renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        _bounds: iced::Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        // Invisible: the card is the bar; this layer only claims the grip band.
+        Vec::new()
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        bounds: iced::Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        match cursor.position_in(bounds) {
+            Some(at) if self.on_grip(at) => mouse::Interaction::Grab,
+            _ => mouse::Interaction::None,
+        }
+    }
+}
+
+/// Place the annotation toolbar card in its layer: at the kept drag position,
+/// with the grip layer over it. `Responsive` because both the clamp and the
+/// grip band are stated in the space the Stage actually got, not the window's.
+fn ann_toolbar_layer<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    iced::widget::Responsive::new(move |avail| {
+        let at = ann_bar_place_for(avail);
+        let width = avail.width.min(ANN_CARD_MAX_W);
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(
+                container(ann_toolbar_card(tokens, lang, app))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(iced::Padding {
+                        top: at.y,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: at.x,
+                    })
+                    .align_x(iced::alignment::Horizontal::Left)
+                    .align_y(iced::alignment::Vertical::Top),
+            )
+            .push(
+                canvas::Canvas::new(AnnBarGrip { at, width })
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .into()
+    })
+    .into()
+}
+
+/// Whether the local ink layer should be mounted: a meeting, the pen armed,
+/// and nothing else owning the Stage. The pen never draws under a modal, a
+/// picker or the whiteboard sheet - those consume (or deserve) the clicks,
+/// and a layer mounted under them would catch what they do not.
+pub(crate) fn pen_mounted(app: &App) -> bool {
+    app.meeting.is_some()
+        && app.pen.armed
+        && !app.wb.open
+        && !app.settings_open
+        && !app.devices_open
+        && !app.share_picker_open
+        && !app.reactions_picker_open
+        && !app.breakout.manager_open
+}
+
+/// The Stage's brushed liquid-metal backdrop, behind every tile and control.
+fn stage_backdrop<'a>(tokens: Tokens) -> Element<'a, Message> {
+    canvas::Canvas::new(crate::stage_backdrop::StageBackdrop {
+        tokens,
+        now_ms: crate::app::reaction_now_ms(),
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+// -- the always-on pen ------------------------------------------------------
+
+/// The floating pen dock over the Stage, as a Stack layer. The model owns the
+/// position; this clamps it to the space the Stage actually got, so a drag can
+/// never strand the dock off-screen at a smaller window.
+fn pen_layer<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    // The dock exists only while the pen is armed: the meeting's Pen control
+    // (and the P key) is the way in, and a hidden dock leaves the Stage
+    // untouched by a stray click.
+    if !app.pen.armed {
+        return iced::widget::Space::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+    iced::widget::Responsive::new(move |avail| {
+        let pen = &app.pen;
+        let left = pen.pos.x.clamp(0.0, (avail.width - DOCK_W).max(0.0));
+        let top = pen
+            .pos
+            .y
+            .clamp(0.0, (avail.height - pen.dock_height()).max(0.0));
+        container(pen_dock(tokens, lang, pen))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                left,
+                top,
+                right: 0.0,
+                bottom: 0.0,
+            })
+            .align_x(iced::alignment::Horizontal::Left)
+            .align_y(iced::alignment::Vertical::Top)
+            .into()
+    })
+    .into()
+}
+
+/// The pen dock itself: a draggable grip, the fold control, the seven tools,
+/// three thicknesses, six swatches, undo/redo and clear. Every control is a
+/// normal iced button (no custom hit-testing); only the grip is a canvas,
+/// because a drag is a stream of positions rather than one press.
+fn pen_dock<'a>(tokens: Tokens, lang: Lang, pen: &'a PenState) -> Element<'a, Message> {
+    let grip = Stack::new()
+        .width(Length::Fill)
+        .height(Length::Fixed(26.0))
+        .push(
+            canvas::Canvas::new(GripProgram { armed: pen.armed })
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .push(
+            container(
+                button(text(if pen.folded { "+" } else { "-" }).size(11))
+                    .padding([0.0, size::S1])
+                    .on_press(Message::Pen(PenMsg::Fold))
+                    .style(move |_, status| style::quiet(tokens, status)),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Center),
+        );
+
+    let mut body = column![].spacing(size::S1).width(Length::Fill);
+    if !pen.folded {
+        // The prototype's 2-column icon grid: a tool is a glyph, its name is
+        // the tooltip, and the active one is the lacquer pill.
+        for pair in PenTool::ALL.chunks(2) {
+            let mut line = row![].spacing(size::S1).width(Length::Fill);
+            for tool in pair {
+                line = line.push(
+                    container(pen_tool_button(tokens, lang, pen, *tool))
+                        .id(pen_tool_id(*tool))
+                        .width(Length::FillPortion(1))
+                        .align_x(iced::alignment::Horizontal::Center),
+                );
+            }
+            if pair.len() == 1 {
+                line = line.push(iced::widget::Space::new().width(Length::FillPortion(1)));
+            }
+            body = body.push(line);
+        }
+        let mut sizes = row![].spacing(size::S1).width(Length::Fill);
+        for preset in PenSize::ALL {
+            sizes = sizes.push(
+                button(text(preset.label()).size(10))
+                    .width(Length::Fill)
+                    .padding([size::S1, 0.0])
+                    .on_press(Message::Pen(PenMsg::Size(preset)))
+                    .style(move |_, status| style::segment(tokens, status, pen.size == preset)),
+            );
+        }
+        body = body.push(sizes);
+        // Six swatches, three to a row: the dock is 72 px of usable width.
+        for chunk in PenColor::ALL.chunks(3) {
+            let mut line = row![].spacing(size::S1).width(Length::Fill);
+            for swatch in chunk {
+                line = line.push(
+                    button(text("●").size(12).color(swatch.resolve(tokens)))
+                        .width(Length::Fill)
+                        .padding(0.0)
+                        .on_press(Message::Pen(PenMsg::Color(*swatch)))
+                        .style(move |_, status| {
+                            style::segment(tokens, status, pen.color == *swatch)
+                        }),
+                );
+            }
+            body = body.push(line);
+        }
+        let mut actions = row![].spacing(size::S1).width(Length::Fill);
+        for (name, key, msg) in [
+            (crate::ui::icons::Icon::Undo, K::WbUndo, PenMsg::Undo),
+            (crate::ui::icons::Icon::Redo, K::WbRedo, PenMsg::Redo),
+            (crate::ui::icons::Icon::Trash, K::WbClearMine, PenMsg::Clear),
+        ] {
+            actions = actions.push(
+                container(pen_icon_button(tokens, lang, name, key, msg, false))
+                    .width(Length::FillPortion(1)),
+            );
+        }
+        body = body.push(actions);
+    }
+
+    container(column![grip, body].spacing(size::S1).padding(size::S2))
+        .id(pen_dock_id())
+        .width(Length::Fixed(DOCK_W))
+        .style(move |_| style::pen_dock(tokens))
+        .into()
+}
+
+/// The pen dock, for the headless layout tests.
+pub(crate) fn pen_dock_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-pen-dock")
+}
+
+/// The `widget::Id` of one pen tool button, so a test presses it by name.
+pub(crate) fn pen_tool_id(tool: PenTool) -> iced::widget::Id {
+    iced::widget::Id::from(format!("pen-tool-{}", tool.name()))
+}
+
+/// A pen glyph tinted for its button: white on the lacquer, the text ink on
+/// chrome.
+fn pen_icon(
+    tokens: Tokens,
+    name: crate::ui::icons::Icon,
+    active: bool,
+) -> iced::widget::svg::Svg<'static> {
+    let ink = if active {
+        iced::Color::WHITE
+    } else {
+        color(tokens.text)
+    };
+    crate::ui::icons::svg_icon(name, 15.0)
+        .style(move |_, _| iced::widget::svg::Style { color: Some(ink) })
+}
+
+/// One tool button: icon only, its name in a floating tooltip. The prototype's
+/// `.pd-grid` cell: a 32x32 square, the active tool on the lacquer pill with a
+/// white glyph, every other on the quiet neutral.
+fn pen_tool_button<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    pen: &'a PenState,
+    tool: PenTool,
+) -> Element<'a, Message> {
+    let active = pen.armed && pen.tool == tool;
+    let press = button(pen_icon(tokens, pen_tool_icon(tool), active))
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0))
+        .padding(0.0)
+        .on_press(Message::Pen(PenMsg::Tool(tool)))
+        .style(move |_, status| {
+            if active {
+                style::filled(tokens, status)
+            } else {
+                style::segment(tokens, status, false)
+            }
+        });
+    iced::widget::tooltip(
+        press,
+        text(i18n::t(lang, pen_tool_key(tool))).size(11),
+        iced::widget::tooltip::Position::Right,
+    )
+    .into()
+}
+
+/// One pen action (undo/redo/clear): icon only, named by its tooltip.
+fn pen_icon_button<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    name: crate::ui::icons::Icon,
+    key: K,
+    msg: PenMsg,
+    active: bool,
+) -> Element<'a, Message> {
+    let press = button(pen_icon(tokens, name, active))
+        .width(Length::Fill)
+        .height(Length::Fixed(26.0))
+        .padding(0.0)
+        .on_press(Message::Pen(msg))
+        .style(move |_, status| style::outlined(tokens, status));
+    iced::widget::tooltip(
+        press,
+        text(i18n::t(lang, key)).size(11),
+        iced::widget::tooltip::Position::Right,
+    )
+    .into()
+}
+
+fn pen_tool_icon(tool: PenTool) -> crate::ui::icons::Icon {
+    use crate::ui::icons::Icon;
+    match tool {
+        PenTool::Pen => Icon::Pen,
+        PenTool::Highlighter => Icon::Highlighter,
+        PenTool::Arrow => Icon::Arrow,
+        PenTool::Rect => Icon::Rect,
+        PenTool::Text => Icon::TextTool,
+        PenTool::Laser => Icon::Laser,
+        PenTool::Eraser => Icon::Eraser,
+    }
+}
+
+/// The same glyph set for the whiteboard's tool enum: the two enums name the
+/// same seven tools, so the toolbar and the pen dock cannot drift apart.
+fn wb_tool_icon(tool: WbTool) -> Icon {
+    match tool {
+        WbTool::Pen => Icon::Pen,
+        WbTool::Highlighter => Icon::Highlighter,
+        WbTool::Arrow => Icon::Arrow,
+        WbTool::Rect => Icon::Rect,
+        WbTool::Text => Icon::TextTool,
+        WbTool::Laser => Icon::Laser,
+        WbTool::Eraser => Icon::Eraser,
+    }
+}
+
+fn pen_tool_key(tool: PenTool) -> K {
+    match tool {
+        PenTool::Pen => K::WbPen,
+        PenTool::Highlighter => K::WbHighlighter,
+        PenTool::Arrow => K::WbArrow,
+        PenTool::Rect => K::WbRect,
+        PenTool::Text => K::WbTextTool,
+        PenTool::Laser => K::WbLaser,
+        PenTool::Eraser => K::WbEraser,
+    }
+}
+
+/// The pen's inline text field, offset to the point that opened it on a
+/// drawing surface of `width x height`. A native TextInput, so IME/Unikey
+/// composition works; Enter submits, Esc cancels in the app's key guard, and
+/// the Cancel button is the same cancel for a pointer-only user.
+fn pen_text_field<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    app: &'a App,
+    width: f32,
+    height: f32,
+    aspect: Option<f32>,
+) -> Option<Element<'a, Message>> {
+    let edit = app.pen.text_edit.as_ref()?;
+    // The field opens where the ink would land: inside the video content rect
+    // on a share, anywhere on the Stage/gallery surface.
+    let rect = openroom_client_core::canvas::ContentRect::fit_contain(
+        width,
+        height,
+        aspect.unwrap_or(width.max(1.0) / height.max(1.0)),
+    );
+    let left = (rect.x + edit.at.x * rect.w).min((width - 270.0).max(0.0));
+    let top = (rect.y + edit.at.y * rect.h).min((height - 44.0).max(0.0));
+    let field = text_input(i18n::t(lang, K::WbTextPlaceholder), &edit.value)
+        .id(pen_text_input_id())
+        .width(Length::Fixed(230.0))
+        .padding([size::S1, size::S2])
+        .on_input(|value| Message::Pen(PenMsg::TextInput(value)))
+        .on_submit(Message::Pen(PenMsg::TextSubmit));
+    let cancel = button(text(i18n::t(lang, K::RoomRemoveCancel)).size(11))
+        .padding([size::S1, size::S2])
+        .on_press(Message::Pen(PenMsg::TextCancel))
+        .style(move |_, status| style::outlined(tokens, status));
+    Some(
+        container(
+            row![field, cancel]
+                .spacing(size::S1)
+                .align_y(Alignment::Center),
+        )
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(iced::Padding {
-            top: 0.0,
-            right: size::S3,
-            bottom: ANN_TOOLBAR_DOCK_CLEARANCE,
-            left: size::S3,
+            left,
+            top,
+            right: size::S1,
+            bottom: size::S1,
         })
-        .align_x(iced::alignment::Horizontal::Center)
-        .align_y(iced::alignment::Vertical::Bottom)
-        .into()
+        .into(),
+    )
 }
 
 pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
@@ -885,25 +1892,48 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         excluded: app.capture_excluded,
     };
 
-    if app.window_fullscreen && meeting.is_presenting() {
+    if app.window_fullscreen && stage_is_up(meeting, local) {
         // A fullscreen Stage *is* the window. The header, the participant and
         // camera lines, the camera strip (inside `stage`) and the dock are all
         // chrome: leaving them on screen is what made the fullscreen control a
         // relabelled button with nothing behind it. The Stage keeps one compact
-        // row - the presenter, the fits, and the way out - and Esc is the same
-        // way out (`app::on_key`).
+        // row - the presenter, the fits, and the way out - floating over the
+        // picture, and Esc is the same way out (`app::on_key`).
         //
-        // Gated on a Stage actually being on screen: a window that is still
-        // fullscreen when the share ends (or before the first layout arrives)
-        // draws the windowed layout rather than a bare grid with no control on
-        // it. `media::Event::Share` restores the mode on the same edge.
+        // Gated on a Stage actually being on screen - a subscribed share, a
+        // running local share (even before its preview exists: the waiting
+        // card says why), or either's waiting state - not on a decoded
+        // picture. A window that is still fullscreen when the share ends (or
+        // before the first layout arrives) draws the windowed layout rather
+        // than a bare grid with no control on it. `media::Event::Share`
+        // restores the mode on the same edge.
         // The overlay layer is composed *after* the Stage here too, as one
         // top-most Stack layer over both layouts: returning the Stage alone
         // is what occluded the reaction picker (and would occlude the
         // whiteboard and every device/share picker) while presenting.
-        let mut stack = Stack::new().push(stage(tokens, lang, app, meeting, true, local));
+        //
+        // The field behind the picture is pure #000000, not the brushed
+        // backdrop: a fullscreen Stage letterboxes (zero-crop, `Contain`), and
+        // the shader paints those bars black - the page behind them must be
+        // the same black field, not metal showing as a frame around the
+        // picture.
+        let mut stack = Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(
+                container(iced::widget::Space::new())
+                    .id(fullscreen_field_id())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| style::blackout()),
+            )
+            .push(stage(tokens, lang, app, meeting, true, local));
         if app.wb.open {
             stack = stack.push(whiteboard_sheet(tokens, lang, app));
+        }
+        stack = stack.push(pen_layer(tokens, lang, app));
+        if let Some(banner) = &app.notice {
+            stack = stack.push(crate::screens::notice_layer(tokens, lang, banner));
         }
         let audio_available = app.share_audio.as_ref().is_some_and(|r| r.available);
         if let Some(overlay) = overlay_layer(tokens, lang, app, audio_available) {
@@ -921,44 +1951,22 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             lang,
             if live { K::GridLiveTitle } else { K::GridTitle }
         ))
-        .size(18)
+        .size(15)
     ]
     .spacing(size::S3)
     .align_y(Alignment::Center)
     .width(Length::Fill);
     top = top.push(iced::widget::Space::new().width(Length::Fill));
-    // The device control lives in the header, not the dock: the dock strip is
-    // a fixed four-button shape the layout tests pin, and the picker is a
-    // meeting-wide choice rather than a per-call toggle. Only a live meeting
-    // (one with a media handle) can switch a device.
+    // The meeting-wide switches, grouped in one glass cluster at the right of
+    // the header the way the prototype groups its topbar actions: the network
+    // chip, devices, settings, the stats opt-in, and the moderation controls
+    // when this participant has them. Every control keeps its own id.
+    let mut cluster = row![].spacing(size::S1).align_y(Alignment::Center);
     if live {
-        top = top.push(
-            container(
-                button(text(i18n::t(lang, K::RoomDevicesButton)).size(11))
-                    .padding([size::S1, size::S3])
-                    .on_press(Message::ToggleDevices)
-                    .style(move |_, status| style::segment(tokens, status, app.devices_open)),
-            )
-            .id(devices_button_id()),
-        );
-        // The settings control lives beside the device control, for the
-        // same reason: a meeting-wide choice, not a dock toggle. Shown
-        // whenever the meeting is live (the dock stays untouched).
-        top = top.push(
-            container(
-                button(text(i18n::t(lang, K::SettingsButton)).size(11))
-                    .padding([size::S1, size::S3])
-                    .on_press(Message::ToggleSettings)
-                    .style(move |_, status| style::segment(tokens, status, app.settings_open)),
-            )
-            .id(settings_button_id()),
-        );
-        // The network chip lives beside Settings (W2-L16): a coloured dot
-        // and the quality/reconnect label from the App-level fields the
-        // media events maintain. Live-gated like its neighbours; the dock
-        // stays untouched.
+        // The network chip (W2-L16): a coloured dot and the quality/reconnect
+        // label from the App-level fields the media events maintain.
         let (net_label, net_dot) = net_chip_label(app, lang, tokens);
-        top = top.push(
+        cluster = cluster.push(
             container(
                 row![
                     text("\u{25CF}").size(11).color(color(net_dot)),
@@ -970,43 +1978,55 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             .padding([size::S1, size::S3])
             .id(net_chip_id()),
         );
+        // The device control lives in the header (and on the dock pills'
+        // carets): the picker is a meeting-wide choice rather than a per-call
+        // toggle, and only a live meeting (one with a media handle) can switch
+        // a device. The pressed flags are read as plain bools: the style
+        // closure must be 'static, so it may not borrow `app`.
+        let devices_open = app.devices_open;
+        cluster = cluster.push(
+            container(glyph_button(
+                Icon::Sliders,
+                color(tokens.text),
+                15.0,
+                i18n::t(lang, K::RoomDevicesButton),
+                Some(Message::ToggleDevices),
+                tooltip::Position::Bottom,
+                move |status| style::segment(tokens, status, devices_open),
+            ))
+            .id(devices_button_id()),
+        );
+        let settings_open = app.settings_open;
+        cluster = cluster.push(
+            container(glyph_button(
+                Icon::Settings,
+                color(tokens.text),
+                15.0,
+                i18n::t(lang, K::SettingsButton),
+                Some(Message::ToggleSettings),
+                tooltip::Position::Bottom,
+                move |status| style::segment(tokens, status, settings_open),
+            ))
+            .id(settings_button_id()),
+        );
+    }
+    cluster = cluster.push(glyph_button(
+        Icon::Eye,
+        color(tokens.text),
+        15.0,
+        i18n::t(lang, K::StatsToggle),
+        Some(Message::ToggleStats),
+        tooltip::Position::Bottom,
+        move |status| style::segment(tokens, status, show_stats),
+    ));
+    if let Some(strip) = host_strip(tokens, lang, app, meeting) {
+        cluster = cluster.push(strip);
     }
     top = top.push(
-        button(text(i18n::t(lang, K::StatsToggle)).size(11))
-            .padding([size::S1, size::S3])
-            .on_press(Message::ToggleStats)
-            .style(move |_, status| style::segment(tokens, status, show_stats)),
+        container(cluster)
+            .padding([size::S1, size::S2])
+            .style(move |_| style::glass_pill(tokens)),
     );
-    // The collab toggles: the participants list and the chat transcript. In the
-    // header rather than the dock, which is the fixed control strip the layout
-    // tests pin; opening a tab is a meeting-wide view choice, like the device
-    // modal beside it. The Chat control badges the unread count.
-    if live {
-        for (tab, key) in [
-            (PanelTab::People, K::RoomPeople),
-            (PanelTab::Chat, K::RoomChat),
-        ] {
-            let pressed = app.panel == Some(tab);
-            let label = if tab == PanelTab::Chat && app.chat_unread > 0 {
-                i18n::fill(
-                    i18n::t(lang, K::RoomChatUnread),
-                    &[("n", app.chat_unread.to_string())],
-                )
-            } else {
-                i18n::t(lang, key).to_string()
-            };
-            top = top.push(
-                button(text(label).size(11))
-                    .padding([size::S1, size::S3])
-                    .on_press(Message::TogglePanel(tab))
-                    .style(move |_, status| style::segment(tokens, status, pressed)),
-            );
-        }
-    }
-
-    if let Some(strip) = host_strip(tokens, lang, app, meeting) {
-        top = top.push(strip);
-    }
 
     let mut head = column![top].spacing(size::S2).width(Length::Fill);
 
@@ -1159,7 +2179,20 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     if let Some(toast) = breakout_toast(tokens, app) {
         room = room.push(toast);
     }
-    room = room.push(stage(tokens, lang, app, meeting, false, local));
+    // The brushed liquid-metal backdrop sits under the Stage's tiles and
+    // controls; it never takes an event.
+    room = room.push(
+        container(
+            Stack::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .push(stage_backdrop(tokens))
+                .push(stage(tokens, lang, app, meeting, false, local)),
+        )
+        .id(stage_area_id())
+        .width(Length::Fill)
+        .height(Length::Fill),
+    );
     // The overflow lane sits between the stage and the dock: reactions from
     // senders with no anchored tile read above the controls, never over them.
     if let Some(lane) = reaction_lane(tokens, app) {
@@ -1181,24 +2214,22 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             &app.share_target,
             app.wb.open,
             crate::whiteboard::open_blocked(app),
+            app.pen.armed,
             app.breakout.dock_visible(app),
             app.breakout.manager_open,
+            DockMeta {
+                people: app.roster.len(),
+                chat_unread: app.chat_unread,
+                copied: app
+                    .copy
+                    .as_ref()
+                    .is_some_and(|(kind, _)| *kind == CopyKind::Link),
+                invite_link: app.share.is_some(),
+                panel_open: app.panel.is_some(),
+                fullscreen: app.window_fullscreen,
+            },
         ))
         .into();
-
-    // A notice the meeting owns — a media failure, a removal, a session that
-    // ended — is drawn at the top of the room. The welcome and pre-join screens
-    // already draw it; without this the failure that ends a meeting reached the
-    // model but never a pixel.
-    let main: Element<'a, Message> = if let Some(banner) = &app.notice {
-        column![notice(tokens, lang, banner), main]
-            .spacing(size::S4)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    } else {
-        main
-    };
 
     // The side drawer sits beside the meeting, not over it: the stage reflows to
     // the left of it (the web client's `with-panel` rule), so a room never hides
@@ -1229,6 +2260,18 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     } else {
         body
     };
+
+    // The pen dock floats over the Stage, the share and the whiteboard alike:
+    // one layer above the body, under the pickers. (Its ink canvas is mounted
+    // inside the Stage itself, where the pointer coordinates are known.)
+    // The notice is the next layer up: a floating card at the top right, so a
+    // media failure or a removal never takes a row from the meeting under it,
+    // and the pen ink cannot sit over its Close.
+    let mut body_stack = Stack::new().push(body).push(pen_layer(tokens, lang, app));
+    if let Some(banner) = &app.notice {
+        body_stack = body_stack.push(crate::screens::notice_layer(tokens, lang, banner));
+    }
+    let body: Element<'a, Message> = body_stack.into();
 
     // The one top-most overlay layer over the body — the same composition
     // the fullscreen-presenting branch uses over its Stage, so no picker
@@ -1277,6 +2320,19 @@ fn stats(meeting: &Meeting) -> String {
     }
 }
 
+/// Whether the Stage is what the meeting screen shows: a share this client
+/// subscribes to, this client's own running share, or either's waiting state.
+/// The camera grid is the whole screen only when none of those is true.
+///
+/// This is `is_presenting` plus the local share: a local share whose preview is
+/// not drawable yet (the capture thread has not published a frame, or the
+/// window could not be excluded) is still a share on screen - the Stage says
+/// why it has no picture - so fullscreen must not fall back to the windowed
+/// layout and the Stage must not fall back to the grid.
+fn stage_is_up(meeting: &Meeting, local: LocalShare) -> bool {
+    meeting.is_presenting() || local.sharing
+}
+
 /// The body: the Stage when the room shares a screen this client can see, the
 /// camera grid otherwise. A share takes the room's main area — the presenter's
 /// picture is what a meeting is looking at — and the cameras move to a strip
@@ -1299,7 +2355,10 @@ fn stage<'a>(
     } else {
         meeting.stage_tile().or_else(|| meeting.local_stage())
     };
-    let presenting = meeting.is_presenting();
+    // A running local share is on the Stage even before its preview exists
+    // (the waiting card says why), exactly as a remote presenter's slot is:
+    // the camera grid is only for a room that shares nothing.
+    let presenting = stage_is_up(meeting, local);
     match stage_screen(presenting, picture.is_some()) {
         StageScreen::Grid => grid_stage(tokens, app, meeting),
         StageScreen::Waiting => share_stage(tokens, lang, app, meeting, None, fullscreen, local),
@@ -1309,13 +2368,44 @@ fn stage<'a>(
     }
 }
 
+/// The fit the Stage picture is drawn with in a fullscreen window: the room's
+/// own mode, and never `Cover`.
+///
+/// Fullscreen is the whole window, and the window is almost never the shared
+/// picture's aspect, so something has to give on the short axis. `Contain`
+/// letterboxes - black bars - and keeps 100% of the shared content at its exact
+/// aspect; `Cover` crops the overflow, which is the one thing a shared screen
+/// must never do: a taskbar, a sidebar, the top line of a document simply
+/// leave the screen. A previous pass forced `Cover` here and lost exactly that
+/// content. `Contain` and the explicit 1:1 zoom (which pans) pass through; a
+/// stored crop is not a mode the fullscreen Stage honours. The model's fit is
+/// untouched either way, so the bar's buttons keep naming what the Stage is
+/// doing, and [`crate::app::annotation_mounted`] - which requires `Contain` -
+/// can stay live in fullscreen.
+fn fullscreen_fit(room_fit: Fit) -> Fit {
+    match room_fit {
+        Fit::Cover => Fit::Contain,
+        other => other,
+    }
+}
+
+/// The aspect the ink layer maps through: the picture's own, so a normalised
+/// point names the same pixel of the shared picture whatever the Stage's
+/// letterbox does. Falls back to the box's aspect when the source size is not
+/// known yet.
+fn ink_aspect(source: Option<(u32, u32)>, width: f32, height: f32) -> f32 {
+    source
+        .map(|(w, h)| w as f32 / h.max(1) as f32)
+        .unwrap_or(width.max(1.0) / height.max(1.0))
+}
+
 /// The shared screen and the camera strip under it.
 ///
 /// Laid out through `Responsive` because the pan controls are the one thing here
 /// that depends on the space the Stage actually got: the picture's box is the
-/// Stage minus the bar and (outside fullscreen) the strip, both fixed heights, so
-/// "is the 1:1 picture bigger than the Stage" is a real measurement rather than a
-/// guess about the window.
+/// Stage minus the camera strip (outside fullscreen), a fixed height, so "is the
+/// 1:1 picture bigger than the Stage" is a real measurement rather than a guess
+/// about the window. The Stage bar floats over the picture and costs it nothing.
 fn share_stage<'a>(
     tokens: Tokens,
     lang: Lang,
@@ -1326,23 +2416,42 @@ fn share_stage<'a>(
     local: LocalShare,
 ) -> Element<'a, Message> {
     let source = picture.as_ref().map(|tile| tile.source());
+    // The room's fit as the model holds it. Fullscreen never changes it: the
+    // picture keeps the room's mode so a fullscreen window letterboxes rather
+    // than crops (see `fullscreen_fit`), and the ink layer maps through the
+    // same rectangle the picture is drawn in.
+    let room_fit = meeting.live.as_ref().map_or(STAGE_FIT, |live| live.fit);
     // The names the strip should mark as speaking. Computed before the closure
     // and moved in, so the set is owned by the widget rather than by a view local
     // that would drop before the element is drawn.
     let speaking = speaking_names(app, meeting);
     let reaction_badges = reaction_badges_by_participant(app);
     iced::widget::Responsive::new(move |avail| {
-        // Every sibling here is a fixed height, so the picture's box follows
-        // exactly: the bar, one column gap, and either the strip and its gap or
-        // nothing in fullscreen.
+        // The camera strip is the only thing under the picture (the Stage bar
+        // floats over it in both modes), so the picture's box follows exactly:
+        // the whole Stage minus the strip and its gap.
         let below = if fullscreen { 0.0 } else { THUMB_H + size::S2 };
-        let stage_h = (avail.height - BAR_H - below - size::S2).max(1.0);
+        let stage_h = (avail.height - below).max(1.0);
         let overflows = source.is_some_and(|(width, height)| {
             tile::one_to_one_overflows(width, height, avail.width.max(1.0), stage_h, PAN_SCALE)
         });
 
         let screen: Element<'a, Message> = match picture.clone() {
-            Some(picture) => tile_cell(tokens, picture),
+            Some(picture) => {
+                // The room's fit, in every window mode: fullscreen includes it
+                // rather than cropping to the window's aspect.
+                let fit = if fullscreen {
+                    fullscreen_fit(room_fit)
+                } else {
+                    room_fit
+                };
+                let picture = if fit == room_fit {
+                    picture
+                } else {
+                    picture.with_fit(fit, [0.0, 0.0])
+                };
+                tile_cell(tokens, picture, fullscreen)
+            }
             None => container(
                 column![
                     text(i18n::t(lang, K::StageTitle)).size(16),
@@ -1357,7 +2466,7 @@ fn share_stage<'a>(
             .height(Length::Fill)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
-            .style(move |_| style::stage(tokens))
+            .style(move |_| style::stage_clear(tokens))
             .into(),
         };
         // The annotation layer, exactly over the picture, when it is live and
@@ -1365,6 +2474,43 @@ fn share_stage<'a>(
         // layer's normalised coordinates and the picture's rectangle agree.
         // The presenter draws on the Win32 overlay, so the program ignores
         // pointer input there but still mirrors the scene.
+        // The always-on pen's local ink layer, exactly over the picture. It
+        // only exists while the pen is armed, so an ordinary click on the
+        // Stage stays a click; arming the pen is the explicit choice to draw.
+        // In 1:1 (and panned) the picture is drawn at native scale and offset,
+        // so a normalised point no longer names the pixel under the cursor:
+        // the ink layer waits for the whole-picture fit, exactly as the
+        // annotation layer does.
+        let whole_picture = meeting
+            .live
+            .as_ref()
+            .is_none_or(|live| live.fit == crate::tile::Fit::Contain);
+        // The aspect the ink layer maps through: the picture's own while it is
+        // letterboxed, so the ink rectangle and the picture rectangle are the
+        // same rect.
+        let aspect = ink_aspect(source, avail.width, stage_h);
+        let screen: Element<'a, Message> = if pen_mounted(app) && whole_picture {
+            // Ink on a shared screen is normalised to the video content rect,
+            // so Fit / 1:1 / a resize keep every stroke on the same pixel of
+            // the shared picture.
+            Stack::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .push(screen)
+                .push(
+                    canvas::Canvas::new(
+                        PenProgram::from_state(&app.pen, tokens, crate::app::reaction_now_ms())
+                            .with_content_aspect(Some(aspect)),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                )
+                .into()
+        } else {
+            screen
+        };
+        // The shared annotation layer sits above the local pen, matching the
+        // web client: when it can take input, it is the one that gets the click.
         let screen: Element<'a, Message> = if crate::app::annotation_mounted(app) {
             Stack::new()
                 .width(Length::Fill)
@@ -1379,14 +2525,60 @@ fn share_stage<'a>(
         } else {
             screen
         };
+        // The pen's text field stays above both: it is a focused input, not ink.
+        let screen: Element<'a, Message> =
+            match pen_text_field(tokens, lang, app, avail.width, stage_h, Some(aspect)) {
+                Some(field) => Stack::new()
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .push(screen)
+                    .push(field)
+                    .into(),
+                None => screen,
+            };
 
-        let mut body = column![
-            stage_bar(tokens, lang, meeting, fullscreen, overflows, local.sharing),
-            screen
-        ]
-        .spacing(size::S2)
-        .width(Length::Fill)
-        .height(Length::Fill);
+        // The Stage bar floats over the picture instead of taking a row, in
+        // both modes: a row above the picture is a band the picture never gets
+        // back, and the picture is the meeting. It stays at the foot of the
+        // Stage, a translucent pill over the picture's bottom edge; fullscreen
+        // keeps it as the only chrome left, windowed keeps it clear of the
+        // camera strip below.
+        let bar = stage_bar(
+            tokens,
+            lang,
+            meeting,
+            fullscreen,
+            overflows,
+            local.sharing,
+            app.pen.armed,
+        );
+        // The HUD hides itself after STAGE_HUD_IDLE without a pointer move;
+        // the picture underneath never depends on it.
+        let bar_hidden = fullscreen && app.stage_hud.idle;
+        let mut stage_picture = Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(screen);
+        if !bar_hidden {
+            stage_picture = stage_picture.push(
+                container(
+                    container(bar)
+                        .max_width(960.0)
+                        .padding([size::S1, size::S2])
+                        .style(move |_| style::glass_pill(tokens)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(if fullscreen { size::S3 } else { size::S2 })
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Bottom),
+            );
+        }
+        let mut body = column![]
+            .spacing(size::S2)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(stage_picture);
 
         // The cameras keep their place, so a share never hides the people: the
         // same decoded pictures at a fixed 16:9 thumbnail, the render governor's
@@ -1430,7 +2622,15 @@ fn share_stage<'a>(
             );
         }
 
-        body.into()
+        // In fullscreen any pointer move over the Stage pokes the HUD back
+        // into view; the bar is the only chrome left there.
+        if fullscreen {
+            MouseArea::new(body)
+                .on_move(|_| Message::Stage(StageMsg::HudPoke))
+                .into()
+        } else {
+            body.into()
+        }
     })
     .into()
 }
@@ -1466,13 +2666,16 @@ fn stage_bar<'a>(
     fullscreen: bool,
     picture_pans: bool,
     me_sharing: bool,
+    pen_armed: bool,
 ) -> Element<'a, Message> {
     let mut bar = row![]
         .spacing(size::S2)
         .align_y(Alignment::Center)
-        .width(Length::Fill)
-        // Fixed so the Stage's picture box is the Stage minus this row exactly,
-        // which is what the pan controls' visibility is computed from.
+        // The bar is always the floating pill now (windowed and fullscreen),
+        // so it hugs its controls instead of stretching a translucent band
+        // across the picture; the title takes no slack it would only paint.
+        .width(Length::Shrink)
+        // Fixed so the pill is one predictable height over the picture.
         .height(Length::Fixed(BAR_H));
 
     // Who is sharing, in the bar's own words.
@@ -1481,7 +2684,7 @@ fn stage_bar<'a>(
         .as_ref()
         .and_then(|live| presenter_label(live.share.presenter.as_deref(), &live.layout));
     let title = text(stage_bar_title(lang, who, me_sharing)).size(12);
-    bar = bar.push(container(title.color(color(tokens.text_muted))).width(Length::Fill));
+    bar = bar.push(container(title.color(color(tokens.text_muted))).width(Length::Shrink));
 
     if let Some(live) = meeting.live.as_ref() {
         // One button per shape: the whole picture, one source pixel per device
@@ -1489,43 +2692,85 @@ fn stage_bar<'a>(
         // mode in force, so the bar never lies about what the Stage is doing —
         // the old single control named the mode it would switch *to*, which read
         // as "Fit" while the picture was still cropped.
-        for (fit, key) in [
-            (Fit::Contain, K::StageFitContain),
-            (Fit::Native1to1, K::StageFitNative),
+        for (fit, icon, key) in [
+            (Fit::Contain, Icon::Fit, K::StageFitContain),
+            (Fit::Native1to1, Icon::Scale11, K::StageFitNative),
         ] {
+            let active = live.fit == fit;
+            bar = bar.push(glyph_button(
+                icon,
+                color(tokens.text),
+                14.0,
+                i18n::t(lang, key),
+                Some(Message::Stage(StageMsg::SetFit(fit))),
+                tooltip::Position::Bottom,
+                move |status| style::segment(tokens, status, active),
+            ));
+        }
+        bar = bar.push(glyph_button(
+            Icon::Fullscreen,
+            color(tokens.text),
+            14.0,
+            i18n::t(lang, fullscreen_label(fullscreen)),
+            Some(Message::Stage(StageMsg::SetFullscreen(!fullscreen))),
+            tooltip::Position::Bottom,
+            move |status| style::segment(tokens, status, fullscreen),
+        ));
+        // Fullscreen drops the dock, so the HUD carries the Pen toggle: the
+        // only visible way to arm the pen while the Stage fills the window.
+        if fullscreen {
             bar = bar.push(
-                button(text(i18n::t(lang, key)).size(12))
-                    .padding([size::S1, size::S3])
-                    .on_press(Message::Stage(StageMsg::SetFit(fit)))
-                    .style(move |_, status| style::segment(tokens, status, live.fit == fit)),
+                container(glyph_button(
+                    Icon::Pen,
+                    color(tokens.text),
+                    14.0,
+                    i18n::t(lang, K::WbPen),
+                    Some(Message::Pen(PenMsg::Tool(PenTool::Pen))),
+                    tooltip::Position::Bottom,
+                    move |status| style::segment(tokens, status, pen_armed),
+                ))
+                .id(stage_hud_pen_id()),
             );
         }
-        bar = bar.push(
-            button(text(i18n::t(lang, fullscreen_label(fullscreen))).size(12))
-                .padding([size::S1, size::S3])
-                .on_press(Message::Stage(StageMsg::SetFullscreen(!fullscreen)))
-                .style(move |_, status| style::segment(tokens, status, fullscreen)),
-        );
         if pan_controls(live.fit, picture_pans) {
-            for (label, msg) in [
-                (K::StagePanLeft, StageMsg::Pan(-PAN_STEP, 0.0)),
-                (K::StagePanRight, StageMsg::Pan(PAN_STEP, 0.0)),
-                (K::StagePanUp, StageMsg::Pan(0.0, -PAN_STEP)),
-                (K::StagePanDown, StageMsg::Pan(0.0, PAN_STEP)),
+            // One chevron, turned into the four directions: up is the glyph's
+            // own orientation, so left/right/down are -90°, +90° and 180°.
+            for (label, turn, msg) in [
+                (
+                    K::StagePanLeft,
+                    -std::f32::consts::FRAC_PI_2,
+                    StageMsg::Pan(-PAN_STEP, 0.0),
+                ),
+                (
+                    K::StagePanRight,
+                    std::f32::consts::FRAC_PI_2,
+                    StageMsg::Pan(PAN_STEP, 0.0),
+                ),
+                (K::StagePanUp, 0.0, StageMsg::Pan(0.0, -PAN_STEP)),
+                (
+                    K::StagePanDown,
+                    std::f32::consts::PI,
+                    StageMsg::Pan(0.0, PAN_STEP),
+                ),
             ] {
-                bar = bar.push(
-                    button(text(i18n::t(lang, label)).size(12))
-                        .padding([size::S1, size::S2])
+                bar = bar.push(tip(
+                    button(control_icon(Icon::Chevron, color(tokens.text), 14.0, turn))
+                        .padding(size::S1)
                         .on_press(Message::Stage(msg))
                         .style(move |_, status| style::dock_button(tokens, status, true)),
-                );
+                    i18n::t(lang, label),
+                    tooltip::Position::Bottom,
+                ));
             }
-            bar = bar.push(
-                button(text(i18n::t(lang, K::StageResetPan)).size(12))
-                    .padding([size::S1, size::S3])
-                    .on_press(Message::Stage(StageMsg::ResetPan))
-                    .style(move |_, status| style::dock_button(tokens, status, true)),
-            );
+            bar = bar.push(glyph_button(
+                Icon::Refresh,
+                color(tokens.text),
+                14.0,
+                i18n::t(lang, K::StageResetPan),
+                Some(Message::Stage(StageMsg::ResetPan)),
+                tooltip::Position::Bottom,
+                move |status| style::dock_button(tokens, status, true),
+            ));
         }
         if live.share.policy == "host_only" {
             bar = bar.push(
@@ -1641,8 +2886,32 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
             .center_x(Length::Fill)
             .center_y(Length::Fill)
             .id(gallery_canvas_id())
-            .style(move |_| style::stage(tokens))
+            .style(move |_| style::stage_clear(tokens))
             .into();
+        // The always-on pen draws over the gallery too, mounted only while
+        // armed (see share_stage).
+        let canvas: Element<'a, Message> = if pen_mounted(app) {
+            let surface_h = (avail.height - bottom_h).max(1.0);
+            let mut stack = Stack::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .push(canvas)
+                .push(
+                    canvas::Canvas::new(PenProgram::from_state(
+                        &app.pen,
+                        tokens,
+                        crate::app::reaction_now_ms(),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                );
+            if let Some(field) = pen_text_field(tokens, lang, app, avail.width, surface_h, None) {
+                stack = stack.push(field);
+            }
+            stack.into()
+        } else {
+            canvas
+        };
 
         let mut body = column![canvas]
             .spacing(size::S2)
@@ -1653,12 +2922,15 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
         }
         if has_live {
             body = body.push(
-                container(
-                    button(text(i18n::t(lang, fullscreen_label(fullscreen))).size(12))
-                        .padding([size::S1, size::S3])
-                        .on_press(Message::Stage(StageMsg::SetFullscreen(!fullscreen)))
-                        .style(move |_, status| style::segment(tokens, status, fullscreen)),
-                )
+                container(glyph_button(
+                    Icon::Fullscreen,
+                    color(tokens.text),
+                    14.0,
+                    i18n::t(lang, fullscreen_label(fullscreen)),
+                    Some(Message::Stage(StageMsg::SetFullscreen(!fullscreen))),
+                    tooltip::Position::Top,
+                    move |status| style::segment(tokens, status, fullscreen),
+                ))
                 .width(Length::Fill)
                 .align_x(iced::alignment::Horizontal::Right),
             );
@@ -1803,7 +3075,7 @@ fn grid_cell(avail: iced::Size, cols: usize, rows: usize) -> iced::Size {
 }
 
 /// One grid cell at an explicit size: a decoded picture inset inside a framed
-/// slate card and labelled bottom-left, or the camera-less card for a publisher
+/// card and labelled bottom-left, or the camera-less card for a publisher
 /// with no picture yet. The frame is drawn around the picture, not under it, so a
 /// room reads as a grid of cards rather than one black slab with floating names.
 fn grid_cell_widget<'a>(
@@ -1816,7 +3088,7 @@ fn grid_cell_widget<'a>(
 ) -> Element<'a, Message> {
     let (content, absent): (Element<'a, Message>, bool) = match tile {
         GalleryTile::Picture(named) => (labelled_tile(tokens, named, reactions), false),
-        GalleryTile::Placeholder(card) => (placeholder_card(&card), true),
+        GalleryTile::Placeholder(card) => (placeholder_card(tokens, &card), true),
     };
     container(content)
         .width(Length::Fixed(cell.width))
@@ -1931,11 +3203,13 @@ fn labelled_tile<'a>(
     stack.into()
 }
 
-/// The participant's name in a dark pill, sized for one line over a video tile.
-/// The pill's own background is what keeps white ink legible on a bright frame as
-/// well as a black one.
+/// The participant's name in a pill sized for one line over a video tile. The
+/// pill's own fill and ink are mode-aware (frosted white over the light silver,
+/// the translucent dark pill at night), so the name stays legible on a bright
+/// frame as well as a black one; the container passes its ink down, so the text
+/// carries no colour of its own.
 fn name_pill<'a>(tokens: Tokens, name: &str) -> Element<'a, Message> {
-    container(text(one_line(name)).size(11).color(iced::Color::WHITE))
+    container(text(one_line(name)).size(11))
         .padding([size::S1, size::S2])
         .style(move |_| style::name_pill(tokens))
         .into()
@@ -2108,19 +3382,26 @@ fn reaction_icon<'a>(kind: ReactionKind, size: f32, alpha: f32) -> Element<'a, M
         .into()
 }
 
-/// A publisher's card when their camera has no picture yet: their initials,
-/// centred, with their display name underneath. The enclosing
-/// `style::tile_absent` container supplies the slate background and visible
+/// A publisher's card when their camera has no picture yet: their initials in
+/// an avatar circle, centred, with their display name underneath. The enclosing
+/// `style::tile_absent` container supplies the tile background and visible
 /// border, so the cell reads as a participant rather than a hole in the grid or a
-/// raw black rectangle; no fake picture is drawn. The card is dark in both modes,
-/// so its ink is white rather than a surface token that assumes what is behind it.
-fn placeholder_card<'a>(card: &tile::Placeholder) -> Element<'a, Message> {
+/// raw black rectangle; no fake picture is drawn. The circle and ink follow the
+/// mode (`style::tile_avatar`/`style::tile_ink`): a white disc with dark initials
+/// on the light tile, the slate disc with light initials at night.
+fn placeholder_card<'a>(tokens: Tokens, card: &tile::Placeholder) -> Element<'a, Message> {
+    let avatar = container(text(card.initials()).size(26))
+        .width(Length::Fixed(64.0))
+        .height(Length::Fixed(64.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| style::tile_avatar(tokens));
     container(
         column![
-            text(card.initials()).size(28).color(iced::Color::WHITE),
+            avatar,
             text(one_line(&card.name))
                 .size(12)
-                .color(iced::Color::from_rgba(1.0, 1.0, 1.0, 0.75)),
+                .color(color(tokens.text_muted)),
         ]
         .spacing(size::S1)
         .align_x(Alignment::Center),
@@ -2138,12 +3419,53 @@ fn placeholder_card<'a>(card: &tile::Placeholder) -> Element<'a, Message> {
 /// iced assigns it, so the tile fits its cell exactly as the image did. The
 /// cover crop that `ContentFit::Cover` used to do is `tile::cover_scale`, in the
 /// shader's texture coordinates.
-fn tile_cell<'a>(tokens: Tokens, tile: Tile) -> Element<'a, Message> {
+///
+/// In fullscreen the picture is the window, so the cell is not a card: no
+/// radius, no fill (see [`picture_style`]). The id is the box the headless
+/// layout test measures against the window.
+fn tile_cell<'a>(tokens: Tokens, tile: Tile, fullscreen: bool) -> Element<'a, Message> {
     container(shader(tile).width(Length::Fill).height(Length::Fill))
+        .id(stage_picture_id())
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| style::tile(tokens))
+        .style(move |_| picture_style(tokens, fullscreen))
         .into()
+}
+
+/// The Stage picture's container, for the headless layout tests.
+pub(crate) fn stage_picture_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-stage-picture")
+}
+
+/// The fullscreen HUD's Pen toggle, for the headless layout tests: the dock
+/// (the pen's usual entry) is hidden in fullscreen, so the HUD is the only way in.
+pub(crate) fn stage_hud_pen_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-stage-hud-pen")
+}
+
+/// The box the whole Stage widget gets in the windowed layout (its picture,
+/// the floating bar and the camera strip). A test compares the picture's box
+/// with this one, so "the picture takes the Stage" is measured against the
+/// real area rather than inferred from the window.
+pub(crate) fn stage_area_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-stage-area")
+}
+
+/// The pure-black field under a fullscreen Stage, so a test can prove the
+/// black layer really spans the window.
+pub(crate) fn fullscreen_field_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-fullscreen-field")
+}
+
+/// The Stage picture's frame: the Stage's rounded card while windowed, and
+/// nothing at all in fullscreen - the picture is the window there, so a 22 px
+/// radius would clip its corners and show the desktop through them.
+fn picture_style(tokens: Tokens, fullscreen: bool) -> iced::widget::container::Style {
+    if fullscreen {
+        style::stage_clear(tokens)
+    } else {
+        style::tile(tokens)
+    }
 }
 
 /// Whether the "echo cancellation off - use headphones" banner is shown.
@@ -2230,7 +3552,9 @@ pub(crate) fn reaction_button_id(kind: ReactionKind) -> iced::widget::Id {
 /// near the dock (the same Stack-over-body shape the share picker uses, at the
 /// bottom instead of centred). A press sends the gesture and closes the
 /// picker; the SFU's broadcast is what draws the badge, so the picker makes
-/// no local claim about delivery.
+/// no local claim about delivery. The gestures are the embedded Fluffy clay
+/// glyphs - the same art the web prototype draws - at the prototype's 40 px,
+/// with their names in tooltips.
 fn reaction_picker_overlay<'a>(tokens: Tokens, lang: Lang) -> Element<'a, Message> {
     let mut gestures = row![].spacing(size::S2).align_y(Alignment::Center);
     for (kind, key) in [
@@ -2240,21 +3564,14 @@ fn reaction_picker_overlay<'a>(tokens: Tokens, lang: Lang) -> Element<'a, Messag
         (ReactionKind::Laugh, K::ReactionLaugh),
     ] {
         gestures = gestures.push(
-            container(
-                button(
-                    column![
-                        reaction_icon(kind, 24.0, 1.0),
-                        text(i18n::t(lang, key))
-                            .size(9)
-                            .color(color(tokens.text_muted)),
-                    ]
-                    .spacing(size::S1)
-                    .align_x(Alignment::Center),
-                )
-                .padding([size::S1, size::S2])
-                .on_press(Message::SendReaction(kind))
-                .style(move |_, status| style::segment(tokens, status, false)),
-            )
+            container(tip(
+                button(svg_icon(fluffy_reaction(kind), 40.0))
+                    .padding(size::S1)
+                    .on_press(Message::SendReaction(kind))
+                    .style(move |_, status| style::segment(tokens, status, false)),
+                i18n::t(lang, key),
+                tooltip::Position::Top,
+            ))
             .id(reaction_button_id(kind)),
         );
     }
@@ -2277,6 +3594,16 @@ fn reaction_picker_overlay<'a>(tokens: Tokens, lang: Lang) -> Element<'a, Messag
         .align_x(iced::alignment::Horizontal::Center)
         .align_y(iced::alignment::Vertical::Bottom)
         .into()
+}
+
+/// The Fluffy glyph for one gesture: the picker's art, embedded in the crate.
+fn fluffy_reaction(kind: ReactionKind) -> Icon {
+    match kind {
+        ReactionKind::ThumbsUp => Icon::FluffyThumbsUp,
+        ReactionKind::Clap => Icon::FluffyClap,
+        ReactionKind::Heart => Icon::FluffyHeart,
+        ReactionKind::Laugh => Icon::FluffyLaugh,
+    }
 }
 
 /// The overflow lane: reactions from senders with no decoded tile on screen
@@ -2328,21 +3655,42 @@ fn reaction_lane<'a>(tokens: Tokens, app: &'a App) -> Option<Element<'a, Message
     Some(lane.into())
 }
 
-/// The dock microphone level bar: a fixed track with a fill proportional to the
-/// live capture level. The number comes from the media handle's lock-free slot,
-/// so a redraw is the only cost of drawing it. The fill takes an id of its own
-/// so a test measures the fill's width, not the constant track.
+/// The dock microphone level: the prototype's four-bar equalizer over a red
+/// level baseline. The number comes from the media handle's lock-free slot, so a
+/// redraw is the only cost of drawing it. The baseline carries the fill's id and
+/// its width is the level, so a test measures the level itself; the four bars
+/// light as the level passes them.
 fn mic_meter(tokens: Tokens, level: f32) -> Element<'static, Message> {
-    // The meter's drawn width, in logical pixels: wide enough for a word to rise
-    // above the floor, narrow enough to sit under a dock button. The bar's height
-    // is a hairline that still shows fill against the track.
+    // The meter's drawn width, in logical pixels, and the prototype's four bar
+    // heights (`.mic-meter span`).
     const WIDTH: f32 = 56.0;
-    const HEIGHT: f32 = 6.0;
-    let fill = WIDTH * level.clamp(0.0, 1.0);
-    container(
+    const BARS: [f32; 4] = [6.0, 11.0, 8.0, 12.0];
+    let level = level.clamp(0.0, 1.0);
+    let lit = (level * BARS.len() as f32).round() as usize;
+    let mut bars = row![]
+        .spacing(3.0)
+        .align_y(Alignment::End)
+        .height(Length::Fixed(12.0));
+    for (index, height) in BARS.iter().enumerate() {
+        bars = bars.push(
+            container(
+                iced::widget::Space::new()
+                    .width(Length::Fixed(2.5))
+                    .height(Length::Fixed(*height)),
+            )
+            .style(move |_| {
+                if index < lit {
+                    style::meter_fill(tokens)
+                } else {
+                    style::meter_track(tokens)
+                }
+            }),
+        );
+    }
+    let baseline = container(
         row![
             container(iced::widget::Space::new().height(Length::Fill))
-                .width(Length::Fixed(fill))
+                .width(Length::Fixed(WIDTH * level))
                 .id(dock_control_id("mic-meter-fill"))
                 .style(move |_| style::meter_fill(tokens)),
             iced::widget::Space::new().width(Length::Fill),
@@ -2350,10 +3698,82 @@ fn mic_meter(tokens: Tokens, level: f32) -> Element<'static, Message> {
         .height(Length::Fill),
     )
     .width(Length::Fixed(WIDTH))
-    .height(Length::Fixed(HEIGHT))
-    .id(dock_control_id("mic-meter"))
-    .style(move |_| style::meter_track(tokens))
-    .into()
+    .height(Length::Fixed(2.0))
+    .style(move |_| style::meter_track(tokens));
+    container(column![bars, baseline].spacing(2.0))
+        .padding([size::S1, size::S2])
+        .width(Length::Fixed(WIDTH + 2.0 * size::S2))
+        .height(Length::Fixed(24.0))
+        .id(dock_control_id("mic-meter"))
+        .style(move |_| style::glass_pill(tokens))
+        .into()
+}
+
+/// A duration as the dock's tabular HH:MM:SS clock: every field zero-padded to
+/// two digits, so the row never shifts as the seconds tick.
+fn format_hms(ms: u64) -> String {
+    let total = ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        total / 3600,
+        (total / 60) % 60,
+        total % 60
+    )
+}
+
+/// The dock microphone's face from the send path's reply: the label (the action
+/// a press takes), whether the control reads "off" (the dashed red pill) and its
+/// glyph. Pure, so the three states - sending, self-muted, host-muted - are
+/// pinned without a window; the icon-only button draws exactly this.
+fn mic_face(mic: crate::media::MicReply) -> (K, bool, Icon) {
+    if !mic.control_enabled {
+        (K::RoomMicHostMuted, true, Icon::MicOff)
+    } else if !mic.sending {
+        // Down for any reason - a self-mute, or an allow-mode host mute the
+        // participant may still spend - so the action is to unmute.
+        (K::RoomMicUnmute, true, Icon::MicOff)
+    } else {
+        (K::RoomMicMute, false, Icon::Mic)
+    }
+}
+
+/// The camera toggle's face: the label is the action, and an off camera draws
+/// the dashed pill with the crossed-out glyph.
+fn cam_face(on: bool) -> (K, bool, Icon) {
+    if on {
+        (K::RoomCam, false, Icon::Cam)
+    } else {
+        (K::RoomCamOff, true, Icon::CamOff)
+    }
+}
+
+/// The hand control's label: the action a press takes.
+fn hand_label(raised: bool) -> K {
+    if raised {
+        K::RoomLowerHand
+    } else {
+        K::RoomRaiseHand
+    }
+}
+
+/// The dock's state that is not a control's own: the roster count, the unread
+/// chat, the invite-copy feedback, and what the surrounding layout is doing.
+/// Bundled so the dock's long argument list grows by one, not by six.
+struct DockMeta {
+    /// The room's roster size, for the Participants badge.
+    people: usize,
+    /// Unread chat lines, for the dot on the Chat control.
+    chat_unread: usize,
+    /// Whether the last copy was the invite link, so the button reads
+    /// "Copied!" for the same window the model keeps it.
+    copied: bool,
+    /// Whether there is an invitation link to copy at all (`app.share`).
+    invite_link: bool,
+    /// Whether the side drawer is open: the right cluster is hidden then, so
+    /// the dock never overflows the narrowed stage.
+    panel_open: bool,
+    /// Whether the window is fullscreen, for the layout control.
+    fullscreen: bool,
 }
 
 /// The floating dock. Leaving is the one control a meeting cannot do without.
@@ -2364,6 +3784,9 @@ fn mic_meter(tokens: Tokens, level: f32) -> Element<'static, Message> {
 /// capture will actually do: red and "Unmute" while muted, plain and "Mute"
 /// while sending, and disabled under a strict host mute the participant cannot
 /// clear. The name on the left is the participant's own.
+///
+/// The bar is the prototype's three-zone dock: the clock and level at the left,
+/// the glass control pill in the middle, and the collab cluster at the right.
 #[allow(clippy::too_many_arguments)]
 fn dock<'a>(
     tokens: Tokens,
@@ -2391,54 +3814,28 @@ fn dock<'a>(
     // `crate::whiteboard::open_blocked`).
     wb_open: bool,
     wb_blocked: bool,
+    // Whether the always-on pen is armed (`app.pen.armed`): the Pen control
+    // reads pressed and the floating pen dock is drawn only then.
+    pen_armed: bool,
     // Breakout rooms: whether the control is drawn at all (a host always; a
     // member only while the session lets them act) and whether the manager
     // panel is open.
     breakout_visible: bool,
     breakout_open: bool,
+    // The right cluster's badges and the invite feedback; see [`DockMeta`].
+    meta: DockMeta,
 ) -> Element<'a, Message> {
     let mic = match meeting.mic {
         Some(mic) => {
-            let label = if !mic.control_enabled {
-                K::RoomMicHostMuted
-            } else if !mic.sending {
-                // Down for any reason — a self-mute, or an allow-mode host mute
-                // the participant may still spend — so the action is to unmute.
-                K::RoomMicUnmute
-            } else {
-                K::RoomMicMute
-            };
-            let mut press = button(text(i18n::t(lang, label)).size(14))
-                .padding([size::S2, size::S6])
-                .style(move |_, status| style::dock_button(tokens, status, mic.sending));
-            if mic.control_enabled {
-                press = press.on_press(Message::ToggleMic);
-            }
-            // Under the button: the level meter and the push-to-talk cue, but
-            // only while talking is the participant's to do. A strict host mute
-            // disables the button, so a cue under it would name a shortcut that
-            // does nothing; the row is left off with the control it teaches.
-            let mut microphone = column![press].spacing(size::S1).align_x(Alignment::Center);
-            if mic.control_enabled {
-                // While the key is held the cue reads "Talking" in the text ink;
-                // otherwise it names the shortcut in the muted ink, so the
-                // control teaches itself rather than hiding a keyboard-only
-                // action.
-                let (cue_key, cue_ink) = if ptt_active {
-                    (K::RoomPttTalking, tokens.text)
-                } else {
-                    (K::RoomPttHint, tokens.text_muted)
-                };
-                microphone = microphone.push(
-                    row![
-                        mic_meter(tokens, mic_level),
-                        text(i18n::t(lang, cue_key)).size(10).color(color(cue_ink)),
-                    ]
-                    .spacing(size::S1)
-                    .align_y(Alignment::Center),
-                );
-            }
-            Some(container(microphone).id(dock_control_id("mic")))
+            let (label, off, icon) = mic_face(mic);
+            let press = mic.control_enabled.then_some(Message::ToggleMic);
+            // The id stays on the pill itself (not the meter beside it), so a
+            // test that presses the microphone presses the button, and the
+            // meter keeps its own ids.
+            Some(
+                container(split_control(tokens, lang, icon, off, label, press))
+                    .id(dock_control_id("mic")),
+            )
         }
         None => None,
     };
@@ -2447,23 +3844,19 @@ fn dock<'a>(
     // the media thread reported a supervisor, so a build with no camera backend
     // (or a subscribe-only meeting) shows no control it cannot back. The label is
     // the action, from the supervisor's own state — F9's transitions are visible
-    // here: the button offers to turn the camera on while it is `Off` or
+    // here: the control offers to turn the camera on while it is `Off` or
     // `Paused`, and flips back by itself once a lost device recovers within its
     // attempt budget.
-    // It is drawn neutral in both directions: a camera that is off is a choice,
-    // not the warning a silent microphone is.
     let cam = meeting.camera.as_ref().map(|camera| {
-        let label = if camera.is_on() {
-            K::RoomCam
-        } else {
-            K::RoomCamOff
-        };
-        container(
-            button(text(i18n::t(lang, label)).size(14))
-                .padding([size::S2, size::S6])
-                .on_press(Message::ToggleCam)
-                .style(move |_, status| style::dock_button(tokens, status, true)),
-        )
+        let (label, off, icon) = cam_face(camera.is_on());
+        container(split_control(
+            tokens,
+            lang,
+            icon,
+            off,
+            label,
+            Some(Message::ToggleCam),
+        ))
         .id(dock_control_id("cam"))
     });
 
@@ -2472,30 +3865,29 @@ fn dock<'a>(
     // and camera controls are. Its label is the action the press takes, and its
     // pressed tint follows this client's own hand.
     let hand = meeting.live.as_ref().map(|_| {
-        let label = if hand_raised {
-            K::RoomLowerHand
-        } else {
-            K::RoomRaiseHand
-        };
-        container(
-            button(text(i18n::t(lang, label)).size(14))
-                .padding([size::S2, size::S6])
-                .on_press(Message::ToggleHand)
-                .style(move |_, status| style::dock_button(tokens, status, hand_raised)),
-        )
+        let label = hand_label(hand_raised);
+        container(dock_toggle(
+            tokens,
+            lang,
+            Icon::Hand,
+            label,
+            Some(Message::ToggleHand),
+            !hand_raised,
+        ))
         .id(dock_control_id("hand"))
     });
     // The Reactions control: present once a live room exists (a socket to
     // send on), like the hand beside it. It toggles the picker pill; the
-    // gesture press inside sends. Text-labelled like every dock control, so
-    // the icon-only circles' naming habit carries over.
+    // gesture press inside sends.
     let reactions = meeting.live.as_ref().map(|_| {
-        container(
-            button(text(i18n::t(lang, K::RoomReactions)).size(14))
-                .padding([size::S2, size::S6])
-                .on_press(Message::ToggleReactions)
-                .style(move |_, status| style::dock_button(tokens, status, reactions_open)),
-        )
+        container(dock_toggle(
+            tokens,
+            lang,
+            Icon::React,
+            K::RoomReactions,
+            Some(Message::ToggleReactions),
+            !reactions_open,
+        ))
         .id(dock_control_id("reactions"))
     });
     // The whiteboard control: present once a live room exists, like the hand
@@ -2509,25 +3901,34 @@ fn dock<'a>(
         } else {
             K::WbWhiteboard
         };
-        let mut press = button(text(i18n::t(lang, label)).size(14))
-            .padding([size::S2, size::S6])
-            .style(move |_, status| style::dock_button(tokens, status, wb_open));
-        if !wb_blocked {
-            press = press.on_press(Message::Whiteboard(WbMsg::Toggle));
-        }
-        container(press).id(dock_control_id("whiteboard"))
+        let press = (!wb_blocked).then_some(Message::Whiteboard(WbMsg::Toggle));
+        container(dock_toggle(tokens, lang, Icon::Wb, label, press, !wb_open))
+            .id(dock_control_id("whiteboard"))
     });
+    // The always-on pen: while the floating dock is hidden this is the only
+    // way in. Pressed = armed; pressing again puts the dock away and leaves
+    // the ink layer inert (existing strokes stay on screen).
+    let pen = container(dock_toggle(
+        tokens,
+        lang,
+        Icon::Pen,
+        K::WbPen,
+        Some(Message::Pen(PenMsg::Tool(PenTool::Pen))),
+        !pen_armed,
+    ))
+    .id(dock_control_id("pen"));
     // The Breakout Rooms control: present for a host from the moment a room is
     // live (it is the way to open a session at all), and for a member only
-    // while a session is active and lets them act. Text-labelled like every
-    // dock control.
+    // while a session is active and lets them act.
     let breakout = breakout_visible.then(|| {
-        container(
-            button(text(i18n::t(lang, K::BreakoutDock)).size(14))
-                .padding([size::S2, size::S6])
-                .on_press(Message::Breakout(BreakoutMsg::ToggleManager))
-                .style(move |_, status| style::dock_button(tokens, status, breakout_open)),
-        )
+        container(dock_toggle(
+            tokens,
+            lang,
+            Icon::Breakout,
+            K::BreakoutDock,
+            Some(Message::Breakout(BreakoutMsg::ToggleManager)),
+            !breakout_open,
+        ))
         .id(dock_control_id("breakout"))
     });
     // The screen-share control, the third of the dock's publisher switches.
@@ -2545,13 +3946,16 @@ fn dock<'a>(
         } else {
             (K::RoomShare, false)
         };
-        let mut press = button(text(i18n::t(lang, label)).size(14))
-            .padding([size::S2, size::S6])
-            .style(move |_, status| style::dock_button(tokens, status, active));
-        if screen.control && !screen.claiming {
-            press = press.on_press(Message::ToggleShare);
-        }
-        container(press).id(dock_control_id("share"))
+        let press = (screen.control && !screen.claiming).then_some(Message::ToggleShare);
+        container(dock_toggle(
+            tokens,
+            lang,
+            Icon::Share,
+            label,
+            press,
+            !active,
+        ))
+        .id(dock_control_id("share"))
     });
 
     // One line of share feedback, above the controls it explains rather than in
@@ -2660,13 +4064,8 @@ fn dock<'a>(
             }),
     };
 
-    let leave = container(
-        button(text(i18n::t(lang, K::RoomLeave)).size(14))
-            .padding([size::S2, size::S6])
-            .on_press(Message::LeaveMeeting)
-            .style(move |_, status| style::dock_button(tokens, status, false)),
-    )
-    .id(dock_control_id("leave"));
+    let leave = container(dock_leave_toggle(tokens, lang, Message::LeaveMeeting))
+        .id(dock_control_id("leave"));
     // The directive's "headset-only mode with a visible warning", made visible.
     // The shipped canceller is now AEC3, so the banner is off by default; it is
     // about the audio path the media thread actually selected, so it stands only
@@ -2731,35 +4130,176 @@ fn dock<'a>(
         None
     };
 
-    let controls = row![
-        mic, cam, hand, reactions, whiteboard, breakout, share, leave
-    ]
-    .spacing(size::S2)
-    .align_y(Alignment::Center);
-
-    let mut bar = row![text(&meeting.name).size(13), echo_off]
-        .spacing(size::S3)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-    // The cue sits beside the name, left of the controls strip the layout tests
-    // pin, so it never overlaps a control there.
-    if let Some(cue) = share_audio_cue {
-        bar = bar.push(cue);
+    // -- the three zones -----------------------------------------------------
+    // Left: who is here, the meeting clock, and the microphone's own level and
+    // shortcut cue. The prototype's `.dock-left`.
+    let mut left = row![].spacing(size::S2).align_y(Alignment::Center);
+    left = left.push(text(&meeting.name).size(12));
+    if let Some(live) = &meeting.live {
+        let elapsed = crate::app::reaction_now_ms().saturating_sub(live.joined_ms);
+        left =
+            left.push(container(text(format_hms(elapsed)).size(12)).id(dock_control_id("clock")));
     }
-    bar = bar.push(iced::widget::Space::new().width(Length::Fill));
-    bar = bar.push(controls);
+    if let Some(mic) = meeting.mic {
+        left = left.push(mic_meter(tokens, mic_level));
+        // The push-to-talk cue belongs with the meter, and only while talking
+        // is the participant's to do: a strict host mute disables the control,
+        // so a cue beside it would name a shortcut that does nothing.
+        if mic.control_enabled {
+            let (cue_key, cue_ink) = if ptt_active {
+                (K::RoomPttTalking, tokens.text)
+            } else {
+                (K::RoomPttHint, tokens.text_muted)
+            };
+            left = left.push(text(i18n::t(lang, cue_key)).size(10).color(color(cue_ink)));
+        }
+    }
+    // The system-audio cue sits with the level, not among the switches: it is
+    // a state readout of the running share, not another control.
+    if let Some(cue) = share_audio_cue {
+        left = left.push(cue);
+    }
 
-    // The share status is one line above the controls; with none, the dock is
-    // the single row it always was, so the common case costs no height.
-    let inner: Element<'a, Message> = match share_status {
-        Some(line) => column![
-            container(line).width(Length::Fill).id(dock_status_id()),
-            bar
+    // Centre: the glass control pill. The mic and camera splits lead, the
+    // publisher switches follow, and Leave keeps its lacquer at the end.
+    let sep = || -> Element<'a, Message> {
+        container(
+            iced::widget::Space::new()
+                .width(Length::Fixed(1.0))
+                .height(Length::Fixed(22.0)),
+        )
+        .style(move |_| style::split_hairline(tokens))
+        .into()
+    };
+    let mut pill = row![mic, cam].spacing(size::S1).align_y(Alignment::Center);
+    pill = pill.push(sep());
+    for control in [share, whiteboard, Some(pen), reactions, hand] {
+        pill = pill.push(control);
+    }
+    if let Some(control) = breakout {
+        pill = pill.push(sep());
+        pill = pill.push(control);
+    }
+    pill = pill.push(sep());
+    pill = pill.push(leave);
+    let centre = container(pill)
+        .padding([size::S1, size::S2])
+        .style(move |_| style::glass_pill(tokens));
+
+    // Right: the collab cluster (Participants with its count, Chat with its
+    // unread dot, the invite copy and the layout control). Hidden while the
+    // drawer is open: it would only repeat the drawer's own tabs, and the dock
+    // would overflow the narrowed stage.
+    let right: Element<'a, Message> = if meta.panel_open {
+        iced::widget::Space::new().into()
+    } else {
+        let copy_icon = if meta.copied { Icon::Check } else { Icon::Link };
+        let copy_press = meta
+            .invite_link
+            .then_some(Message::ShareCopy(CopyKind::Link));
+        let copy_label = if meta.copied {
+            i18n::t(lang, K::ShareCopied)
+        } else {
+            i18n::t(lang, K::RoomCopyInvite)
+        };
+        row![
+            container(tip(
+                button(badged_icon(
+                    tokens,
+                    Icon::People,
+                    color(tokens.text),
+                    16.0,
+                    meta.people,
+                ))
+                .padding(size::S2)
+                .on_press(Message::TogglePanel(PanelTab::People))
+                .style(move |_, status| style::dock_button(tokens, status, true)),
+                i18n::t(lang, K::RoomPeople),
+                tooltip::Position::Top,
+            ))
+            .id(dock_control_id("people")),
+            container(tip(
+                button(dotted_icon(
+                    tokens,
+                    Icon::Chat,
+                    color(tokens.text),
+                    16.0,
+                    meta.chat_unread > 0,
+                ))
+                .padding(size::S2)
+                .on_press(Message::TogglePanel(PanelTab::Chat))
+                .style(move |_, status| style::dock_button(tokens, status, true)),
+                i18n::t(lang, K::RoomChat),
+                tooltip::Position::Top,
+            ))
+            .id(dock_control_id("chat")),
+            container(tip(
+                button(control_icon(copy_icon, color(tokens.text), 16.0, 0.0))
+                    .padding(size::S2)
+                    .on_press_maybe(copy_press)
+                    .style(move |_, status| style::dock_button(tokens, status, true)),
+                copy_label,
+                tooltip::Position::Top,
+            ))
+            .id(dock_control_id("copy-invite")),
+            // This control is the fullscreen toggle (the Stage bar has the
+            // same one): name it so, rather than promising a layout change it
+            // does not make.
+            container(tip(
+                button(control_icon(
+                    Icon::Fullscreen,
+                    color(tokens.text),
+                    16.0,
+                    0.0,
+                ))
+                .padding(size::S2)
+                .on_press(Message::Stage(StageMsg::SetFullscreen(!meta.fullscreen)))
+                .style(move |_, status| style::dock_button(tokens, status, true)),
+                i18n::t(lang, fullscreen_label(meta.fullscreen)),
+                tooltip::Position::Top,
+            ))
+            .id(dock_control_id("layout")),
         ]
         .spacing(size::S1)
-        .width(Length::Fill)
-        .into(),
-        None => bar.into(),
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    // The three-zone bar: the prototype's `1fr auto 1fr`, so the control pill
+    // is centred in the dock whatever the two flanks hold.
+    let bar = row![
+        container(left).width(Length::FillPortion(1)),
+        centre,
+        container(right)
+            .width(Length::FillPortion(1))
+            .align_x(iced::alignment::Horizontal::Right),
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    // The share status and the echo warning are lines above the controls; with
+    // neither, the dock is the single row it always was, so the common case
+    // costs no height.
+    let mut above: Vec<Element<'a, Message>> = Vec::new();
+    if let Some(line) = share_status {
+        above.push(
+            container(line)
+                .width(Length::Fill)
+                .id(dock_status_id())
+                .into(),
+        );
+    }
+    if let Some(echo) = echo_off {
+        above.push(echo);
+    }
+    let inner: Element<'a, Message> = if above.is_empty() {
+        bar.into()
+    } else {
+        column![column(above).spacing(size::S1), bar]
+            .spacing(size::S1)
+            .width(Length::Fill)
+            .into()
     };
 
     container(inner)
@@ -2769,20 +4309,50 @@ fn dock<'a>(
         .into()
 }
 
-/// The drawer's fixed width, in logical pixels. The window is 980 wide, so the
-/// stage keeps roughly 660 beside it — wide enough for a three-up grid — without
-/// the panel crowding it. Fixed so the panel does not resize as messages arrive.
-const DRAWER_W: f32 = 296.0;
+/// The drawer's fixed width, in logical pixels (the prototype's 344 px panel).
+/// The window is 980 wide, so the stage keeps roughly 590 beside it without
+/// the panel crowding it. Fixed so the panel does not resize as messages
+/// arrive.
+const DRAWER_W: f32 = 344.0;
 
 /// The in-meeting side drawer: the participants list or the chat transcript,
-/// beside the stage rather than over it. Its tabs switch face (and the active
-/// tab's own press closes the drawer, like the dock toggles).
+/// beside the stage rather than over it. It floats as an inset card (a margin
+/// from the stage edge, the large radius, the metal edge and the float shadow),
+/// with the prototype's segmented pill tabs in its head. Its tabs switch face
+/// (and the active tab's own press closes the drawer, like the dock toggles).
 fn drawer<'a>(tokens: Tokens, lang: Lang, app: &'a App, tab: PanelTab) -> Element<'a, Message> {
-    let tabs = row![
-        drawer_tab(tokens, lang, tab, PanelTab::People, "people", K::RoomPeople),
-        drawer_tab(tokens, lang, tab, PanelTab::Chat, "chat", K::RoomChat),
+    let tabs = container(
+        row![
+            drawer_tab(
+                tokens,
+                lang,
+                tab,
+                PanelTab::People,
+                "people",
+                K::RoomPeople,
+                Some(app.roster.len())
+            ),
+            drawer_tab(tokens, lang, tab, PanelTab::Chat, "chat", K::RoomChat, None),
+        ]
+        .spacing(2.0),
+    )
+    .padding(3.0)
+    .style(move |_| style::glass_pill(tokens));
+
+    let head = row![
+        tabs,
+        iced::widget::Space::new().width(Length::Fill),
+        tip(
+            button(control_icon(Icon::Close, color(tokens.text), 14.0, 0.0))
+                .padding(size::S1)
+                .on_press(Message::ClosePanel)
+                .style(move |_, status| style::quiet(tokens, status)),
+            i18n::t(lang, K::CommonClose),
+            tooltip::Position::Bottom,
+        ),
     ]
-    .spacing(size::S1)
+    .spacing(size::S2)
+    .align_y(Alignment::Center)
     .width(Length::Fill);
 
     let body: Element<'a, Message> = match tab {
@@ -2790,17 +4360,28 @@ fn drawer<'a>(tokens: Tokens, lang: Lang, app: &'a App, tab: PanelTab) -> Elemen
         PanelTab::Chat => chat_body(tokens, lang, app),
     };
 
-    container(column![tabs, body].spacing(size::S2))
+    let card = container(column![head, body].spacing(size::S2))
         .width(Length::Fixed(DRAWER_W))
         .height(Length::Fill)
         .padding(size::S2)
         .style(move |_| style::drawer(tokens))
-        .id(panel_id())
+        .id(panel_id());
+    // The floating inset: the card keeps its 344 px, and the margin around it
+    // is what makes it a card on the Stage rather than a flush sidebar.
+    container(card)
+        .height(Length::Fill)
+        .padding(iced::Padding {
+            top: size::S3,
+            right: size::S3,
+            bottom: size::S3,
+            left: 0.0,
+        })
         .into()
 }
 
-/// One drawer tab: a segment button, pressed when it is the face showing. The
-/// container carries the `widget::Id` so a test can press a tab by its own box.
+/// One drawer tab: a segment button, pressed when it is the face showing,
+/// with the prototype's 2 px red accent under the active one. The container
+/// carries the `widget::Id` so a test can press a tab by its own box.
 fn drawer_tab<'a>(
     tokens: Tokens,
     lang: Lang,
@@ -2808,12 +4389,40 @@ fn drawer_tab<'a>(
     tab: PanelTab,
     name: &'static str,
     key: K,
+    count: Option<usize>,
 ) -> Element<'a, Message> {
+    let pressed = active == tab;
+    let mut face = row![text(i18n::t(lang, key)).size(12)]
+        .spacing(size::S1)
+        .align_y(Alignment::Center);
+    if let Some(count) = count {
+        face = face.push(
+            container(text(count.to_string()).size(9).color(iced::Color::WHITE))
+                .padding([0.0, 3.0])
+                .style(move |_| style::count_badge(tokens)),
+        );
+    }
+    let accent = container(
+        iced::widget::Space::new()
+            .width(Length::Fill)
+            .height(Length::Fixed(2.0)),
+    )
+    .style(move |_| {
+        if pressed {
+            style::tab_accent(tokens)
+        } else {
+            container::Style::default()
+        }
+    });
     container(
-        button(text(i18n::t(lang, key)).size(12))
-            .padding([size::S1, size::S3])
-            .on_press(Message::TogglePanel(tab))
-            .style(move |_, status| style::segment(tokens, status, active == tab)),
+        column![
+            button(face)
+                .padding([size::S1, size::S3])
+                .on_press(Message::TogglePanel(tab))
+                .style(move |_, status| style::segment(tokens, status, pressed)),
+            accent,
+        ]
+        .spacing(2.0),
     )
     .id(panel_tab_id(name))
     .into()
@@ -3433,10 +5042,9 @@ fn dock_status_line<'a>(
     let mut line = row![text(sentence).size(12).color(color(if danger {
         tokens.danger
     } else {
-        // The dock is a dark bar in both modes: `tokens.text` is black in the
-        // light mode and would paint dark text on the dark bar. The dock's own
-        // ink is what the rest of the bar uses.
-        style::DOCK_INK
+        // The dock is glass now and follows the mode, so its sentence is the
+        // same ink the rest of the bar uses - no separate dock constant.
+        tokens.text
     }))]
     .spacing(size::S2)
     .align_y(Alignment::Center);
@@ -3724,6 +5332,12 @@ pub(crate) fn wb_text_input_id() -> iced::widget::Id {
     iced::widget::Id::from("whiteboard-text-input")
 }
 
+/// The `widget::Id` of the pen's inline text field (focused when the text tool
+/// opens the editor).
+pub(crate) fn pen_text_input_id() -> iced::widget::Id {
+    iced::widget::Id::from("pen-text-input")
+}
+
 /// The `widget::Id` of the annotation viewer's inline text field (focused
 /// when the Text tool opens an edit on the Stage canvas).
 pub(crate) fn ann_text_input_id() -> iced::widget::Id {
@@ -3735,25 +5349,6 @@ pub(crate) fn ann_text_input_id() -> iced::widget::Id {
 /// `add-page`), so a UI test presses it by name rather than by position.
 pub(crate) fn whiteboard_id(name: &str) -> iced::widget::Id {
     iced::widget::Id::from(format!("whiteboard-{name}"))
-}
-
-/// The `widget::Id` of one toolbar tool button.
-pub(crate) fn whiteboard_tool_id(tool: WbTool) -> iced::widget::Id {
-    let name = match tool {
-        WbTool::Pen => "pen",
-        WbTool::Highlighter => "highlighter",
-        WbTool::Arrow => "arrow",
-        WbTool::Rect => "rect",
-        WbTool::Text => "text",
-        WbTool::Laser => "laser",
-        WbTool::Eraser => "eraser",
-    };
-    whiteboard_id(&format!("tool-{name}"))
-}
-
-/// The `widget::Id` of one toolbar colour swatch, by palette index.
-pub(crate) fn whiteboard_color_id(index: usize) -> iced::widget::Id {
-    iced::widget::Id::from(format!("whiteboard-color-{index}"))
 }
 
 /// The `widget::Id` of one filmstrip page thumb (0-based page).
@@ -3936,31 +5531,40 @@ pub(crate) fn device_picker_row_id(kind: DeviceKind, slot: usize) -> iced::widge
     iced::widget::Id::from(format!("meeting-device-picker-{}-{slot}", kind.key()))
 }
 
-/// The device modal: three sections — microphones, speakers, cameras — each
+/// How far above the window's bottom edge the quick device popover floats: the
+/// dock's height plus a margin, so it is anchored above the mic/cam carets that
+/// open it rather than covering them.
+const QUICK_POPOVER_CLEARANCE: f32 = 96.0;
+
+/// The device popover: three sections — microphones, speakers, cameras — each
 /// with a "System default" row first and the machine's devices under it, the
 /// active one marked, and a one-line fallback notice when a switch landed
-/// elsewhere. The panel mirrors the share picker's shape so the two overlays
-/// read alike.
+/// elsewhere. The prototype's 310 px `.device-popover`, anchored above the
+/// dock's device carets.
 pub(crate) fn device_picker<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     let header = row![
-        text(i18n::t(lang, K::RoomDevicesTitle)).size(14),
+        text(i18n::t(lang, K::RoomDevicesTitle)).size(13),
         iced::widget::Space::new().width(Length::Fill),
-        container(
-            button(text(i18n::t(lang, K::RoomSharePickerRefresh)).size(12))
-                .padding([size::S1, size::S2])
+        container(tip(
+            button(control_icon(Icon::Refresh, color(tokens.text), 13.0, 0.0))
+                .padding(size::S1)
                 .on_press(Message::RefreshDevices)
-                .style(move |_, status| style::outlined(tokens, status)),
-        )
+                .style(move |_, status| style::quiet(tokens, status)),
+            i18n::t(lang, K::RoomSharePickerRefresh),
+            tooltip::Position::Bottom,
+        ))
         .id(device_picker_refresh_id()),
-        container(
-            button(text(i18n::t(lang, K::CommonClose)).size(12))
-                .padding([size::S1, size::S2])
+        container(tip(
+            button(control_icon(Icon::Close, color(tokens.text), 13.0, 0.0))
+                .padding(size::S1)
                 .on_press(Message::CloseDevices)
-                .style(move |_, status| style::outlined(tokens, status)),
-        )
+                .style(move |_, status| style::quiet(tokens, status)),
+            i18n::t(lang, K::CommonClose),
+            tooltip::Position::Bottom,
+        ))
         .id(device_picker_cancel_id()),
     ]
-    .spacing(size::S2)
+    .spacing(size::S1)
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
@@ -4007,16 +5611,24 @@ pub(crate) fn device_picker<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Ele
         .spacing(size::S2)
         .width(Length::Fill),
     )
-    .width(Length::Fixed(460.0))
-    .padding(size::S4)
-    .style(move |_| style::inset(tokens))
+    .width(Length::Fixed(310.0))
+    .padding(size::S3)
+    .style(move |_| style::quick_popover(tokens))
     .id(device_picker_id());
 
+    // Anchored above the dock's device carets, not centred: the popover is a
+    // extension of the control that opens it.
     container(panel)
         .width(Length::Fill)
         .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
+        .padding(iced::Padding {
+            top: 0.0,
+            right: size::S4,
+            bottom: QUICK_POPOVER_CLEARANCE,
+            left: size::S4,
+        })
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Bottom)
         .into()
 }
 
@@ -4143,11 +5755,28 @@ fn breakout_small_button<'a>(
 ) -> Element<'a, Message> {
     let mut control = button(text(label).size(11))
         .padding([size::S1, size::S2])
-        .style(move |_, status| style::segment(tokens, status, active));
+        // A chosen chip is the lacquer (the prototype's `.chip-opt.on`); the
+        // rest are the chrome face.
+        .style(move |_, status| {
+            if active {
+                style::filled(tokens, status)
+            } else {
+                style::outlined(tokens, status)
+            }
+        });
     if let Some(message) = press {
         control = control.on_press(message);
     }
     control.into()
+}
+
+/// The manager's primary action: the lacquer CTA (the prototype's `.cta-btn`).
+fn breakout_cta<'a>(tokens: Tokens, label: String, press: Message) -> Element<'a, Message> {
+    button(text(label).size(12))
+        .padding([size::S1, size::S3])
+        .on_press(press)
+        .style(move |_, status| style::filled(tokens, status))
+        .into()
 }
 
 /// A muted section heading inside the manager.
@@ -4346,11 +5975,10 @@ fn breakout_setup_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<
         }
     }
 
-    body = body.push(breakout_small_button(
+    body = body.push(breakout_cta(
         tokens,
         i18n::t(lang, K::BreakoutOpen).to_string(),
-        Some(Message::Breakout(BreakoutMsg::OpenSession)),
-        false,
+        Message::Breakout(BreakoutMsg::OpenSession),
     ));
     body.into()
 }
@@ -4514,7 +6142,7 @@ fn breakout_help_alerts<'a>(
 fn breakout_manager<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     let ui = &app.breakout;
     let header = row![
-        text(i18n::t(lang, K::BreakoutTitle)).size(14),
+        text(i18n::t(lang, K::BreakoutTitle)).size(16),
         text(if ui.tree.active {
             i18n::t(lang, K::BreakoutActive)
         } else {
@@ -4523,10 +6151,14 @@ fn breakout_manager<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a,
         .size(11)
         .color(color(tokens.text_muted)),
         iced::widget::Space::new().width(Length::Fill),
-        button(text(i18n::t(lang, K::CommonClose)).size(12))
-            .padding([size::S1, size::S2])
-            .on_press(Message::Breakout(BreakoutMsg::CloseManager))
-            .style(move |_, status| style::outlined(tokens, status)),
+        tip(
+            button(control_icon(Icon::Close, color(tokens.text), 14.0, 0.0))
+                .padding(size::S1)
+                .on_press(Message::Breakout(BreakoutMsg::CloseManager))
+                .style(move |_, status| style::quiet(tokens, status)),
+            i18n::t(lang, K::CommonClose),
+            tooltip::Position::Bottom,
+        ),
     ]
     .spacing(size::S2)
     .align_y(Alignment::Center)
@@ -4560,7 +6192,7 @@ fn breakout_manager<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a,
     let panel = container(panel)
         .width(Length::Fixed(560.0))
         .padding(size::S4)
-        .style(move |_| style::inset(tokens))
+        .style(move |_| style::metal_card(tokens))
         .id(breakout_panel_id());
     container(panel)
         .width(Length::Fill)
@@ -4572,7 +6204,8 @@ fn breakout_manager<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a,
 
 /// The room-switch overlay: covers the meeting while the old room drains and
 /// the target joins, so a stale control is never offered (the handlers guard
-/// them as well).
+/// them as well). The prototype's 340 px `.transition-card`: the mark, the
+/// sentence, and a slow indeterminate loader.
 fn breakout_transition_overlay<'a>(
     tokens: Tokens,
     lang: Lang,
@@ -4588,17 +6221,29 @@ fn breakout_transition_overlay<'a>(
             None => i18n::t(lang, K::BreakoutReconnecting).to_string(),
         }
     };
+    let phase = (crate::app::reaction_now_ms() % 2200) as f32 / 2200.0;
+    let loader = canvas::Canvas::new(SlowLoader {
+        ink: color(tokens.red_hi),
+        track: color(tokens.surface_3),
+        phase,
+    })
+    .width(Length::Fixed(120.0))
+    .height(Length::Fixed(3.0));
     let card = container(
         column![
+            crate::ui::icons::svg_icon(Icon::RoomLogo, 58.0),
             text(sentence).size(16),
             text(i18n::t(lang, K::BreakoutPleaseWait))
-                .size(11)
+                .size(12)
                 .color(color(tokens.text_muted)),
+            loader,
         ]
-        .spacing(size::S2),
+        .spacing(size::S2)
+        .align_x(Alignment::Center),
     )
-    .padding(size::S5)
-    .style(move |_| style::card(tokens));
+    .width(Length::Fixed(340.0))
+    .padding([size::S6, size::S5])
+    .style(move |_| style::metal_card(tokens));
     container(card)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -4607,8 +6252,52 @@ fn breakout_transition_overlay<'a>(
         .into()
 }
 
-/// The compact in-breakout bar: the room and its clock, the help request with
-/// its cooldown, and the way back to Main.
+/// The transition card's indeterminate bar: a short segment sweeping a thin
+/// track, the prototype's `.slow-loader`.
+struct SlowLoader {
+    ink: iced::Color,
+    track: iced::Color,
+    /// Where the sweep is, `0.0..=1.0`; the caller derives it from the clock.
+    phase: f32,
+}
+
+impl<Message> canvas::Program<Message> for SlowLoader {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let height = bounds.height.max(1.0);
+        let radius = iced::border::Radius::from(height / 2.0);
+        let track = canvas::Path::rounded_rectangle(
+            iced::Point::new(0.0, 0.0),
+            iced::Size::new(bounds.width, height),
+            radius,
+        );
+        frame.fill(&track, self.track);
+        // The prototype's segment is 42% of the track, sliding from just off
+        // the left edge to just off the right one.
+        let segment = bounds.width * 0.42;
+        let x = -segment + self.phase.clamp(0.0, 1.0) * (bounds.width + segment);
+        let bar = canvas::Path::rounded_rectangle(
+            iced::Point::new(x, 0.0),
+            iced::Size::new(segment, height),
+            radius,
+        );
+        frame.fill(&bar, self.ink);
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The compact in-breakout bar: the room and its title, the clock, the help
+/// request with its cooldown, and the red way back to Main, in one glass pill
+/// (the prototype's `.hud-bar`).
 fn breakout_hud<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Option<Element<'a, Message>> {
     let ui = &app.breakout;
     if !ui.in_breakout() {
@@ -4622,19 +6311,19 @@ fn breakout_hud<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Option<Element<
         // spends the danger token.
         TimerTone::Danger => tokens.danger,
     };
-    let pill = container(
-        text(i18n::fill(
-            i18n::t(lang, K::BreakoutRoomPill),
-            &[
-                ("k", ui.my_room_index().to_string()),
-                ("time", format_mmss(remaining)),
-            ],
-        ))
-        .size(13)
-        .color(color(ink)),
-    )
-    .padding([size::S1, size::S3])
-    .style(move |_| style::badge(tokens));
+    let index = ui.my_room_index();
+    let title = ui
+        .tree
+        .rooms
+        .iter()
+        .find(|room| room.index == index)
+        .map(|room| room.title.clone())
+        .unwrap_or_default();
+    let room = text(i18n::fill(
+        i18n::t(lang, K::BreakoutHudRoom),
+        &[("k", index.to_string()), ("title", title)],
+    ))
+    .size(12);
 
     let cooldown = ui.help_cooldown_secs(now);
     let help_label = if cooldown > 0 {
@@ -4645,50 +6334,79 @@ fn breakout_hud<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Option<Element<
     } else {
         i18n::t(lang, K::BreakoutAskHelp).to_string()
     };
-    let help = breakout_small_button(
-        tokens,
-        help_label,
-        (cooldown == 0).then_some(Message::Breakout(BreakoutMsg::AskHelp)),
-        false,
+    let help = tip(
+        button(control_icon(Icon::Help, color(tokens.text), 14.0, 0.0))
+            .padding(size::S1)
+            .on_press_maybe((cooldown == 0).then_some(Message::Breakout(BreakoutMsg::AskHelp)))
+            .style(move |_, status| style::segment(tokens, status, false)),
+        &help_label,
+        tooltip::Position::Bottom,
     );
-    let back = breakout_small_button(
-        tokens,
-        i18n::t(lang, K::BreakoutReturnMain).to_string(),
-        Some(Message::Breakout(BreakoutMsg::ReturnToMain)),
-        false,
-    );
+    let back = button(text(i18n::t(lang, K::BreakoutReturnMain)).size(11))
+        .padding([size::S1, size::S3])
+        .on_press(Message::Breakout(BreakoutMsg::ReturnToMain))
+        .style(move |_, status| style::filled(tokens, status));
+
     Some(
         container(
-            row![pill, help, back]
-                .spacing(size::S2)
-                .align_y(Alignment::Center),
+            row![
+                room,
+                text(format_mmss(remaining)).size(12).color(color(ink)),
+                help,
+                back
+            ]
+            .spacing(size::S2)
+            .align_y(Alignment::Center),
         )
-        .width(Length::Fill)
+        .padding(iced::Padding {
+            top: size::S1,
+            right: size::S1,
+            bottom: size::S1,
+            left: size::S3,
+        })
+        .style(move |_| style::glass_pill(tokens))
+        .id(breakout_hud_id())
         .into(),
     )
 }
 
-/// The host broadcast, above the stage and out of the controls' way.
+/// The `widget::Id` of the in-breakout HUD pill.
+pub(crate) fn breakout_hud_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-breakout-hud")
+}
+
+/// The host broadcast, above the stage and out of the controls' way: the
+/// megaphone, the sentence, and its dismiss.
 fn breakout_toast<'a>(tokens: Tokens, app: &'a App) -> Option<Element<'a, Message>> {
     let toast = app.breakout.toast.as_ref()?;
     if !toast_alive(toast.started_ms, crate::app::reaction_now_ms()) {
         return None;
     }
     let line = row![
+        control_icon(Icon::Megaphone, color(tokens.text_muted), 15.0, 0.0),
         text(toast.text.as_str()).size(12),
         iced::widget::Space::new().width(Length::Fill),
-        button(text(i18n::t(app.lang, K::CommonClose)).size(11))
-            .padding([size::S1, size::S2])
-            .on_press(Message::Breakout(BreakoutMsg::DismissToast))
-            .style(move |_, status| style::quiet(tokens, status)),
+        tip(
+            button(control_icon(Icon::Close, color(tokens.text), 12.0, 0.0))
+                .padding(size::S1)
+                .on_press(Message::Breakout(BreakoutMsg::DismissToast))
+                .style(move |_, status| style::quiet(tokens, status)),
+            i18n::t(app.lang, K::CommonClose),
+            tooltip::Position::Top,
+        ),
     ]
     .spacing(size::S2)
     .align_y(Alignment::Center)
     .width(Length::Fill);
     Some(
         container(line)
-            .padding([size::S1, size::S3])
-            .style(move |_| style::badge(tokens))
+            .padding(iced::Padding {
+                top: size::S1,
+                right: size::S1,
+                bottom: size::S1,
+                left: size::S3,
+            })
+            .style(move |_| style::glass_pill(tokens))
             .into(),
     )
 }
@@ -4697,6 +6415,43 @@ fn breakout_toast<'a>(tokens: Tokens, app: &'a App) -> Option<Element<'a, Messag
 mod tests {
     use super::*;
     use crate::grid::{Grid, TILE_H, TILE_W, TILES};
+
+    #[test]
+    fn the_dock_faces_flip_with_their_state() {
+        // The icon-only dock keeps the old labels as its faces: the label is the
+        // action a press takes, and "off" is the dashed red pill with the
+        // crossed-out glyph. Pinned here because a tooltip's text is not in the
+        // widget tree a headless test can search (`uitest` finds the controls by
+        // their ids instead).
+        let mic = |sending, control_enabled| {
+            mic_face(crate::media::MicReply {
+                sending,
+                control_enabled,
+            })
+        };
+        assert_eq!(mic(true, true), (K::RoomMicMute, false, Icon::Mic));
+        assert_eq!(mic(false, true), (K::RoomMicUnmute, true, Icon::MicOff));
+        assert_eq!(mic(false, false), (K::RoomMicHostMuted, true, Icon::MicOff));
+        assert_eq!(cam_face(true), (K::RoomCam, false, Icon::Cam));
+        assert_eq!(cam_face(false), (K::RoomCamOff, true, Icon::CamOff));
+        assert_eq!(hand_label(false), K::RoomRaiseHand);
+        assert_eq!(hand_label(true), K::RoomLowerHand);
+    }
+
+    #[test]
+    fn the_dock_clock_is_zero_padded_hms() {
+        // The dock's clock is tabular: every field two digits, so the row does
+        // not shift as the seconds tick.
+        assert_eq!(format_hms(0), "00:00:00");
+        assert_eq!(format_hms(999), "00:00:00");
+        assert_eq!(format_hms(1_000), "00:00:01");
+        assert_eq!(format_hms(59_000), "00:00:59");
+        assert_eq!(format_hms(60_000), "00:01:00");
+        assert_eq!(format_hms(3_600_000), "01:00:00");
+        assert_eq!(format_hms(868_000), "00:14:28");
+        assert_eq!(format_hms(36_000_000), "10:00:00");
+    }
+
     #[test]
     fn reaction_badges_phase_follows_age() {
         // A fresh badge starts at phase ~0 for its sender, grouped under the
@@ -5394,5 +7149,173 @@ mod tests {
                 saved_path: PathBuf::from("saved/a.pdf")
             }
         );
+    }
+
+    #[test]
+    fn fullscreen_never_crops_the_shared_picture() {
+        // Fullscreen is the whole window, and the window is not the picture's
+        // aspect. `Cover` fills it by cropping - a shared sidebar, taskbar or
+        // document header simply leaves the screen - so fullscreen keeps the
+        // room's fit, which opens at `Contain` (the whole picture, letterboxed).
+        // The previous pass forced `Cover` here; this pins it back.
+        assert_eq!(fullscreen_fit(Fit::Contain), Fit::Contain);
+        assert_ne!(
+            fullscreen_fit(Fit::Contain),
+            Fit::Cover,
+            "fullscreen must never crop the shared content"
+        );
+        // The explicit 1:1 zoom is the room's own choice and is left alone (its
+        // pan survives); a stored crop is refused - fullscreen shows the whole
+        // picture.
+        assert_eq!(fullscreen_fit(Fit::Native1to1), Fit::Native1to1);
+        assert_eq!(fullscreen_fit(Fit::Cover), Fit::Contain);
+    }
+
+    #[test]
+    fn the_ink_layer_maps_through_the_letterboxed_picture() {
+        // The pen fits a content rect of the source's aspect into its bounds.
+        // A fullscreen `Contain` Stage letterboxes the picture inside the
+        // window, so the ink must map through the picture's own aspect - the
+        // same rect the shader draws - never the window's, which would put a
+        // stroke outside the picture.
+        let (w, h) = (1180.0_f32, 820.0_f32);
+        let source = Some((1920_u32, 1080_u32));
+        let aspect = ink_aspect(source, w, h);
+        assert!((aspect - 16.0 / 9.0).abs() < 1e-6, "{aspect}");
+        let rect = openroom_client_core::canvas::ContentRect::fit_contain(w, h, aspect);
+        // The picture rect really is letterboxed, so the fixture proves the
+        // mapping matters rather than restating the fix.
+        assert!(rect.h < h - 1.0, "{rect:?}");
+        assert!(
+            (rect.w - w).abs() < 1e-3,
+            "the wide source fills the width: {rect:?}"
+        );
+        // With no source size yet, the box's own aspect is the honest fallback.
+        assert!((ink_aspect(None, 640.0, 360.0) - 16.0 / 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_fullscreen_picture_has_no_frame_and_no_radius() {
+        // The picture is the window in fullscreen: a 22 px radius would clip
+        // its corners and show the desktop through them, and a card fill would
+        // frame a picture that is meant to be edge-to-edge.
+        let tokens = crate::theme::tokens(false);
+        assert_eq!(
+            picture_style(tokens, false).border.radius,
+            iced::border::Radius::from(size::RADIUS_XL)
+        );
+        let full = picture_style(tokens, true);
+        assert_eq!(full.border.radius, iced::border::Radius::default());
+        assert!(
+            full.background.is_none(),
+            "the fullscreen picture is a card"
+        );
+    }
+
+    #[test]
+    fn the_annotation_bar_is_clamped_into_the_stage() {
+        // The bar cannot leave the Stage: the clamp is the Stage minus the
+        // bar's upper-bound size, so a narrow Stage leaves no room to move
+        // rather than a negative extent.
+        assert_eq!(
+            ann_bar_clamp_max(iced::Size::new(1180.0, 820.0)),
+            iced::Point::new(460.0, 768.0)
+        );
+        assert_eq!(
+            ann_bar_clamp_max(iced::Size::new(760.0, 520.0)),
+            iced::Point::new(40.0, 468.0)
+        );
+        assert_eq!(
+            ann_bar_clamp_max(iced::Size::new(400.0, 300.0)),
+            iced::Point::new(0.0, 248.0)
+        );
+        // The default seat is centred at the very top: the foot of the Stage
+        // is where the dock, the camera strip and the call controls live.
+        let seat = ann_bar_default_place(iced::Size::new(1180.0, 820.0));
+        assert_eq!(seat.x, (1180.0 - ANN_CARD_MAX_W) / 2.0);
+        assert_eq!(seat.y, size::S3);
+        // Any Stage height keeps the fixed top inset, never a negative one.
+        assert_eq!(
+            ann_bar_default_place(iced::Size::new(600.0, 40.0)).y,
+            size::S3
+        );
+    }
+
+    #[test]
+    fn a_stored_annotation_seat_is_clamped_into_a_smaller_stage() {
+        // A position saved in a larger window must not strand the bar off
+        // screen when the window shrinks.
+        let small = iced::Size::new(760.0, 520.0);
+        assert_eq!(
+            ann_bar_clamp_place(iced::Point::new(900.0, 700.0), small),
+            ann_bar_clamp_max(small)
+        );
+        assert_eq!(
+            ann_bar_clamp_place(iced::Point::new(20.0, 30.0), small),
+            iced::Point::new(20.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn the_default_annotation_seat_clears_the_foot_of_the_stage() {
+        // Windowed and fullscreen are the same function: the Stage is the
+        // space it got, whatever chrome surrounds it, so checking Stage sizes
+        // covers both layouts.
+        let pen_home = iced::Rectangle::new(
+            crate::pen::DOCK_HOME,
+            iced::Size::new(crate::pen::DOCK_W, crate::pen::DOCK_UNFOLDED_H),
+        );
+        for (w, h) in [(1180.0, 820.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+            let avail = iced::Size::new(w, h);
+            let rect = iced::Rectangle::new(
+                ann_bar_default_place(avail),
+                iced::Size::new(avail.width.min(ANN_CARD_MAX_W), ANN_CARD_MAX_H),
+            );
+            // Inside the viewport.
+            assert!(rect.x >= 0.0 && rect.y >= 0.0, "{rect:?}");
+            assert!(rect.x + rect.width <= avail.width, "{rect:?}");
+            assert!(rect.y + rect.height <= avail.height, "{rect:?}");
+            // Above the dock's band at the foot...
+            assert!(
+                rect.y + rect.height <= avail.height - ANN_TOOLBAR_DOCK_CLEARANCE,
+                "{rect:?} reaches the dock band"
+            );
+            // ... the camera strip ...
+            let strip = iced::Rectangle::new(
+                iced::Point::new(0.0, avail.height - THUMB_H - size::S2),
+                iced::Size::new(avail.width, THUMB_H + size::S2),
+            );
+            assert!(!rect.intersects(&strip), "{rect:?} covers {strip:?}");
+            // ... and the pen dock's home rect.
+            assert!(!rect.intersects(&pen_home), "{rect:?} covers {pen_home:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_space_drag_moves_the_annotation_bar_one_to_one() {
+        let avail = iced::Size::new(1180.0, 820.0);
+        let origin = iced::Point::new(20.0, 20.0);
+        let anchor = iced::Point::new(100.0, 100.0);
+        // A +420/+310 pointer jump (window space) moves the card exactly that
+        // far: the grip's own offset never contracts the travel.
+        assert_eq!(
+            ann_bar_drag_place(origin, anchor, iced::Point::new(520.0, 410.0), avail),
+            iced::Point::new(440.0, 330.0)
+        );
+        // Only the Stage's edge clamps it.
+        assert_eq!(
+            ann_bar_drag_place(origin, anchor, iced::Point::new(10_000.0, 10_000.0), avail),
+            ann_bar_clamp_max(avail)
+        );
+    }
+
+    #[test]
+    fn an_annotation_drag_cancels_to_none() {
+        let mut drag = Some(crate::pen::DragState {
+            anchor: iced::Point::new(100.0, 100.0),
+            origin: iced::Point::new(230.0, 12.0),
+        });
+        ann_bar_drag_end(&mut drag);
+        assert_eq!(drag, None);
     }
 }

@@ -42,6 +42,22 @@ pub struct Tokens {
     pub stage: [u8; 3],
     pub tile_bg: [u8; 3],
     pub danger: [u8; 3],
+    /// The Deep Red lacquer family (the redesign's override layer): the
+    /// primary action, the active control, and the two stops that give the
+    /// fill its liquid-metal horizon.
+    pub red: [u8; 3],
+    pub red_hi: [u8; 3],
+    pub red_lo: [u8; 3],
+    /// The bright signal red for everything that is not Leave: active
+    /// toggles, primary CTAs, selected chips. The deep lacquer above is kept
+    /// for the one irreversible control (Leave Room).
+    pub red_bright: [u8; 3],
+    pub red_bright_hover: [u8; 3],
+    pub red_bright_active: [u8; 3],
+    /// The metal's translucent edge highlight and ambient glow, RGBA because
+    /// they are meant to sit over whatever surface is beneath them.
+    pub rim: [u8; 4],
+    pub glow: [u8; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,13 +83,22 @@ pub const LIGHT: Tokens = Tokens {
     accent: [0x00, 0x00, 0x00],
     accent_hover: [0x22, 0x22, 0x22],
     on_accent: [0xff, 0xff, 0xff],
-    stage: [0x00, 0x00, 0x00],
+    stage: [0xfa, 0xfa, 0xfc],
     tile_bg: [0x09, 0x09, 0x0b],
-    danger: [0xd1, 0x2d, 0x2d],
+    danger: [0xb3, 0x12, 0x1f],
+    red: [0x9e, 0x0f, 0x1f],
+    red_hi: [0xd0, 0x27, 0x37],
+    red_lo: [0x56, 0x06, 0x10],
+    red_bright: [0xff, 0x1e, 0x2d],
+    red_bright_hover: [0xff, 0x33, 0x42],
+    red_bright_active: [0xe6, 0x10, 0x20],
+    rim: [0xff, 0xff, 0xff, 0xf2],
+    glow: [0xff, 0xff, 0xff, 0xff],
 };
 
-/// The dark mode. The stage and the tiles are black in both modes: a meeting on
-/// white would be a different product.
+/// The dark mode. The Stage is the brushed-metal backdrop, so it follows the
+/// mode; the tile *picture* surface stays near-black in both modes (it holds
+/// video), while the gallery card faces follow the mode in `style.rs`.
 pub const DARK: Tokens = Tokens {
     mode: Mode::Dark,
     bg: [0x00, 0x00, 0x00],
@@ -90,9 +115,19 @@ pub const DARK: Tokens = Tokens {
     accent: [0xff, 0xff, 0xff],
     accent_hover: [0xe4, 0xe4, 0xe7],
     on_accent: [0x00, 0x00, 0x00],
-    stage: [0x00, 0x00, 0x00],
+    stage: [0x03, 0x03, 0x04],
     tile_bg: [0x11, 0x11, 0x13],
-    danger: [0xf2, 0x6b, 0x6b],
+    danger: [0xf2, 0x49, 0x5b],
+    red: [0xc4, 0x17, 0x2a],
+    red_hi: [0xf2, 0x49, 0x5b],
+    red_lo: [0x60, 0x07, 0x11],
+    // The bright signal red is the same loud colour in both modes: it is a
+    // statement ("this is doing something"), not a surface.
+    red_bright: [0xff, 0x1e, 0x2d],
+    red_bright_hover: [0xff, 0x33, 0x42],
+    red_bright_active: [0xe6, 0x10, 0x20],
+    rim: [0xff, 0xff, 0xff, 0x33],
+    glow: [0xff, 0xff, 0xff, 0x12],
 };
 
 /// Shape and spacing, in logical pixels. Not per-mode.
@@ -104,8 +139,16 @@ pub const DARK: Tokens = Tokens {
 #[allow(dead_code)]
 pub mod size {
     pub const RADIUS_SM: f32 = 6.0;
+    /// The redesign's small control radius (the prototype's `--radius-sm`).
+    pub const RADIUS_XS: f32 = 10.0;
     pub const RADIUS: f32 = 12.0;
+    /// Inputs, popovers and the mid-size panels (`--radius-md`).
+    pub const RADIUS_MD: f32 = 16.0;
     pub const RADIUS_LG: f32 = 18.0;
+    /// Cards, the drawer, the modal and the whiteboard (`--radius-lg`).
+    pub const RADIUS_XL: f32 = 22.0;
+    /// The floating pen dock's own radius.
+    pub const RADIUS_PEN: f32 = 26.0;
     pub const CONTROL: f32 = 44.0;
     pub const BUTTON: f32 = 46.0;
     pub const TOP_BAR: f32 = 64.0;
@@ -124,6 +167,10 @@ pub mod size {
 
 pub fn color(rgb: [u8; 3]) -> Color {
     Color::from_rgb8(rgb[0], rgb[1], rgb[2])
+}
+
+pub fn color4(rgba: [u8; 4]) -> Color {
+    Color::from_rgba8(rgba[0], rgba[1], rgba[2], f32::from(rgba[3]) / 255.0)
 }
 
 impl Tokens {
@@ -174,9 +221,24 @@ mod tests {
     fn the_two_modes_differ_where_the_design_says_they_do() {
         assert_ne!(LIGHT.bg, DARK.bg);
         assert_ne!(LIGHT.text, DARK.text);
-        // The stage is black in both: a meeting on white is a different product.
-        assert_eq!(LIGHT.stage, DARK.stage);
+        // The stage is the brushed-metal backdrop, so it follows the mode; the
+        // tiles hold video and stay near-black in both.
+        assert_ne!(LIGHT.stage, DARK.stage);
         assert_eq!(LIGHT.tile_bg, [0x09, 0x09, 0x0b]);
+    }
+
+    #[test]
+    fn the_lacquer_runs_highlight_to_shadow_in_both_modes() {
+        // The liquid-metal horizon only reads if the three stops are ordered:
+        // a highlight, the body, then the shadowed underside.
+        for t in [LIGHT, DARK] {
+            let hi = relative_luminance(t.red_hi);
+            let mid = relative_luminance(t.red);
+            let lo = relative_luminance(t.red_lo);
+            assert!(hi > mid && mid > lo, "{t:?}: lacquer stops out of order");
+            // The body is a real red, not a grey: red dominates green/blue.
+            assert!(t.red[0] > t.red[1] && t.red[0] > t.red[2]);
+        }
     }
 
     #[test]

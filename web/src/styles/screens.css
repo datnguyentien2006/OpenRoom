@@ -205,7 +205,7 @@
   padding: 0;
   display: flex;
   flex-direction: column;
-  min-height: calc(100vh - 64px);
+  min-height: calc(100vh - 54px);
   background: var(--stage);
   color: var(--text);
 }
@@ -214,10 +214,10 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
-  height: 56px;
-  min-height: 56px;
-  padding: 0 var(--sp-4);
+  gap: var(--sp-2);
+  height: 46px;
+  min-height: 46px;
+  padding: 0 var(--sp-3);
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   /* One row, always: the prototype's header is a 56 px bar, and a wrap would
@@ -240,7 +240,7 @@
    the prototype draws it, with the copy button carrying the affordance. */
 .room-header .room-code {
   font-family: var(--font-mono);
-  font-size: 0.88rem;
+  font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.02em;
   color: #ffffff;
@@ -261,7 +261,7 @@
   gap: var(--sp-3);
   pointer-events: none;
   font-family: var(--font-mono);
-  font-size: 0.85rem;
+  font-size: 0.74rem;
   letter-spacing: 0.05em;
   color: var(--text-muted);
   /* The prototype's `.timer-badge` inherits normal leading, which is what puts
@@ -301,13 +301,22 @@
   background: var(--stage);
 }
 
+/* While a share owns the stage, the stage is the share: the page pad and the
+   gutter between the stage and the panel are pixels taken off the picture, so
+   they go. Scoped to the live Stage layout - the gallery keeps its 20 px frame
+   and its 1300 px column. */
+.room-body:has(> .stage > #tiles[data-layout="stage"]) {
+  padding: 0;
+  gap: 0;
+}
+
 .room-body.with-panel {
   grid-template-columns: minmax(0, 1fr);
 }
 
 @media (min-width: 900px) {
   .room-body.with-panel {
-    grid-template-columns: minmax(0, 1fr) 340px;
+    grid-template-columns: minmax(0, 1fr) 344px;
   }
 }
 
@@ -317,6 +326,8 @@
   gap: var(--sp-3);
   min-height: 320px;
   min-width: 0;
+  /* The share head floats over the picture: it is positioned against this. */
+  position: relative;
 }
 
 #tiles {
@@ -448,16 +459,29 @@
 }
 
 /* -- screen share / stage ---------------------------------------------------
- * While someone presents, the Stage owns the room: the screen takes ~80% of the
- * height with `object-fit: contain` (a share is read, never cropped), and the
- * cameras shrink into a compact strip beneath it. `data-layout="stage"` is
- * applied by the room view only while `presenter_id` is set.
+ * While someone presents, the Stage owns the room: the screen claims the whole
+ * stage with `object-fit: contain` (a share is read, never cropped), and the
+ * cameras float as a compact strip over its bottom edge. `data-layout="stage"`
+ * is applied by the room view only while `presenter_id` is set.
  */
+/* The share's head floats over the picture instead of owning a row: in the
+   Stage layout every pixel it takes is a pixel off the share. 38 px keeps it
+   ultra-slim; the black glass keeps it readable over a bright screen. */
 .stage-head {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
-  padding: 0 var(--sp-1);
+  gap: var(--sp-2);
+  height: 38px;
+  max-width: calc(100% - 16px);
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(10px);
   color: #f4f4f5;
 }
 
@@ -497,30 +521,75 @@
   background: #27272a;
 }
 
-/* 4fr screen / 1fr strip is the ~80/20 split; the cameras share the strip. */
-#tiles[data-layout="stage"] {
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  grid-template-rows: minmax(0, 4fr) minmax(0, 1fr);
-  align-items: stretch;
+/* The share claims the whole stage. The screen tile is lifted out of flow to
+   fill #tiles, and the cameras become a floating strip over the stage's bottom
+   edge instead of owning a grid track: the old 4fr/1fr split plus gap cost the
+   share 20% of the height (and the strip only ever needs ~88 px). */
+#tiles[data-layout="stage"]:not(:fullscreen) {
+  /* The screen tile and the camera strip position against #tiles. Scoped to
+     the Stage layout: a fullscreen element keeps the browser's own fixed box. */
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-end;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 8px;
+  padding-bottom: 10px;
+  /* No column cap, no centring margin: the share is the whole stage, not a
+     1300 px card floating in it. */
+  width: 100%;
+  max-width: none;
+  margin: 0;
 }
 
-#tiles[data-layout="stage"] > .tile.screen {
-  grid-column: 1 / -1;
-  grid-row: 1;
+/* The picture fills the stage; the cameras float over its bottom edge. */
+#tiles[data-layout="stage"]:not(:fullscreen) > .tile.screen {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: auto;
+  height: auto;
   aspect-ratio: auto;
   max-height: none;
   min-height: 0;
+  /* The stage is the share: no card edge, no radius, no metal hairline around
+     it. Those belong to the gallery tiles. */
+  border: 0;
+  border-radius: 0;
+  background: #000000;
 }
 
-#tiles[data-layout="stage"] > .tile:not(.screen) {
-  grid-row: 2;
-  aspect-ratio: 16 / 9;
-  max-height: 100%;
-  box-shadow: none;
+#tiles[data-layout="stage"]:not(:fullscreen) > .tile.screen::before {
+  display: none;
 }
 
-/* A screen is content, not a face: it is letterboxed, never cropped. */
+/* Each camera is its own chip with a shadow, so the strip stays legible over a
+   bright share without a scrim that would dim the ink layer beneath it. */
+#tiles[data-layout="stage"]:not(:fullscreen) > .tile:not(.screen) {
+  position: relative;
+  z-index: 2;
+  flex: 0 1 156px;
+  width: 156px;
+  min-width: 72px;
+  height: 88px;
+  max-height: 88px;
+  aspect-ratio: auto;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+/* A screen is content, not a face: it is letterboxed, never cropped. The
+   element is the tile's whole box and `contain` does the fitting, so a 360p or
+   720p track scales UP to the stage as well as down - a max-width-only rule
+   would leave a small track at its intrinsic size. */
 #tiles > .tile.screen video {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
   object-fit: contain;
   background: #000000;
 }
@@ -546,10 +615,25 @@
    peer joining cannot detach the fullscreen element. Fullscreened, the room
    shows the screen alone: the strip and every other tile step aside. */
 #tiles:fullscreen {
+  /* True fullscreen on the container: anchored at 0,0 and spanning the whole
+     viewport. `position: fixed; inset: 0` is the same box the browser gives a
+     fullscreen element, stated here so no ancestor's layout can influence it. */
+  position: fixed;
+  inset: 0;
   display: grid;
   grid-template-columns: 1fr;
-  grid-template-rows: 1fr;
+  grid-template-rows: minmax(0, 1fr);
+  align-items: stretch;
   gap: 0;
+  /* The base rule caps the stage at 1300 px and centres it; fullscreen is the
+     viewport, so every one of those has to give way. */
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
   background: #000000;
 }
 
@@ -557,15 +641,71 @@
   display: none;
 }
 
+/* Zero chrome: no border, no radius, no inset - the picture is the viewport. */
 #tiles:fullscreen > .tile.screen {
   grid-column: 1;
   grid-row: 1;
   max-height: none;
-  height: auto;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
   border: 0;
   border-radius: 0;
   aspect-ratio: auto;
   background: #000000;
+}
+
+/* Not even the 1 px metal edge: fullscreen is the picture alone. */
+#tiles:fullscreen > .tile.screen::before {
+  display: none;
+}
+
+/* Fullscreen never crops a share. `cover` would cut the sidebar or the taskbar
+   off a screen, so the only fits are `contain` (Fit, and the default) and the
+   native pixels of 1:1 above. */
+#tiles > .tile.screen.fit video,
+#tiles:fullscreen > .tile.screen video {
+  object-fit: contain;
+}
+
+/* The fullscreen HUD: the only chrome inside the fullscreen element, because
+   it lives there. It fades after 2.5 s idle (room.ts toggles `.hud-idle` on
+   #tiles) and returns on pointer movement; Esc is the browser's own exit. */
+.fs-hud {
+  display: none;
+}
+
+#tiles:fullscreen .fs-hud {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 20;
+  padding: 5px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--glass);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.25), inset 0 1px 0 var(--rim);
+  backdrop-filter: blur(18px);
+  transition: opacity var(--dur-fast) var(--ease-slow);
+}
+
+#tiles:fullscreen.hud-idle .fs-hud {
+  opacity: 0;
+  pointer-events: none;
+}
+
+#tiles:fullscreen .fs-hud .icon-btn {
+  width: 34px;
+  height: 34px;
+}
+
+#tiles:fullscreen .fs-hud .icon-btn svg {
+  width: 17px;
+  height: 17px;
 }
 
 /* The people panel's share block: policy toggle and the moderator's stop. */
@@ -596,21 +736,27 @@
 }
 
 /* The people panel's tabs: Participants and Chat, the mockups' two drawers in
-   one aside. */
+   one aside, drawn as the redesign's segmented pill. */
 .panel-tabs {
   display: flex;
   flex: 1 1 auto;
-  gap: var(--sp-1);
+  gap: 2px;
   min-width: 0;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-subtle);
 }
 
 .panel-tab {
-  padding: 6px var(--sp-3);
+  height: 30px;
+  padding: 0 var(--sp-3);
   border: 0;
   border-radius: 999px;
   background: transparent;
   color: var(--text-muted);
   font: inherit;
+  font-size: 0.8rem;
   font-weight: 650;
   cursor: pointer;
 }
@@ -810,12 +956,13 @@
 
 /* With no tiles at all (capture failed, so not even a local one) the empty
    gallery would still grow and push the prompt to the bottom of the stage; give
-   that space to the prompt so it sits in the middle. */
-.stage:has(#tiles:empty) > .stage-empty {
+   that space to the prompt so it sits in the middle. `#tiles` always holds the
+   fullscreen HUD, so "empty" is "nothing but the HUD". */
+.stage:not(:has(#tiles > :not(#fs-hud))) > .stage-empty {
   flex: 1 1 auto;
 }
 
-.stage:has(#tiles:empty) > #tiles {
+.stage:not(:has(#tiles > :not(#fs-hud))) > #tiles {
   flex: none;
 }
 
@@ -826,23 +973,63 @@
 
 /* -- control bar ------------------------------------------------------------ */
 
-/* The dock floats over the black stage in both themes: translucent ink, one
-   hairline, and a filled white, black-labelled exit. The numbers are the
-   prototype's own — 8 px between 44 px circles, 8/16 px of padding, a 26 px
-   divider — so the dock is one measurable row rather than a composition. */
+/* The dock row is the redesign's 3-zone grid (1fr auto 1fr) at 76 px: the
+   centre keeps the one measurable control bar, and the side zones stay
+   reserved so the bar is optically centred. The meeting clock is still in the
+   room header, where #room-clock/#room-elapsed are painted. */
 .controlbar-wrap {
   position: relative;
-  display: flex;
-  justify-content: center;
-  padding: var(--sp-3) var(--sp-4) var(--sp-5);
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: 64px;
+  padding: 0 var(--sp-4);
   background: var(--stage);
 }
 
+.dock-left,
+.dock-right {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.dock-right {
+  justify-content: flex-end;
+}
+
+.dock-center {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+}
+
+/* Below the dock's own width the three zones collapse to one row: the bar keeps
+   the row and scrolls inside itself instead of pushing the page wide. */
+@media (max-width: 760px) {
+  .controlbar-wrap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dock-left,
+  .dock-right {
+    display: none;
+  }
+}
+
+/* The dock floats over the black stage in both themes: translucent ink, one
+   hairline, and a filled white, black-labelled exit. The proportions are the
+   prototype's, scaled down a notch (38 px circles, 7 px between them, 7/14 px
+   of padding, a 22 px divider) so the bar stays one compact row. */
 .controlbar {
   display: flex;
   align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-4);
+  gap: 7px;
+  padding: 7px 14px;
   background: var(--dock);
   backdrop-filter: blur(16px);
   /* The prototype draws the dock's chrome in `--border-dark`, which in its dark
@@ -863,7 +1050,7 @@
 
 .controlbar .divider {
   width: 1px;
-  height: 26px;
+  height: 22px;
   margin: 0 var(--sp-1);
   background: var(--border);
 }
@@ -873,9 +1060,9 @@
   align-items: center;
   justify-content: center;
   position: relative;
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 50%;
@@ -922,10 +1109,11 @@
   cursor: not-allowed;
 }
 
-/* The prototype draws a 20 px glyph in a 44 px circle. */
+/* The prototype draws a 20 px glyph in a 44 px circle; the dock is now 38 px,
+   so the glyph comes down with it. */
 .controlbar .ctl svg {
-  width: 20px;
-  height: 20px;
+  width: 17px;
+  height: 17px;
 }
 
 /* Muted is the one state the dock tints, and it tints it red. */
@@ -999,6 +1187,23 @@
   text-align: center;
 }
 
+/* The product mark over the hero, at the desktop welcome's 64 px. The share
+   hero repeats it a step smaller. */
+.welcome-hero .hero-mark {
+  display: inline-flex;
+  margin-bottom: var(--sp-4);
+}
+
+.welcome-hero .hero-mark svg {
+  width: 64px;
+  height: 64px;
+}
+
+#view-share .welcome-hero .hero-mark svg {
+  width: 48px;
+  height: 48px;
+}
+
 /* The dashboard's standfirst is the prototype's 800 px column. */
 #view-share .welcome-hero {
   max-width: 800px;
@@ -1012,7 +1217,7 @@
   display: flex;
   flex-direction: column;
   padding: 40px var(--sp-5);
-  min-height: calc(100vh - 64px);
+  min-height: calc(100vh - 54px);
 }
 
 #view-welcome > *,
@@ -1284,8 +1489,8 @@
 
 #share-qr {
   display: block;
-  width: 200px;
-  height: 200px;
+  width: 176px;
+  height: 176px;
   /* A QR that a browser smooths is a QR that scans worse. */
   image-rendering: pixelated;
 }
@@ -1372,7 +1577,7 @@
   border: 1px solid var(--border);
   border-radius: 999px;
   box-shadow: var(--shadow-3);
-  backdrop-filter: blur(16px);
+  backdrop-filter: blur(22px);
 }
 
 .reaction-btn {
@@ -1473,6 +1678,12 @@
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  /* The redesign's whiteboard surface: a dotted work plane under the sheet. */
+  background-image: radial-gradient(rgba(128, 128, 140, 0.28) 1px, transparent 1px);
+  background-size: 22px 22px;
 }
 
 .wb-panel[hidden] {
@@ -1521,7 +1732,7 @@
   position: relative;
   flex: 1 1 auto;
   min-height: 220px;
-  border-radius: var(--radius-sm);
+  border-radius: 22px;
   overflow: hidden;
   background: #26262b;
 }
@@ -1620,23 +1831,55 @@
   cursor: crosshair;
 }
 
+/* The annotation toolbar: solid #4655D5 with white ink and no chrome edge or
+   heavy shadow - the operator's page comment. It floats over the share and is
+   dragged by its grip; room.ts keeps the spot for the session. */
 .ann-bar {
   position: absolute;
-  top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
+  top: 56px;
+  left: 10px;
   z-index: 3;
   display: flex;
   align-items: center;
   gap: var(--sp-2) var(--sp-3);
   max-width: calc(100% - 20px);
-  padding: 6px 10px;
-  border: 1px solid var(--border-dark);
-  border-radius: var(--radius-sm);
-  background: rgba(0, 0, 0, 0.78);
-  backdrop-filter: blur(8px);
-  color: #e4e4e7;
+  padding: 4px 8px 4px 4px;
+  border: 0;
+  border-radius: 12px;
+  background: #4655d5;
+  color: #ffffff;
   flex-wrap: wrap;
+  box-shadow: none;
+}
+
+.ann-bar.dragging {
+  user-select: none;
+}
+
+/* The drag handle: pointer-dragged, clamped to the window, keyboard-movable. */
+.ann-drag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 28px;
+  border-radius: 6px;
+  color: #ffffff;
+  cursor: grab;
+  touch-action: none;
+}
+
+.ann-drag:hover {
+  background: rgba(0, 0, 0, 0.18);
+}
+
+.ann-bar.dragging .ann-drag {
+  cursor: grabbing;
+}
+
+.ann-drag:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
 }
 
 .ann-bar[hidden] {
@@ -1651,7 +1894,6 @@
 }
 
 .ann-viewer[hidden],
-.ann-presenter[hidden],
 .ann-viewonly[hidden] {
   display: none;
 }
@@ -1667,20 +1909,22 @@
   min-height: 28px;
   height: 28px;
   padding: 0 var(--sp-2);
-  border-color: var(--border-dark);
+  border: 0;
   background: transparent;
-  color: #e4e4e7;
+  color: #ffffff;
   font-size: 0.78rem;
 }
 
 .ann-bar .btn:hover:not(:disabled) {
-  background: #27272a;
+  background: rgba(0, 0, 0, 0.18);
 }
 
+/* A dark tint, not a lighter blue: white ink on it stays above AA. */
 .ann-bar .ann-tool[aria-pressed="true"],
 .ann-bar .ann-width[aria-pressed="true"] {
-  background: var(--border-strong);
+  background: rgba(0, 0, 0, 0.28);
   color: #ffffff;
+  box-shadow: none;
 }
 
 .ann-swatches {
@@ -1695,27 +1939,15 @@
 
 .ann-viewonly {
   padding: 3px 10px;
-  border: 1px solid var(--border-dark);
+  border: 0;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.6);
-  color: #d4d4d8;
+  background: rgba(0, 0, 0, 0.22);
+  color: #ffffff;
   font-size: 0.76rem;
   max-width: 340px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.ann-presenter {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2);
-}
-
-.ann-presenter .btn[aria-pressed="true"] {
-  border-color: var(--border-strong);
-  background: #27272a;
 }
 
 /* The inline text entry mirrors the whiteboard's: positioned in the picture
@@ -1789,12 +2021,6 @@
   flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-/* The manager: wider than the other dialogs because a live room list and the
-   setup grid do not fit in 440 px. */
-.breakout-card {
-  width: min(680px, calc(100vw - 32px));
 }
 
 .breakout-head {
@@ -1954,4 +2180,927 @@
 
 .breakout-transition-card h2 {
   margin: 0;
+}
+
+/* ===== LIQUID METAL x DEEP RED (override layer) =====
+ * Additive: base rules keep their values; this layer spends the material
+ * tokens from base.css. See .ui-out/ui-web-desktop/*-redesign.html. */
+
+/* The stage: brushed metal with the prototype's two corner glows. */
+.stage {
+  background:
+    radial-gradient(60% 50% at 18% 8%, var(--glow) 0, transparent 62%),
+    radial-gradient(50% 45% at 90% 92%, var(--glow) 0, transparent 64%),
+    repeating-linear-gradient(115deg, rgba(128, 128, 140, 0.05) 0 2px, transparent 2px 7px),
+    var(--stage-metal);
+}
+
+.controlbar-wrap {
+  background: var(--stage-metal);
+}
+
+.controlbar {
+  background: var(--glass);
+  border-color: var(--border-strong);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), inset 0 1px 0 var(--rim);
+}
+
+.controlbar .ctl {
+  background: var(--chrome);
+  color: var(--text);
+  border-color: var(--border-strong);
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 -1px 0 rgba(0, 0, 0, 0.14), 0 2px 7px rgba(0, 0, 0, 0.16);
+}
+
+.controlbar .ctl:hover:not(:disabled) {
+  background: var(--chrome-hi);
+}
+
+/* A live or off toggle is the flat signal red - bright face, white ink, a red
+   ambient glow, no dark horizon. Leave is the exception below: it is the one
+   irreversible control, so it keeps the reflective lacquer. */
+.controlbar .ctl.on,
+.controlbar .ctl.sharing,
+.controlbar .ctl.off {
+  background: var(--red-bright);
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: var(--red-bright-glow), 0 0 0 1px rgba(255, 30, 45, 0.35);
+}
+
+.controlbar .ctl.on:hover:not(:disabled),
+.controlbar .ctl.sharing:hover:not(:disabled),
+.controlbar .ctl.off:hover:not(:disabled) {
+  background: var(--red-bright-hover);
+}
+
+.controlbar .ctl.on:active:not(:disabled),
+.controlbar .ctl.sharing:active:not(:disabled),
+.controlbar .ctl.off:active:not(:disabled) {
+  background: var(--red-bright-active);
+}
+
+.controlbar .ctl.danger {
+  background: var(--lacquer);
+  color: #ffffff;
+  border-color: var(--red-lo);
+}
+
+.controlbar .ctl.danger:hover:not(:disabled) {
+  background: var(--lacquer);
+  border-color: var(--red-lo);
+  filter: brightness(1.12);
+}
+
+.controlbar .ctl:focus-visible {
+  outline-color: var(--red);
+}
+
+.controlbar .ctl .chat-badge {
+  background: var(--red-hi);
+  color: #ffffff;
+}
+
+.controlbar .divider {
+  background: var(--border-strong);
+}
+
+/* Floating surfaces take the glass face. (The annotation bar is not glass: it
+   is the operator's solid #4655D5, drawn in the annotation section above.) */
+.reaction-picker,
+.reaction-pill,
+.wb-toolbar,
+.wb-pager {
+  background: var(--glass);
+  border-color: var(--border-strong);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), inset 0 1px 0 var(--rim);
+}
+
+.wb-panel,
+.dialog-card,
+.panel,
+.modal-card {
+  position: relative;
+  border-color: var(--border-strong);
+}
+
+.wb-panel::before,
+.dialog-card::before,
+.panel::before,
+.modal-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: var(--edge);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+/* The active tab/segment wears chrome with the red underline; the Stage's own
+   tools are a live toggle, so they wear the signal red instead. */
+.wb-tool[aria-pressed="true"],
+.wb-width[aria-pressed="true"],
+.ann-tool[aria-pressed="true"],
+.ann-width[aria-pressed="true"] {
+  background: var(--chrome);
+  color: var(--text);
+  border-color: var(--red);
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 -2px 0 var(--red);
+}
+
+.stage-tools .btn[aria-pressed="true"],
+.fs-hud .icon-btn[aria-pressed="true"] {
+  background: var(--red-bright);
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: var(--red-bright-glow);
+}
+
+/* The drawer's segmented tabs: active segment = chrome face + 2 px red base. */
+.panel-tab[aria-selected="true"] {
+  background: var(--chrome);
+  color: var(--text);
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 -2px 0 var(--red);
+}
+
+.tile {
+  border-color: var(--border-strong);
+}
+
+.tile.speaking {
+  border-color: var(--red-hi);
+  box-shadow: 0 0 0 1.5px var(--red-hi), var(--shadow-1);
+}
+
+.stage-head .pulse-dot,
+.room-meta .pulse-dot {
+  background: var(--red-hi);
+}
+
+.wb-swatch[aria-pressed="true"],
+.ann-swatch[aria-pressed="true"] {
+  outline-color: var(--red);
+}
+
+/* ===== REDESIGN PARITY LAYER (Sprint 2, Track B) =====
+ * Additive rules for the surfaces the reference prototype
+ * (.ui-out/ui-web-desktop/web-ui-redesign.html) draws that the shell had not
+ * ported yet. Every rule below either wins on specificity over an older one or
+ * styles a class that did not exist before: the parity-pinned rules above keep
+ * their declarations, and the values come from the material tokens in
+ * base.css.
+ */
+
+/* -- 1. reactions: fluffy clay picker, burst, tile badge, lane --------------- */
+
+/* The orb's clay body is a theme gradient, defined once by icons.ts. */
+[data-theme="light"] .fr-orb { fill: url(#fr-clay-light); }
+[data-theme="dark"] .fr-orb { fill: url(#fr-clay-dark); }
+
+.fluffy-react {
+  width: 36px;
+  height: 36px;
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.14));
+}
+
+.reaction-pill {
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: var(--glass);
+  border-color: var(--border-strong);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), inset 0 1px 0 var(--rim);
+}
+
+.reaction-btn {
+  width: 48px;
+  height: 48px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  transition: transform var(--dur-fast) var(--ease-slow), background-color var(--dur-fast) var(--ease-slow);
+}
+
+.reaction-btn:hover {
+  background: var(--surface-subtle);
+  border-color: transparent;
+  transform: translateY(-4px) scale(1.1);
+}
+
+.reaction-btn:active { transform: scale(0.94); }
+
+.reaction-btn svg { width: 36px; height: 36px; }
+
+/* A gesture with no tile to land on, or the transient echo of one that has:
+   both wear the prototype's slow-rise/fade. */
+.float-burst {
+  position: absolute;
+  left: 50%;
+  bottom: 86px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 60;
+  animation: slowRiseFade 2.6s var(--ease-slow) forwards;
+}
+
+.float-burst .fluffy-react { width: 44px; height: 44px; }
+
+@keyframes slowRiseFade {
+  0% { opacity: 0; transform: translateX(-50%) translateY(10px) scale(0.8); }
+  20% { opacity: 1; transform: translateX(-50%) translateY(-16px) scale(1.12); }
+  100% { opacity: 0; transform: translateX(-50%) translateY(-110px) scale(1.22); }
+}
+
+/* The badge keeps its .tile-reaction class (the E2E driver reads it) and
+   gains the prototype's 4 s float. */
+.tile-react-badge {
+  position: absolute;
+  right: 16px;
+  bottom: 52px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-1);
+  animation: slowFloat 4s var(--ease-slow) infinite;
+}
+
+.tile-react-badge .fluffy-react { width: 28px; height: 28px; }
+
+@keyframes slowFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-8px); }
+}
+
+.lane-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px 4px 5px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(16px);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  box-shadow: var(--shadow-1);
+}
+
+.lane-pill .fluffy-react { width: 22px; height: 22px; }
+
+/* -- 2. dock: split mic/cam pills ------------------------------------------- */
+
+.controlbar .split-ctl {
+  display: inline-flex;
+  align-items: center;
+  height: 38px;
+  border-radius: 999px;
+  background: var(--chrome);
+  border: 1px solid var(--border-strong);
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 -1px 0 rgba(0, 0, 0, 0.14), 0 2px 7px rgba(0, 0, 0, 0.16);
+  transition: border-color var(--dur-fast) var(--ease-slow), box-shadow var(--dur-fast) var(--ease-slow);
+}
+
+/* Off is not a fill: the pill keeps its chrome and wears a dashed red hairline,
+   which is the redesign's "this device is live but muted" face. */
+.controlbar .split-ctl.off {
+  border: 1px dashed color-mix(in srgb, var(--red) 65%, transparent);
+}
+
+.controlbar .split-ctl .ctl {
+  width: 38px;
+  min-width: 38px;
+  height: 38px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+}
+
+.controlbar .split-ctl .ctl:hover:not(:disabled) { background: var(--surface-2); }
+
+.controlbar .split-ctl.off .ctl,
+.controlbar .split-ctl.off .ctl:hover:not(:disabled) {
+  background: transparent;
+  color: var(--red-hi);
+}
+
+.controlbar .split-ctl .caret-btn {
+  /* 26 wide, not the prototype's 22: WCAG 2.2 target-size is 24x24 and the
+     axe gate in screen.spec.ts enforces it. */
+  width: 26px;
+  height: 38px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0 999px 999px 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-slow), color var(--dur-fast) var(--ease-slow);
+}
+
+.controlbar .split-ctl .caret-btn:hover { background: var(--surface-2); color: var(--text); }
+.controlbar .split-ctl .caret-btn[aria-expanded="true"] { background: var(--surface-2); color: var(--text); }
+.controlbar .split-ctl .caret-btn svg { width: 13px; height: 13px; }
+
+/* -- 3. tiles: silver light face, metallic edge, breathing speaker ring ----- */
+
+/* The redesign's stage wrap is the metal surface, not the old black stage; the
+   tiles and the dock float on it in both themes. */
+.room-body { background: var(--stage-metal); }
+
+#tiles > .tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 22px;
+  border: 1px solid var(--border);
+  background: var(--tile-surface);
+  transition: border-color var(--dur-slow) var(--ease-slow), box-shadow var(--dur-slow) var(--ease-slow);
+}
+
+#tiles > .tile.video-on { background: var(--tile-video-surface); }
+
+#tiles > .tile::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--edge);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 3;
+}
+
+#tiles > .tile .avatar {
+  position: relative;
+  z-index: 1;
+  width: 82px;
+  height: 82px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--tile-avatar);
+  border: 1px solid var(--border);
+  color: var(--tile-avatar-ink);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  box-shadow: var(--shadow-1);
+}
+
+#tiles > .tile .avatar[hidden] { display: none !important; }
+
+#tiles > .tile.speaking {
+  border-color: var(--red-hi);
+  animation: speakBreathRed 3.2s var(--ease-slow) infinite;
+}
+
+@keyframes speakBreathRed {
+  0%, 100% { box-shadow: 0 0 0 1.5px var(--red-hi), var(--shadow-1); }
+  50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--red-hi) 40%, transparent), var(--shadow-1); }
+}
+
+#tiles > .tile .tile-name {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border-color: var(--tile-name-border);
+  background: var(--tile-name-surface);
+  color: var(--tile-name-ink);
+  font-size: 12px;
+  font-weight: 600;
+  backdrop-filter: blur(12px);
+}
+
+#tiles > .tile .tile-flags svg,
+#tiles > .tile .tile-hand svg {
+  border-radius: 999px;
+  border-color: var(--tile-name-border);
+  background: var(--tile-name-surface);
+  color: var(--tile-name-ink);
+}
+
+/* -- 4. whiteboard: dotted sheet, floating chrome, pager -------------------- */
+
+.wb-panel { background-image: none; }
+
+.wb-canvas-wrap {
+  background: transparent;
+  border-radius: 22px;
+}
+
+/* The sheet's paper and its 22 px dot grid. The canvas above it is punched
+   transparent inside the sheet rect (drawWbBoard), so the dots read through. */
+.wb-canvas-wrap::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background-color: #ffffff;
+  background-image: radial-gradient(var(--wb-dot) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.wb-canvas-wrap::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--edge);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.wb-canvas { z-index: 1; }
+
+.wb-pager {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--glass);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(18px);
+  box-shadow: var(--shadow-1), inset 0 1px 0 var(--rim);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.wb-pager .icon-btn { width: 26px; height: 26px; }
+.wb-pager .icon-btn svg { width: 15px; height: 15px; }
+.wb-pager .wb-page-label { min-width: 74px; text-align: center; color: var(--text); }
+
+.wb-head {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  width: auto;
+  max-width: calc(100% - 28px);
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  backdrop-filter: blur(20px);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), inset 0 1px 0 var(--rim);
+}
+
+.wb-toolbar {
+  position: relative;
+  z-index: 2;
+  justify-content: center;
+  padding: 6px 8px;
+  border-radius: 999px;
+  background: var(--glass);
+  border: 1px solid var(--border-strong);
+}
+
+.wb-width .wd {
+  display: block;
+  width: var(--wd);
+  height: var(--wd);
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.wb-swatch { width: 22px; height: 22px; }
+
+/* -- 5. share top bar + annotation author ----------------------------------- */
+
+/* The share head keeps its floating pill: ultra-slim (38 px), no rule under
+   it, light ink on the black glass. */
+.stage-head.share-top {
+  height: 38px;
+  min-height: 38px;
+  padding: 0 10px;
+  gap: 8px;
+  border-bottom: 0;
+  color: #f4f4f5;
+  font-size: 12px;
+}
+
+.stage-head-icon { display: inline-flex; }
+.stage-head-icon svg { width: 15px; height: 15px; }
+
+.stage-head.share-top .stage-tools { gap: 6px; }
+
+.stage-head.share-top .stage-tools .icon-btn {
+  width: 30px;
+  height: 30px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+}
+
+.stage-head.share-top .stage-tools .icon-btn svg { width: 16px; height: 16px; }
+
+.stage-head.share-top .stage-tools .icon-btn:hover:not(:disabled) { background: var(--surface-2); }
+
+.stage-head.share-top .stage-tools .icon-btn[aria-pressed="true"] {
+  background: var(--red-bright);
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: var(--red-bright-glow);
+}
+
+.stage-head.share-top .stage-tools .icon-btn[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--red-bright-hover);
+}
+
+.ann-author {
+  position: absolute;
+  top: 100px;
+  left: 18px;
+  z-index: 4;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* -- 6. breakout: HUD pill, toast, transition card -------------------------- */
+
+.breakout-hud.hud-bar {
+  display: inline-flex;
+  align-self: center;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+  width: fit-content;
+  margin: 10px auto 0;
+  padding: 5px 7px 5px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  backdrop-filter: blur(18px);
+  box-shadow: var(--shadow-1);
+}
+
+.breakout-hud.hud-bar .t-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-strong);
+}
+
+.breakout-toast.toast-float {
+  position: fixed;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px 9px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--text);
+  color: var(--bg);
+  box-shadow: var(--shadow-3);
+  font-size: 12.5px;
+  z-index: 35;
+  animation: slowDrop var(--dur-slow) var(--ease-slow);
+}
+
+.breakout-toast.toast-float [data-icon] svg { width: 16px; height: 16px; }
+.breakout-toast.toast-float .icon-btn { color: var(--bg); }
+.breakout-toast.toast-float .icon-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--bg) 18%, transparent); }
+
+@keyframes slowDrop {
+  from { opacity: 0; transform: translateX(-50%) translateY(-14px); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+.breakout-transition-card.transition-card {
+  width: 340px;
+  max-width: min(340px, calc(100vw - 48px));
+  padding: 32px 28px;
+  border: 1px solid var(--border-strong);
+  border-radius: 22px;
+  background: var(--surface);
+  box-shadow: var(--shadow-3);
+  gap: 12px;
+}
+
+.transition-card .fluffy-logo {
+  width: 58px;
+  height: 58px;
+  color: var(--text);
+  animation: slowFloat 3.4s var(--ease-slow) infinite;
+}
+
+.transition-card .fluffy-logo svg {
+  width: 100%;
+  height: 100%;
+}
+
+.slow-loader {
+  width: 120px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.slow-loader i {
+  display: block;
+  height: 100%;
+  width: 42%;
+  border-radius: 999px;
+  background: var(--text);
+  animation: slowSlideLoader 2.2s var(--ease-slow) infinite;
+}
+
+@keyframes slowSlideLoader {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+/* -- 7. quick device popover ------------------------------------------------ */
+
+.device-popover.quick-devices {
+  position: absolute;
+  left: 50%;
+  bottom: 84px;
+  transform: translateX(-195px);
+  width: 310px;
+  max-width: calc(100vw - 32px);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 45;
+  border-radius: 16px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  backdrop-filter: blur(22px);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), inset 0 1px 0 var(--rim);
+  animation: slowPopUpPopover var(--dur-slow) var(--ease-slow);
+}
+
+@keyframes slowPopUpPopover {
+  from { opacity: 0; transform: translateX(-195px) translateY(12px) scale(0.97); }
+  to { opacity: 1; transform: translateX(-195px) translateY(0) scale(1); }
+}
+
+.device-popover .field-label { margin: 0; }
+
+.dev-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 128px;
+  overflow-y: auto;
+}
+
+.dev-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-slow);
+}
+
+.dev-item:hover { background: var(--surface-2); color: var(--text); }
+.dev-item.on { background: var(--surface-2); color: var(--text); font-weight: 600; }
+.dev-item svg { width: 15px; height: 15px; flex: none; }
+.dev-item .dev-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.dev-switches {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.dev-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.dev-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.dev-foot-actions { display: inline-flex; gap: 6px; }
+
+.switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  flex: none;
+  transition: background-color var(--dur-fast) var(--ease-slow);
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  transition: transform var(--dur-fast) var(--ease-slow);
+}
+
+.switch.on {
+  background: var(--red-bright);
+  border-color: transparent;
+  box-shadow: var(--red-bright-glow);
+}
+
+.switch.on:hover {
+  background: var(--red-bright-hover);
+}
+
+.switch.on:active {
+  background: var(--red-bright-active);
+}
+
+.switch.on::after { transform: translateX(18px); background: #ffffff; }
+
+/* -- 8. lobby mercury orb --------------------------------------------------- */
+
+#view-welcome,
+#view-share,
+#view-prejoin {
+  position: relative;
+  isolation: isolate;
+}
+
+.mercury {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(680px, 86vw);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  opacity: 0.55;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.mercury::before,
+.mercury::after {
+  content: "";
+  position: absolute;
+  inset: 12%;
+  border-radius: 42% 58% 55% 45% / 48% 42% 58% 52%;
+  background: radial-gradient(circle at 34% 28%, var(--mer-a), var(--mer-b) 46%, var(--mer-c) 62%, transparent 72%);
+  filter: blur(22px);
+  animation: mercuryDrift 26s var(--ease-slow) infinite alternate;
+}
+
+.mercury::after {
+  inset: 26%;
+  border-radius: 55% 45% 40% 60% / 55% 60% 40% 45%;
+  animation-duration: 19s;
+  animation-direction: alternate-reverse;
+  opacity: 0.8;
+}
+
+@keyframes mercuryDrift {
+  0% { transform: translate(-6%, 2%) rotate(0deg) scale(1); border-radius: 42% 58% 55% 45% / 48% 42% 58% 52%; }
+  50% { transform: translate(4%, -4%) rotate(12deg) scale(1.08); border-radius: 55% 45% 40% 60% / 55% 60% 40% 45%; }
+  100% { transform: translate(6%, 4%) rotate(4deg) scale(1.12); border-radius: 48% 52% 60% 40% / 42% 55% 45% 58%; }
+}
+
+/* -- 9. QR frame ------------------------------------------------------------ */
+
+/* -- 10. lobby metal -------------------------------------------------------- */
+
+/* The lobby cards (welcome, share, pre-join) and the pre-join preview wear the
+   same 1 px metal hairline as the meeting tile and the dialogs: the redesign's
+   edge gradient, masked to the border so the fill stays the surface. */
+#view-welcome .card,
+#view-share .card,
+#view-prejoin .card,
+#view-prejoin .preview {
+  position: relative;
+}
+
+#view-welcome .card::before,
+#view-share .card::before,
+#view-prejoin .card::before,
+#view-prejoin .preview::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--edge);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* A rim light along the top edge is what makes the surface read as metal
+   rather than as a flat panel; the shadow underneath is the soft float. */
+#view-welcome .card,
+#view-share .card,
+#view-prejoin .card {
+  box-shadow: var(--shadow-1), inset 0 1px 0 var(--rim);
+}
+
+/* The mic and camera picks sit on one line each - label, then control - as the
+   desktop lobby draws them; the select keeps the rest of the row. */
+#view-prejoin .card > .field {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+
+#view-prejoin .card > .field > span {
+  flex: 0 0 auto;
+  min-width: 96px;
+  margin: 0;
+}
+
+#view-prejoin .card > .field > select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* -- 11. compact icon buttons ----------------------------------------------- */
+
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wb-head .icon-btn,
+.wb-toolbar .icon-btn {
+  width: 34px;
+  height: 34px;
+}
+
+.wb-head .icon-btn svg,
+.wb-toolbar .icon-btn svg {
+  width: 17px;
+  height: 17px;
 }

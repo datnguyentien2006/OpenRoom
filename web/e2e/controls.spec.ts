@@ -134,12 +134,12 @@ test.describe.serial("enabled room controls", () => {
     expect(await video.evaluate((el) => getComputedStyle(el).visibility)).toBe("visible");
   });
 
-  test("the layout control switches gallery and speaker view", async () => {
+  test("the layout control is gone: the grid is the resting layout", async () => {
+    // The operator asked for the button to be removed (the Stage still takes
+    // over automatically while someone presents). Pinned as an absence so a
+    // reintroduction is a deliberate test change.
     const alice = fixture.pair.alice;
-    await alice.click("#b-layout");
-    await expect(alice.locator("#b-layout")).toHaveAttribute("aria-pressed", "true");
-    await expect(alice.locator("#tiles")).toHaveAttribute("data-layout", "speaker");
-    await alice.click("#b-layout");
+    await expect(alice.locator("#b-layout")).toHaveCount(0);
     await expect(alice.locator("#tiles")).toHaveAttribute("data-layout", "gallery");
   });
 

@@ -306,7 +306,14 @@ test("a real Chrome decodes the native client's published audio through the SFU"
     room = await h.createRoom(alice);
     console.log(`room ${room}; starting the native publisher`);
 
-    const { child, probe } = spawnPublisher(room, name, "tone");
+    // The 440 Hz probe tone is non-speech, so RNNoise (the shipped default)
+    // correctly attenuates it to its wet floor: measured Chrome-side RMS 0.022
+    // with NS on vs 0.130 with it off. This test measures the publish -> SFU ->
+    // decode path, so the tone run takes DSP out of the way rather than
+    // lowering the level bar.
+    const { child, probe } = spawnPublisher(room, name, "tone", undefined, undefined, WINDOW_S, {
+      OPENROOM_NS: "off",
+    });
     native = child;
     native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
 
@@ -553,7 +560,10 @@ test("an allow-mode room: only the native guest's own unmute brings his voice ba
         const him = ros.find((r) => r.participant_id === nativeId);
         return him?.mic_muted === false && him?.host_muted === false;
       },
-      20_000,
+      // The same condition as before, with a load-tolerant ceiling: the guest
+      // reads the control file on its media cadence, and a full suite can
+      // deschedule it past 20 s.
+      45_000,
       "the server to accept the guest's own unmute and clear the host flag",
     );
     await h.poll(

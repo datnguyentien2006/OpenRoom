@@ -1,149 +1,175 @@
-# OpenRoom
+<p align="center">
+  <img src="docs/assets/readme/room-logo.svg" alt="OpenRoom" width="96" height="96">
+</p>
 
-A clean-room Rust rebuild of the architecture behind the Zoom Android client —
-a working **meeting server** with a real media plane, and the **browser UI** that
-uses it. It is not Zoom: it speaks its own protocol, keeps its own data, and
-never contacts Zoom's servers.
+<h1 align="center">OpenRoom</h1>
 
-The product's display name, binary names and package identifiers are defined in
-one place, [`IDENTITY.toml`](IDENTITY.toml) — the web build reads it, so the
-name in the UI and the name in the packaging cannot drift.
+<p align="center">
+  <em>Self-hosted, ultra-lightweight video conferencing - 100% Pure Native Rust Desktop (iced + wgpu) &amp; modern Web client. Zero Electron. Zero WebView.</em>
+</p>
 
-The study this rebuild is based on was done with Craft Anything in deep mode; its
-evidence ledger is kept in `zoom.cany/` and written up in
-[`docs/craft-anything-report.md`](docs/craft-anything-report.md). How each crate
-and screen maps back to that evidence is in
-[`docs/architecture.md`](docs/architecture.md); the screen structure is in
-[`docs/ui/apk-ui-study.md`](docs/ui/apk-ui-study.md).
+<p align="center">
+  <img alt="Pure Rust" src="https://img.shields.io/badge/Rust-100%25%20native-DEA584?logo=rust&amp;logoColor=white">
+  <img alt="Zero Electron" src="https://img.shields.io/badge/Electron-zero-black">
+  <img alt="Binary size 24.15 MB" src="https://img.shields.io/badge/binary-24.15%20MB-blue">
+  <img alt="License MIT / Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green">
+  <img alt="Platforms Windows, Linux, Web" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Web-lightgrey">
+</p>
 
-## What it does today
+<p align="center">
+  <img src="docs/assets/readme/01-hero-desktop-light.png" alt="OpenRoom desktop client" width="900">
+</p>
 
-- **Accounts** — register / sign in / sign out, Argon2 password hashes, a
-  server-side session behind a `Secure; HttpOnly` cookie.
-- **Rooms** — create with an optional passcode, join by id, host and guest
-  roles, plan limits (participant cap, live-room cap).
-- **Live meeting** — camera and microphone, **simulcast H.264 + Opus** forwarded
-  by the SFU, per-receiver layer choice with rid-scoped keyframe requests, a
-  roster with mute/camera state, gallery and speaker layouts.
-- **50 participants** — the shipped default plan admits 50 seats per room (a 100-seat add-on plan is included in the example config); the 51st seat is refused cleanly with the room unaffected.
-- **1080p screen share** — hardware H.264 (Media Foundation / Intel QSV) at 1920x1080 with a 4 Mbps tier for crisp text/UI; the software fallback stays at the proven 720p ceiling.
-- **Clean voice** — AEC3 echo cancellation running at 48 kHz, RNNoise noise suppression (gain-domain blend), an always-on DC blocker and soft limiter, and Opus at 64 kbps / 20 ms frames.
-- **A real pre-join step** — preview, device choice, mute-before-entry; a window
-  without a camera joins as a receiver instead of failing silently.
-- **Two languages** — English and Vietnamese, per browser.
-- **Controls that are honest** — reactions, polls, whiteboard, host tools
-  and dial pad are visible, disabled, and labelled "not wired yet"; in-meeting
-  chat and a raised hand are wired end to end. Nothing is faked.
-- **Meeting length** — meetings are capped at 30 hours by the shipped default plan; memory stability
-  was verified for 4 hours at 20 participants (RSS fills to ≈406 MB in the first
-  hour, +0.1 MB/h over the last two, `docs/perf/soak-2026-11-19.md`).
-- **Client cost** — at 20 participants a real Chrome spends 0.82 cores receiving
-  19 streams, 83 % of it decoding and compositing video; the shell's own script
-  is 0.069 s per ten minutes, or 0.014 % of it (`docs/perf/client-load.md`).
+---
 
-## Build
+## Why OpenRoom
 
-Prerequisites: a Rust toolchain, Node 20+, a C compiler, and OpenSSL 3 development
-headers (`libssl-dev` / `openssl-devel`) — `str0m` links the system OpenSSL for
-WebRTC DTLS. No cmake and no vendored OpenSSL are needed.
+Most video conferencing desktop apps ship a browser inside a browser-shaped box. OpenRoom does not.
 
-```sh
-cargo build --release          # server → target/release/openroomd
-cargo build --release -p openroom-desktop --features openroom-desktop/audio-device,openroom-desktop/camera-mf,openroom-desktop/screen-wgc   # desktop client (Windows, target/release/openroom-desktop.exe)
-cd web
-npm install
-npm run build                  # UI → web/dist/{index.html,main.js,main.css}
+- **The desktop client is pure native Rust**, compiled to machine code: iced 0.14 for the UI, wgpu for rendering. There is no Electron, no Chromium, no WebView2, no bundled browser runtime - the whole client is a single executable.
+- **The SFU is a single Rust binary.** `openroomd` handles signalling, WebSocket presence and the media plane (str0m WebRTC: UDP, DTLS-SRTP, simulcast forwarding) in one self-hosted process.
+- **The web client is zero-install** TypeScript/WebRTC - a browser tab that speaks the same protocol as the native desktop client, against the same server.
+
+Same meeting, three shapes: native desktop, browser tab, self-hosted server.
+
+## By the Numbers
+
+All figures measured on this repository. Binary sizes use 1 MB = 1,048,576 B.
+
+| Metric | Value | Receipt |
+| --- | --- | --- |
+| Desktop binary, Windows MSVC release (full features: `audio-device,camera-mf,screen-wgc`) | **24.15 MB** (25,320,960 B) | release build |
+| Desktop binary, Linux release (`audio-device`) | **30.01 MB** (31,470,472 B) | release build |
+| SFU server `openroomd` | **10.83 MB** Windows (11,358,208 B) · **10.65 MB** Linux (11,167,896 B) | release build |
+| Web frontend (`web/dist`) | **1.27 MB** raw (1,334,940 B) · **0.54 MB** gzip (569,485 B) - 7 files incl. 3 Inter TTF fonts | `web/dist` |
+| Cold start to visible window | **2,146 ms** cold · **960 ms** and **887 ms** warm (median **960 ms**) | `docs/perf/raw/readme-bench.txt` |
+| Lobby working set | **184.7-188.4 MB** (warm runs) | `docs/perf/raw/readme-bench.txt` |
+| 1080p screen decode | **2.274 ms/frame** avg, p95 **2.590 ms**; sustained **34.1 fps** at 2,374 kbps | `docs/perf/raw/track2a1-screen-codec-2026-11-28.txt` |
+| Camera decode | **0.207 / 0.761 / 0.899 ms** per frame (low / high / high-entropy) | `docs/perf/raw/decode-cost-2026-11-20.txt` |
+| Mouth-to-ear audio latency | **122-189 ms** (range only - the receipt's own verdict is FAIL on marker drift) | `docs/perf/raw/audio-latency-fixed40-2026-11-22T14-55-06-767Z.txt` |
+| 25-tile render | p95 frame **12.3-14.3 ms** | `docs/perf/desktop-budgets.md` |
+| 20-participant meeting CPU | **28.9-30.5%** of one core (hardware path) | `docs/perf/desktop-budgets.md` |
+| Workspace tests | **1,703 passed** per auth mode · gate **24 steps** | the local gate receipt (`docs/perf/gate-latest.txt`, gitignored) |
+| Browser E2E | **28** Playwright spec files under `web/e2e/` | `web/e2e/` |
+
+## OpenRoom vs Zoom
+
+| | OpenRoom | Zoom (typical public reference) |
+| --- | --- | --- |
+| Desktop architecture | Native Rust - iced + wgpu, compiled to machine code; no web runtime | Proprietary C++ core with an embedded Chromium/WebView runtime for its in-app web panels |
+| Install footprint | **24.15 MB** single `.exe` (Windows, full features) | ~250-400+ MB installed - *reference range* |
+| RAM | **184.7-188.4 MB** lobby working set (warm) | ~300-600 MB typical desktop - *reference range, varies by meeting size* |
+| Cold start | **2,146 ms** cold / **960 ms** median warm to visible window | Multi-second heavyweight boot |
+| Deployment | **Self-hosted** - one Rust binary you run | Cloud SaaS |
+| Meeting length | **No 40-minute cap** | Basic plan: 40-minute group limit |
+| Transport security | **Encrypted in transit** - TLS/WSS signalling + DTLS-SRTP media via your self-hosted SFU. **Not P2P, not E2EE.** | TLS/SRTP + optional E2EE |
+| Collaboration | In-meeting chat, raised hand, reactions, whiteboard, breakout UI | Chat, reactions, polls, whiteboard, breakout rooms, recording |
+| Web parity | Full web client - same protocol as desktop, zero install | Web client with a narrower feature set than desktop |
+
+**Footnote:** OpenRoom figures were measured on this repository (see [By the Numbers](#by-the-numbers)). Zoom figures are typical public desktop specifications included for context only - they were not benchmarked here and vary by version, platform, and meeting size.
+
+## Screenshots
+
+| | |
+| --- | --- |
+| ![Desktop client - light theme](docs/assets/readme/01-hero-desktop-light.png) | ![Lobby](docs/assets/readme/02-desktop-lobby.png) |
+| The native desktop client (iced + wgpu) in a live meeting | Lobby - create or join a room |
+| ![Reaction in the meeting](docs/assets/readme/04-desktop-reaction.png) | ![Web client](docs/assets/readme/06-web-client-parity.png) |
+| A live reaction crossing the room | Web client parity - same protocol, zero install |
+
+## Architecture
+
+```
+┌───────────────────────────┐     ┌───────────────────────────┐
+│  Desktop client           │     │  Web client               │
+│  Rust · iced 0.14 · wgpu   │     │  TypeScript · WebRTC      │
+│  Windows / Linux          │     │  zero install, any browser│
+└─────────────┬─────────────┘     └─────────────┬─────────────┘
+              │      WSS signaling (JSON)       │
+              │      UDP DTLS-SRTP media        │
+              └────────────────┬────────────────┘
+                               ▼
+                ┌──────────────────────────────┐
+                │  openroomd · Rust SFU        │
+                │  str0m WebRTC · axum · TLS   │
+                │  self-hosted, single binary  │
+                └──────────────────────────────┘
 ```
 
-The UI build is `esbuild` + TypeScript, no framework (ADR-0013); it also writes
-`web/src/identity.gen.ts` from `IDENTITY.toml`. `npm run typecheck` builds and
-then type-checks; `npm run size` prints the shipped bytes (currently **19.8 KB
-gzip**).
+Media is relayed by the SFU - never peer-to-peer between clients.
 
-**What is actually Rust.** Our backend code is Rust: nine workspace crates, all Rust. Its dependencies include two crates that
-bring native code — `openssl-sys`, which links the **system** OpenSSL 3 for
-WebRTC DTLS, and `ring`, which compiles its own C and assembly for TLS. The
-browser UI is TypeScript in `web/`; `esbuild` and Node are build and test
-tooling only. The Rust **desktop client** (`openroom-desktop`, iced/WGPU, no web runtime)
-ships beside the browser one
-([ADR-0023](docs/adr/0023-native-desktop-client.md)). The measured inventory,
-including the numbers and the commands that produce them, is
-[`docs/rust-inventory.md`](docs/rust-inventory.md).
+### Crates
 
-On this repository's dev machine the release build and the browser gates run
-under WSL2 — see [`docs/network/second-device.md`](docs/network/second-device.md)
-and `scripts/wsl-cargo.sh`.
+| Path | Role |
+| --- | --- |
+| `crates/openroom-desktop` | Native desktop client (iced 0.14 + wgpu) |
+| `crates/openroom-client-core` | Client state and protocol layer |
+| `crates/openroom-client-media` | Client media: capture, codecs, rendering |
+| `crates/openroomd` | The server binary: config, logging, wiring, TLS |
+| `crates/openroom-media` | The SFU: UDP, DTLS/SRTP, simulcast forwarding, layer policy |
+| `crates/openroom-app` | Product policy: auth, plans, room services, signalling hub |
+| `crates/openroom-http` | Browser adapters: REST, WebSocket presence, static UI |
+| `crates/openroom-proto` | Wire protocol types |
+| `crates/openroom-domain` | Transport-free domain rules: users, sessions, rooms, plan limits |
+| `web/` | TypeScript web client (esbuild, native DOM) and its Playwright E2E gates |
 
-## Run
+## Quick Start
+
+**Prerequisites:** a Rust toolchain, Node 20+, a C compiler, and OpenSSL 3 development headers (`libssl-dev` / `openssl-devel`) - `str0m` links the system OpenSSL for WebRTC DTLS.
+
+### Server
 
 ```sh
-cp openroomd.toml.example openroomd.toml     # then edit it
+cargo build --release              # → target/release/openroomd
+cp openroomd.toml.example openroomd.toml   # then edit it
 target/release/openroomd openroomd.toml
 ```
 
-Two keys must describe *your* machine, not mine:
-
-- `http.web_dir` — where `npm run build` put the shell (`web/dist`).
-- `http.advertise` — the address handed to browsers in SDP answers. On WSL2 that
-  is the eth0 address (`ip -4 addr show eth0`); in production, the public
-  address. Get it wrong and calls signal fine and carry no media.
-
-TLS is expected (ADR-0012); the dev CA is mkcert's, and `scripts/install-ca.ps1`
-trusts it on a Windows client.
-
-## Test
+### Web client
 
 ```sh
-cargo test --workspace         # domain, app, HTTP smoke, media, desktop
-./scripts/e2e.ps1              # the browser gates (real Chrome, fake devices)
-./scripts/e2e.ps1 -Tls         # same, over HTTPS on the WSL address:8443
-./scripts/e2e.ps1 -Drill       # the simulcast/PLI drill only
-./scripts/e2e.ps1 -Parity      # the shell against docs/ui/prototype, style + pixels
+cd web
+npm install
+npm run build                      # → web/dist/{index.html,main.js,main.css}
 ```
 
-The browser gates start a real `openroomd`, run the suite in real Chrome, and judge
-only by numbers the page or the server reports: encoded/decoded frames per rid,
-`totalAudioEnergy` on the receiver, decoded picture size after a forced layer
-switch, SFU counters. The gate table is
-[`docs/perf/p1-gate.md`](docs/perf/p1-gate.md); the dev-cert/SPKI story is
-[`docs/adr/0012-tls-dev-ca.md`](docs/adr/0012-tls-dev-ca.md).
+Point `http.web_dir` in `openroomd.toml` at `web/dist`, then open the server's URL in a browser.
 
-## Layout
+### Desktop
 
-```
-crates/
-  openroom-domain   the rules, transport-free: users, sessions, rooms, plan limits
-  openroom-app      product policy: auth, plans, room services, the signalling hub
-  openroom-media    the SFU: UDP, DTLS/SRTP, simulcast forwarding, layer policy
-  openroom-http     the browser adapters: REST, WebSocket presence, static UI
-  openroomd         the binary: config, logging, wiring, TLS
-web/            the TypeScript shell (esbuild, native DOM) and its E2E gates
-legacy/         the Phase-0 signalling workspace, kept buildable as-is
-docs/
-  architecture.md       crate- and screen-by-crate mapping to the evidence
-  ui/apk-ui-study.md    the abstract screen structure the UI models
-  perf/                 spike measurements and the Phase-1 gate table
-  adr/                  architecture decision records
-scripts/        build, e2e, dev-cert, WSL helpers
-spikes/         throwaway Phase-0/1 spikes (not product code)
-zoom.cany/      Craft Anything's project: evidence, findings, plan
+Windows (exact command used for the measured 24.15 MB binary):
+
+```sh
+cargo build --release -p openroom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc
 ```
 
-The crate layering — `domain ← app ← adapters ← binaries` — is ADR-0011. The
-codec decision is ADR-0009, the media-plane threading model ADR-0010, the UI
-shell ADR-0013.
+Linux:
 
-## Scope
+```sh
+cargo build --release -p openroom-desktop --features audio-device
+```
 
-Phase 1 is a working two-participant (and beyond, within the plan cap) meeting:
-signalling, SFU, UI, gates. Not yet built: reactions, polling, whiteboard,
-host moderation beyond layer forcing, recordings, phone, and the sharded media
-plane (ADR-0010). `legacy/` holds the Phase-0 signalling rebuild whose
-phone/notes/clips domain models Phase 1 does not surface yet.
+### Tests
 
-## Licence
+```sh
+./scripts/gate.ps1                 # Windows (PowerShell)
+./scripts/gate.sh                  # Linux / macOS
+```
 
-Dual-licensed, at your option, under either the MIT licence
-([`LICENSE-MIT`](LICENSE-MIT)) or the Apache License, Version 2.0
-([`LICENSE-APACHE`](LICENSE-APACHE)). The Zoom name is used only to describe what
-was studied; no Zoom code, asset or trademark is included in this project.
+The Rust gate runs fmt, clippy, the workspace tests in both auth modes (1,703 passed per auth mode), the KPI gate and dependency checks - 24 steps in all. The browser E2E suite (28 Playwright specs) runs against a real `openroomd` via `./scripts/e2e.ps1`.
+
+## Security & Privacy
+
+- **Encrypted in transit:** TLS/WSS for signalling, DTLS-SRTP for media, terminated at your own self-hosted SFU.
+- **Not P2P:** all media relays through the SFU you run. **Not E2EE:** OpenRoom does not claim end-to-end encryption - the server sees the media it forwards.
+- **Self-hosted:** accounts, rooms and media stay on your server. No telemetry, no third-party cloud.
+
+## Status
+
+Early-stage (`0.1.0`) and under active development. Rust workspace with nine crates plus the TypeScript web client; the gate and E2E suites run on every change.
+
+**Contributing:** issues and pull requests are welcome at [github.com/datnguyentien2006/OpenRoom](https://github.com/datnguyentien2006/OpenRoom).
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).

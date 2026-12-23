@@ -57,6 +57,7 @@ use crate::lobby;
 use crate::media;
 use crate::net;
 use crate::net_quality::NetQuality;
+use crate::pen::{PenColor, PenMsg, PenSize, PenState, PenTool, Surface as PenSurface};
 use crate::probe::{Probe, Screen as ProbeScreen};
 use crate::screen_overlay_win::{
     LaserView, LiveView, OverlayCommand, OverlayEvent, OverlayFrame, OverlayMode, PillState,
@@ -109,6 +110,44 @@ const DEFAULT_RULES: RoomIdRules = RoomIdRules {
 
 /// How long a copy button says "Copied" before it says "Copy" again.
 const COPY_FEEDBACK: Duration = Duration::from_secs(2);
+
+/// How long a notice stays up before it dismisses itself (the web toast's 6 s).
+const NOTICE_TTL: Duration = Duration::from_secs(6);
+
+/// How long the fullscreen Stage HUD stays up after the last pointer move.
+const STAGE_HUD_IDLE: Duration = Duration::from_millis(2500);
+
+/// The fullscreen Stage HUD's auto-hide state: the bar fades out after
+/// STAGE_HUD_IDLE without a pointer move, and any move brings it back.
+#[derive(Default)]
+pub struct StageHud {
+    last_poke: Option<std::time::Instant>,
+    pub idle: bool,
+}
+
+impl StageHud {
+    fn poke_at(&mut self, now: std::time::Instant) {
+        self.last_poke = Some(now);
+        self.idle = false;
+    }
+    /// A pointer moved over the Stage (or fullscreen just opened).
+    pub fn poke(&mut self) {
+        self.poke_at(std::time::Instant::now());
+    }
+    /// One clock tick: hide the bar once the idle window has elapsed.
+    pub fn tick_at(&mut self, now: std::time::Instant) {
+        if !self.idle
+            && self
+                .last_poke
+                .is_some_and(|at| now.duration_since(at) >= STAGE_HUD_IDLE)
+        {
+            self.idle = true;
+        }
+    }
+    pub fn tick(&mut self) {
+        self.tick_at(std::time::Instant::now());
+    }
+}
 
 /// A refusal or failure, ready to show. The heading is already localised — a
 /// sentence with numbers in it (`err.roomIdLen`) cannot be a bare `K`, so the
@@ -216,6 +255,11 @@ pub struct App {
     pub join_seq: u64,
     pub phase: JoinPhase,
     pub notice: Option<Notice>,
+    /// The one-shot that dismisses the notice after [`NOTICE_TTL`]. Hovering
+    /// the notice pauses it; leaving restarts the full countdown.
+    pub notice_delay: Option<Delay>,
+    /// Whether the pointer is over the notice, which pauses its countdown.
+    pub notice_hovered: bool,
     /// The copy button whose label is currently "Copied", and the clock that
     /// puts it back.
     pub copy: Option<(CopyKind, Delay)>,
@@ -237,6 +281,8 @@ pub struct App {
     /// back rather than leaving the next Stage reading `false` over a
     /// still-fullscreen window.
     pub window_fullscreen: bool,
+    /// The fullscreen Stage HUD's auto-hide state (see [`StageHud`]).
+    pub stage_hud: StageHud,
     /// Whether this client's own window is maximized, as last reported by
     /// the SelfMaximized query a window/tab share start makes. A share
     /// start reads it to un-maximize the window before capturing, so the
@@ -442,6 +488,15 @@ pub struct App {
     /// and the viewer toolbar (see `crate::whiteboard`'s `AnnState`).
     /// Reset with the presence on every teardown.
     pub ann: AnnState,
+    /// The always-on pen: the floating dock, its per-surface local ink layers
+    /// and the in-flight stroke (see `crate::pen`). Local only - nothing here
+    /// reaches the wire - and reset with the presence on teardown.
+    pub pen: PenState,
+    /// The annotation bar's drag in progress, if any: the pointer's
+    /// window-space press point and the card's origin when it started. Kept on
+    /// the app (not the grip canvas) so the drag survives the pointer leaving
+    /// the grip band, and cleared on release, cancel or focus loss.
+    pub ann_drag: Option<crate::pen::DragState>,
     /// The file-transfer state: the offer catalog the Chat drawer renders,
     /// the worker thread that hashes, serves and writes file bytes, and the
     /// credit state machines of every running upload and download (see
@@ -519,11 +574,14 @@ impl App {
             join_seq: 0,
             phase: JoinPhase::Idle,
             notice: boot_notice,
+            notice_delay: None,
+            notice_hovered: false,
             copy: None,
             probe: None,
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            stage_hud: StageHud::default(),
             window_maximized: false,
             net_quality: NetQuality::Good,
             net_rtt_ms: None,
@@ -575,6 +633,8 @@ impl App {
             data_channels_ready: (false, false, false),
             wb: WbState::default(),
             ann: AnnState::default(),
+            pen: PenState::default(),
+            ann_drag: None,
             files: FilesState::start(),
             breakout: crate::breakout_ui::BreakoutUi::default(),
         };
@@ -596,6 +656,24 @@ impl App {
             handle.send(net::Command::Mode);
         }
         app
+    }
+
+    /// Show a notice and arm its auto-dismiss. The timer belongs to the notice,
+    /// so a new message always replaces a pending countdown instead of inheriting it.
+    pub fn show_notice(&mut self, notice: Notice) {
+        self.notice = Some(notice);
+        self.notice_hovered = false;
+        self.notice_delay = Some(Delay::start(NOTICE_TTL));
+    }
+
+    /// Re-arm or drop the countdown after a hover change: a hovered notice has
+    /// no deadline, and leaving it restarts the full NOTICE_TTL (the web rule).
+    fn arm_notice(&mut self) {
+        self.notice_delay = if self.notice.is_some() && !self.notice_hovered {
+            Some(Delay::start(NOTICE_TTL))
+        } else {
+            None
+        };
     }
 
     /// This client's own participant id, from the seat the join left behind.
@@ -1190,6 +1268,9 @@ pub(crate) fn teardown_meeting_state(app: &mut App, close_grid: bool) {
 /// meeting's Stage reads a windowed state while the OS window is still
 /// fullscreen, and its button lies. A no-op when the window is already windowed.
 fn restore_windowed(app: &mut App) -> Task<Message> {
+    // The HUD's idle state belongs to the fullscreen mode: leaving it must not
+    // leave the next fullscreen entry with a hidden bar.
+    app.stage_hud.idle = false;
     if std::mem::take(&mut app.window_fullscreen) {
         iced::window::latest()
             .and_then(|id| iced::window::set_mode::<Message>(id, iced::window::Mode::Windowed))
@@ -1286,10 +1367,23 @@ pub enum Message {
     /// A window focus change. Losing focus ends push-to-talk: the key-up that
     /// would end it is delivered to whatever window took focus, not to this one.
     WindowFocused(bool),
+    /// A pointer move while a dock or annotation-bar drag is in flight, in
+    /// window space. Subscribed only while a drag is live, so an ordinary
+    /// pointer move costs nothing.
+    GlobalDrag(iced::Point),
+    /// The left button came up: end any drag.
+    GlobalDragEnd,
+    /// The drag was abandoned (window lost focus): end it where it is.
+    GlobalDragCancel,
 
     ToggleLanguage,
     ToggleTheme,
     DismissError,
+    /// The notice's countdown elapsed: dismiss it.
+    NoticeExpired,
+    /// The pointer entered (`true`) or left (`false`) the notice, pausing or
+    /// restarting its countdown.
+    NoticeHover(bool),
 
     WelcomeName(String),
     WelcomeRoom(String),
@@ -1450,6 +1544,9 @@ pub enum Message {
     /// A screen-annotation interaction from the viewer canvas or its
     /// toolbar (see `crate::whiteboard::AnnMsg`).
     Ann(AnnMsg),
+    /// An interaction with the always-on pen dock or its local ink layer
+    /// (see `crate::pen::PenMsg`).
+    Pen(PenMsg),
     /// The chat composer's text changed.
     ChatInput(String),
     /// Send the composer's text to the room, trimming first; empty is ignored.
@@ -1613,6 +1710,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // Breakout toast expiry and a barrier tick that the jitter Delay
             // may have missed; a no-op outside a session.
             crate::breakout_ui::on_tick(app);
+            // The fullscreen Stage HUD's idle clock: the bar hides itself
+            // after STAGE_HUD_IDLE without a pointer move.
+            if app.window_fullscreen {
+                app.stage_hud.tick();
+            }
         }
         Message::Presented(at) => {
             if let Some(probe) = &app.probe {
@@ -1627,19 +1729,45 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Key(event) => return on_key(app, event),
         Message::WindowFocused(focused) => {
             // Losing focus ends push-to-talk: the key-up that would end it is
-            // delivered to whatever window took focus, not to us.
+            // delivered to whatever window took focus, not to us. A drag in
+            // flight is abandoned for the same reason: its release lands in
+            // the other window, so waiting for it would stick the dock or the
+            // annotation bar to the pointer.
             if !focused {
+                end_global_drag(app);
                 return on_ptt_release(app);
             }
         }
+        Message::GlobalDrag(at) => {
+            if app.pen.drag.is_some() {
+                app.pen.drag_to(at);
+            }
+            if app.ann_drag.is_some() {
+                meeting::ann_bar_drag_to(app, at);
+            }
+        }
+        Message::GlobalDragEnd | Message::GlobalDragCancel => end_global_drag(app),
 
         Message::ToggleLanguage => app.lang = app.lang.toggle(),
         Message::ToggleTheme => app.dark = !app.dark,
         Message::DismissError => {
             app.notice = None;
+            app.notice_delay = None;
             if matches!(app.mode, ModeState::Failed) {
                 app.reload_mode();
             }
+        }
+        Message::NoticeExpired => {
+            // An expiry can be queued before the hover that pauses it lands:
+            // never dismiss a notice the pointer is holding open.
+            if !app.notice_hovered {
+                app.notice = None;
+            }
+            app.notice_delay = None;
+        }
+        Message::NoticeHover(hovered) => {
+            app.notice_hovered = hovered;
+            app.arm_notice();
         }
 
         Message::WelcomeName(value) => app.form.name = value,
@@ -1733,6 +1861,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Whiteboard(msg) => return on_whiteboard_msg(app, msg),
         Message::WhiteboardTick => whiteboard_tick(app),
         Message::Ann(msg) => return on_ann_msg(app, msg),
+        Message::Pen(msg) => return on_pen_msg(app, msg),
         Message::ChatInput(value) => app.chat_input = value,
         Message::ChatSubmit => submit_chat(app),
         Message::FilePick => {
@@ -2029,6 +2158,13 @@ pub fn wants_lobby_frame_clock(app: &App) -> bool {
     app.lobby.is_some()
 }
 
+/// End any dock or annotation-bar drag in flight: a release, a cancel, or a
+/// window that lost focus (the release then lands in the other window).
+fn end_global_drag(app: &mut App) {
+    app.pen.drag_end();
+    meeting::ann_bar_drag_end(&mut app.ann_drag);
+}
+
 pub fn subscription(app: &App) -> Subscription<Message> {
     let mut subs = Vec::new();
 
@@ -2058,6 +2194,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if let Some((_, delay)) = &app.copy {
         subs.push(delay.subscription().map(|_| Message::CopyExpired));
     }
+    if let Some(delay) = &app.notice_delay {
+        subs.push(delay.subscription().map(|_| Message::NoticeExpired));
+    }
     if let Some(delay) = &app.breakout.jitter {
         // The anti-herd wait is a one-shot sleep, not a busy loop: the
         // barrier's connect is driven when this fires (and on the tick, if
@@ -2081,6 +2220,26 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     // push-to-talk. The subscription only sees keys no widget consumed, so a
     // focused text field's Space stays a space and never becomes a talk press.
     subs.push(iced::keyboard::listen().map(Message::Key));
+    // A drag follows the pointer wherever it goes, including outside the grip
+    // that started it: while one is live, the global pointer stream is the
+    // only reliable move source. `listen_with` takes a fn pointer, so the
+    // closure captures nothing.
+    if app.pen.drag.is_some() || app.ann_drag.is_some() {
+        subs.push(iced::event::listen_with(
+            |event, _status, _window| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::GlobalDrag(position))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::GlobalDragEnd),
+                iced::Event::Window(iced::window::Event::Unfocused) => {
+                    Some(Message::GlobalDragCancel)
+                }
+                _ => None,
+            },
+        ));
+    }
     // Focus is what ends a held push-to-talk when the key-up lands elsewhere.
     // `window::events` is the only place a blur is observable.
     subs.push(
@@ -2119,7 +2278,7 @@ fn on_net(app: &mut App, event: net::Event) {
             Ok(mode) => app.mode = ModeState::Ready(mode),
             Err(error) => {
                 app.mode = ModeState::Failed;
-                app.notice = Some(notice_for_api(app.lang, &error));
+                app.show_notice(notice_for_api(app.lang, &error));
             }
         },
         net::Event::Created(_, result) => match result {
@@ -2131,7 +2290,7 @@ fn on_net(app: &mut App, event: net::Event) {
             }
             Err(error) => {
                 app.phase = JoinPhase::Failed(net::describe(&error));
-                app.notice = Some(notice_for_api(app.lang, &error));
+                app.show_notice(notice_for_api(app.lang, &error));
                 app.screen = Screen::Welcome;
             }
         },
@@ -2153,7 +2312,7 @@ fn on_net(app: &mut App, event: net::Event) {
                 }
                 Err(error) => {
                     app.phase = JoinPhase::Failed(net::describe(&error));
-                    app.notice = Some(notice_for_api(app.lang, &error));
+                    app.show_notice(notice_for_api(app.lang, &error));
                     app.screen = Screen::Prejoin;
                 }
             }
@@ -2393,11 +2552,14 @@ fn start_wb_ticker(app: &mut App) {
     let now = reaction_now_ms();
     let wb_needed = crate::whiteboard::wb_ticker_needed(&app.wb, now);
     let ann_needed = crate::whiteboard::ann_ticker_needed(&app.ann, now);
-    if app.wb.wb_ticker.is_none() && (wb_needed || ann_needed) {
+    let pen_needed = app.pen.ticker_needed(now);
+    if app.wb.wb_ticker.is_none() && (wb_needed || ann_needed || pen_needed) {
         if wb_needed {
             tracing::debug!("whiteboard ticker started");
-        } else {
+        } else if ann_needed {
             tracing::debug!("annotation ticker started");
+        } else {
+            tracing::debug!("pen ticker started");
         }
         app.wb.wb_ticker = Some(crate::grid::Ticker::start(LIVE_FPS));
     }
@@ -2436,8 +2598,12 @@ fn whiteboard_tick_at(app: &mut App, now: u64) {
         app.wb.invalidate_live();
     }
     ann_tick_at(app, now);
+    // The pen's laser trails share the same clock: they fade on this tick and
+    // keep it alive while any point is still fresh.
+    app.pen.expire_lasers(now);
     if !crate::whiteboard::wb_ticker_needed(&app.wb, now)
         && !crate::whiteboard::ann_ticker_needed(&app.ann, now)
+        && !app.pen.ticker_needed(now)
         && app.wb.wb_ticker.take().is_some()
     {
         tracing::debug!("whiteboard ticker stopped");
@@ -2447,7 +2613,7 @@ fn whiteboard_tick_at(app: &mut App, now: u64) {
 /// Undo on the active page (see `crate::whiteboard::undo`). A no-op while
 /// the board is closed or the text field owns the keyboard.
 fn whiteboard_undo(app: &mut App) {
-    if !wb_can_draw(app) {
+    if !wb_can_draw(app) || crate::whiteboard::shortcuts_suppressed(app.wb.text_edit.is_some()) {
         return;
     }
     if let Some(msg) = crate::whiteboard::undo(&mut app.wb) {
@@ -2457,7 +2623,7 @@ fn whiteboard_undo(app: &mut App) {
 
 /// Redo on the active page (see `crate::whiteboard::redo`).
 fn whiteboard_redo(app: &mut App) {
-    if !wb_can_draw(app) {
+    if !wb_can_draw(app) || crate::whiteboard::shortcuts_suppressed(app.wb.text_edit.is_some()) {
         return;
     }
     if let Some(msg) = crate::whiteboard::redo(&mut app.wb) {
@@ -2603,15 +2769,7 @@ fn export_whiteboard_png(app: &mut App) -> Task<Message> {
 fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
     match msg {
         WbMsg::Toggle => return toggle_whiteboard(app),
-        WbMsg::Tool(tool) => {
-            app.wb.tool = tool;
-            if tool != WbTool::Text {
-                app.wb.text_edit = None;
-            }
-            crate::whiteboard::cancel_drawing(&mut app.wb);
-        }
-        WbMsg::Color(rgba) => app.wb.color_rgba = rgba,
-        WbMsg::Width(bp) => app.wb.width_bp = bp.clamp(15, 400),
+
         WbMsg::PointerPressed(p) => {
             if !wb_can_draw(app) {
                 return Task::none();
@@ -2670,16 +2828,6 @@ fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
             }
         }
         WbMsg::TextCancel => app.wb.text_edit = None,
-        WbMsg::Undo => {
-            if !crate::whiteboard::shortcuts_suppressed(app.wb.text_edit.is_some()) {
-                whiteboard_undo(app);
-            }
-        }
-        WbMsg::Redo => {
-            if !crate::whiteboard::shortcuts_suppressed(app.wb.text_edit.is_some()) {
-                whiteboard_redo(app);
-            }
-        }
         WbMsg::ClearMine => {
             if wb_can_draw(app) {
                 let msg = crate::whiteboard::clear(&mut app.wb, ClearMode::ClearMine);
@@ -2689,24 +2837,6 @@ fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
         WbMsg::ClearPage => {
             if wb_can_draw(app) {
                 let msg = crate::whiteboard::clear(&mut app.wb, ClearMode::ClearPage);
-                send_canvas_msg(app, &msg);
-            }
-        }
-        WbMsg::PrevPage => {
-            let page = app.wb.active_page;
-            if page > 0
-                && wb_can_draw(app)
-                && let Some(msg) = crate::whiteboard::select_page(&mut app.wb, page - 1)
-            {
-                send_canvas_msg(app, &msg);
-            }
-        }
-        WbMsg::NextPage => {
-            let next = app.wb.active_page.saturating_add(1);
-            if next < app.wb.page_count
-                && wb_can_draw(app)
-                && let Some(msg) = crate::whiteboard::select_page(&mut app.wb, next)
-            {
                 send_canvas_msg(app, &msg);
             }
         }
@@ -3370,6 +3500,148 @@ fn on_ann_msg(app: &mut App, msg: AnnMsg) -> Task<Message> {
     }
     start_wb_ticker(app);
     sync_presenter_overlay(app);
+    Task::none()
+}
+
+/// The drawing surface that follows the meeting: the open whiteboard page
+/// first, then a live share session, then the plain Stage. Precedence is one
+/// rule so the layers never overlap.
+fn pen_surface(app: &App) -> PenSurface {
+    if app.wb.open {
+        return PenSurface::Whiteboard {
+            page: app.wb.active_page,
+        };
+    }
+    if app.ann.active {
+        return PenSurface::Share {
+            session: app.ann.session,
+        };
+    }
+    PenSurface::Stage
+}
+
+/// The pen dock's tool as the whiteboard's own: the two palettes are the same
+/// seven tools, so one dock can drive the sheet after its toolbar was reduced
+/// to board actions.
+fn pen_tool_as_wb(tool: PenTool) -> WbTool {
+    match tool {
+        PenTool::Pen => WbTool::Pen,
+        PenTool::Highlighter => WbTool::Highlighter,
+        PenTool::Arrow => WbTool::Arrow,
+        PenTool::Rect => WbTool::Rect,
+        PenTool::Text => WbTool::Text,
+        PenTool::Laser => WbTool::Laser,
+        PenTool::Eraser => WbTool::Eraser,
+    }
+}
+
+/// The pen's three thicknesses as the board's wire presets (S/M/L are the
+/// whiteboard's own thin/medium/thick).
+fn pen_size_as_wb(size: PenSize) -> u16 {
+    let index = match size {
+        PenSize::S => 0,
+        PenSize::M => 1,
+        PenSize::L => 2,
+    };
+    crate::whiteboard::WIDTH_PRESETS_BP[index]
+}
+
+/// The pen's six swatches as whiteboard palette entries: ink is the board's
+/// near-black default, silver its grey, and the rest their hue.
+fn pen_color_as_wb(color: PenColor) -> u32 {
+    let index = match color {
+        PenColor::Ink => 0,
+        PenColor::Red => 1,
+        PenColor::Amber => 2,
+        PenColor::Green => 3,
+        PenColor::Blue => 4,
+        PenColor::Silver => 6,
+    };
+    crate::whiteboard::WB_COLORS[index]
+}
+
+/// A pen-dock or ink-layer interaction. The pen is local: this changes the
+/// model and, for the inline text tool, focuses a widget - it never sends on
+/// the wire.
+fn on_pen_msg(app: &mut App, msg: PenMsg) -> Task<Message> {
+    app.pen.set_surface(pen_surface(app));
+    match msg {
+        // The selected tool's button is a toggle: pressing it again puts the
+        // ink layer away so the Stage is clickable without hunting for Esc.
+        PenMsg::Tool(tool) => {
+            if app.pen.armed && app.pen.tool == tool {
+                app.pen.toggle_armed();
+            } else {
+                app.pen.select_tool(tool);
+                // The dock is the whiteboard's tool palette too: the sheet's
+                // own toolbar is board actions only (lock/export/close).
+                if app.wb.open {
+                    app.wb.tool = pen_tool_as_wb(tool);
+                    if app.wb.tool != WbTool::Text {
+                        app.wb.text_edit = None;
+                    }
+                    crate::whiteboard::cancel_drawing(&mut app.wb);
+                }
+            }
+        }
+        PenMsg::Size(size) => {
+            app.pen.select_size(size);
+            if app.wb.open {
+                app.wb.width_bp = pen_size_as_wb(size);
+            }
+        }
+        PenMsg::Color(color) => {
+            app.pen.select_color(color);
+            if app.wb.open {
+                app.wb.color_rgba = pen_color_as_wb(color);
+            }
+        }
+        // On the whiteboard the dock's undo/redo are the board's (the sheet
+        // has no toolbar buttons for them left); elsewhere they are the pen's.
+        PenMsg::Undo => {
+            if app.wb.open {
+                whiteboard_undo(app);
+            } else {
+                app.pen.undo();
+            }
+        }
+        PenMsg::Redo => {
+            if app.wb.open {
+                whiteboard_redo(app);
+            } else {
+                app.pen.redo();
+            }
+        }
+        // Over the whiteboard the dock's clear is the board's: the pen's
+        // whiteboard layer can never hold ink (its canvas is not mounted under
+        // the sheet), so clearing it would be a button that does nothing.
+        PenMsg::Clear => {
+            if app.wb.open {
+                if wb_can_draw(app) {
+                    let out = crate::whiteboard::clear(&mut app.wb, ClearMode::ClearMine);
+                    send_canvas_msg(app, &out);
+                }
+            } else {
+                app.pen.clear();
+            }
+        }
+        PenMsg::Fold => app.pen.toggle_fold(),
+        PenMsg::PointerPressed(at) => {
+            app.pen.press(at, reaction_now_ms());
+            if app.pen.tool == PenTool::Text {
+                return operation::focus(meeting::pen_text_input_id());
+            }
+        }
+        PenMsg::PointerMoved(at) => app.pen.drag_point(at, reaction_now_ms()),
+        PenMsg::PointerReleased(at) => app.pen.release(at),
+        PenMsg::DragStart(anchor) => app.pen.drag_start(anchor),
+        PenMsg::DragTo(local) => app.pen.drag_to(local),
+        PenMsg::DragEnd => app.pen.drag_end(),
+        PenMsg::TextInput(value) => app.pen.text_input(value),
+        PenMsg::TextSubmit => app.pen.text_submit(),
+        PenMsg::TextCancel => app.pen.text_cancel(),
+    }
+    start_wb_ticker(app);
     Task::none()
 }
 
@@ -4843,6 +5115,11 @@ fn clear_presence(app: &mut App) {
     // Drops a presenter overlay (its handle's Drop shuts the thread down) and
     // forgets the annotation layer with the room it belonged to.
     app.ann = AnnState::default();
+    // The pen's layers belonged to the meeting, not to the app: a new room
+    // starts with a clean dock in its home position, and any drag in flight
+    // (dock or annotation bar) goes with it.
+    app.pen = PenState::default();
+    app.ann_drag = None;
     // Cancels every running transfer in the worker and forgets the offer
     // catalog with the room it belonged to.
     app.files.reset();
@@ -6054,7 +6331,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                     meeting.camera = None;
                 }
                 teardown_meeting_state(app, false);
-                app.notice = Some(Notice {
+                app.show_notice(Notice {
                     heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                     detail: Some(message),
                     retryable: false,
@@ -6078,7 +6355,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 app.meeting = None;
                 app.screen = Screen::Welcome;
                 app.phase = JoinPhase::Idle;
-                app.notice = Some(Notice {
+                app.show_notice(Notice {
                     heading: i18n::t(app.lang, K::ErrJoinRemoved).to_string(),
                     detail: None,
                     retryable: false,
@@ -6103,7 +6380,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                     meeting.camera = None;
                 }
                 teardown_meeting_state(app, false);
-                app.notice = Some(Notice {
+                app.show_notice(Notice {
                     heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                     detail: Some(i18n::t(app.lang, K::ErrMediaEnded).to_string()),
                     retryable: false,
@@ -6178,12 +6455,27 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
     // field also consumes most keys before this subscription sees them; the
     // guard states the intent regardless of the route.)
     if crate::whiteboard::shortcuts_suppressed(
-        app.wb.text_edit.is_some() || app.ann.text_edit.is_some(),
+        app.wb.text_edit.is_some() || app.ann.text_edit.is_some() || app.pen.text_edit.is_some(),
     ) {
         if key == Key::Named(Named::Escape) {
             app.wb.text_edit = None;
             app.ann.text_edit = None;
+            app.pen.text_cancel();
         }
+        return Task::none();
+    }
+    // The pen's ink layer is disarmed by Esc only while it is the closest
+    // mode: a modal, picker, drawer, fullscreen, the whiteboard or a live
+    // presenter annotation all keep their usual Esc meaning first. On a bare
+    // Stage this means one Esc puts the pen away and a second does what Esc
+    // did before.
+    if key == Key::Named(Named::Escape)
+        && meeting::pen_mounted(app)
+        && app.panel.is_none()
+        && !app.window_fullscreen
+        && !(app.ann.overlay.is_some() && app.ann.mode == OverlayMode::Annotate)
+    {
+        app.pen.toggle_armed();
         return Task::none();
     }
     // The presenter's annotation overlay owns Esc first while it is
@@ -6224,6 +6516,50 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
             }
             _ => {}
         }
+    }
+    // Pen undo/redo off the whiteboard: while the board is open the branch
+    // above owns Ctrl+Z, and the pen's layers are separate from the board's.
+    if modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && !app.wb.open
+        && app.meeting.is_some()
+        && let Some(ch) = key_character(&key)
+    {
+        // Name the surface first: after a share ends or a page turns, the
+        // stored surface is stale until the next pen message.
+        app.pen.set_surface(pen_surface(app));
+        match ch {
+            "z" => {
+                app.pen.undo();
+                return Task::none();
+            }
+            "Z" | "y" | "Y" => {
+                app.pen.redo();
+                return Task::none();
+            }
+            _ => {}
+        }
+    }
+    // The pen's tool letters, unmodified only: P pen, H highlighter, E eraser,
+    // T text. Selecting a tool arms the ink layer, which is otherwise
+    // click-through.
+    if !modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && app.meeting.is_some()
+        && let Some(tool) = pen_tool_for_key(&key)
+    {
+        // The same toggle as the dock's Pen control: the tool key arms the
+        // pen, and pressing it again when it is already the active tool puts
+        // the ink layer away.
+        app.pen.set_surface(pen_surface(app));
+        if app.pen.armed && app.pen.tool == tool {
+            app.pen.toggle_armed();
+        } else {
+            app.pen.select_tool(tool);
+        }
+        return Task::none();
     }
     // The gallery pager, before Space: in the grid these keys turn the page
     // of cameras. Guarded to the plain gallery (see on_gallery_page_key); a
@@ -6337,6 +6673,18 @@ fn reaction_digit_action(
         return false;
     }
     (picker_open && !alt && live_meeting) || (alt && live_meeting)
+}
+
+/// The pen tool a letter key selects: P pen, H highlighter, E eraser, T text,
+/// in either case. Pure, so the mapping is pinned without a window.
+fn pen_tool_for_key(key: &Key) -> Option<PenTool> {
+    match key_character(key)?.to_ascii_lowercase().as_str() {
+        "p" => Some(PenTool::Pen),
+        "h" => Some(PenTool::Highlighter),
+        "e" => Some(PenTool::Eraser),
+        "t" => Some(PenTool::Text),
+        _ => None,
+    }
 }
 
 /// Whether a key is the F that toggles fullscreen, in either case: an
@@ -6650,14 +6998,14 @@ fn create(app: &mut App) {
     let (name, room, passcode) = match validate(app, false) {
         Ok(parts) => parts,
         Err(notice) => {
-            app.notice = Some(notice);
+            app.show_notice(notice);
             return;
         }
     };
     bump_join_seq(app);
     let seq = app.join_seq;
     let Some(handle) = &app.net else {
-        app.notice = Some(offline_notice(app.lang));
+        app.show_notice(offline_notice(app.lang));
         return;
     };
     app.notice = None;
@@ -6685,7 +7033,7 @@ fn to_prejoin(app: &mut App) {
     let (name, room, passcode) = match validate(app, true) {
         Ok(parts) => parts,
         Err(notice) => {
-            app.notice = Some(notice);
+            app.show_notice(notice);
             return;
         }
     };
@@ -6712,7 +7060,7 @@ fn join_now(app: &mut App) {
     bump_join_seq(app);
     let seq = app.join_seq;
     let Some(handle) = &app.net else {
-        app.notice = Some(offline_notice(app.lang));
+        app.show_notice(offline_notice(app.lang));
         return;
     };
     app.notice = None;
@@ -6903,6 +7251,8 @@ pub(crate) fn test_model(screen: Screen) -> App {
     App {
         wb: crate::whiteboard::WbState::default(),
         ann: crate::whiteboard::AnnState::default(),
+        pen: PenState::default(),
+        ann_drag: None,
         lang: Lang::Vi,
         dark: false,
         server: DEFAULT_SERVER.to_string(),
@@ -6925,11 +7275,14 @@ pub(crate) fn test_model(screen: Screen) -> App {
         join_seq: 0,
         phase: JoinPhase::Idle,
         notice: None,
+        notice_delay: None,
+        notice_hovered: false,
         copy: None,
         probe: None,
         headphones_ack: false,
         show_stats: false,
         window_fullscreen: false,
+        stage_hud: StageHud::default(),
         window_maximized: false,
         net_quality: NetQuality::Good,
         net_rtt_ms: None,
@@ -7014,11 +7367,14 @@ mod tests {
             join_seq: 0,
             phase: JoinPhase::Idle,
             notice: None,
+            notice_delay: None,
+            notice_hovered: false,
             copy: None,
             probe: None,
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            stage_hud: StageHud::default(),
             window_maximized: false,
             net_quality: NetQuality::Good,
             net_rtt_ms: None,
@@ -7070,6 +7426,8 @@ mod tests {
             data_channels_ready: (false, false, false),
             wb: WbState::default(),
             ann: AnnState::default(),
+            pen: PenState::default(),
+            ann_drag: None,
             files: FilesState::for_tests(),
             breakout: crate::breakout_ui::BreakoutUi::default(),
         }
@@ -7083,6 +7441,73 @@ mod tests {
         app.form.join_room = "hop-1234".to_string();
         to_prejoin(&mut app);
         app
+    }
+
+    #[test]
+    fn a_notice_arms_its_dismissal_and_a_hover_pauses_it() {
+        let mut app = app_for_tests();
+        app.show_notice(Notice {
+            heading: "n".into(),
+            detail: None,
+            retryable: false,
+        });
+        assert!(app.notice_delay.is_some(), "a shown notice has no deadline");
+        let _ = update(&mut app, Message::NoticeHover(true));
+        assert!(
+            app.notice_delay.is_none(),
+            "a hovered notice kept its deadline"
+        );
+        let _ = update(&mut app, Message::NoticeHover(false));
+        assert!(
+            app.notice_delay.is_some(),
+            "leaving the notice did not restart it"
+        );
+        let _ = update(&mut app, Message::NoticeExpired);
+        assert!(
+            app.notice.is_none() && app.notice_delay.is_none(),
+            "an expired notice stayed"
+        );
+    }
+
+    #[test]
+    fn the_stage_hud_hides_only_after_its_idle_window() {
+        use std::time::{Duration, Instant};
+        let mut hud = StageHud::default();
+        let t0 = Instant::now();
+        hud.poke_at(t0);
+        hud.tick_at(t0 + Duration::from_secs(2));
+        assert!(!hud.idle, "the HUD hid before its idle window");
+        hud.tick_at(t0 + Duration::from_millis(2600));
+        assert!(hud.idle, "the HUD never hid");
+        hud.poke_at(t0 + Duration::from_millis(2700));
+        assert!(!hud.idle, "a pointer move did not bring the HUD back");
+    }
+
+    #[test]
+    fn a_fullscreen_tick_idles_the_stage_hud() {
+        // The tick arm is the clock that hides the HUD: this goes red if the
+        // wiring is deleted, which the pure StageHud test above cannot see.
+        use std::time::Duration;
+        let mut app = app_for_tests();
+        app.window_fullscreen = true;
+        app.stage_hud
+            .poke_at(std::time::Instant::now() - Duration::from_secs(3));
+        let _ = update(&mut app, Message::Tick);
+        assert!(
+            app.stage_hud.idle,
+            "a fullscreen tick after the idle window did not hide the HUD"
+        );
+    }
+
+    #[test]
+    fn a_windowed_tick_never_idles_the_stage_hud() {
+        // Outside fullscreen the bar is not a HUD and must stay up.
+        use std::time::Duration;
+        let mut app = app_for_tests();
+        app.stage_hud
+            .poke_at(std::time::Instant::now() - Duration::from_secs(3));
+        let _ = update(&mut app, Message::Tick);
+        assert!(!app.stage_hud.idle, "a windowed tick hid the Stage bar");
     }
 
     #[test]
@@ -7774,6 +8199,25 @@ mod tests {
     }
 
     #[test]
+    fn losing_focus_cancels_a_floating_bar_drag() {
+        // A drag followed globally must never survive a blur: with no pointer
+        // grab left, the next move would keep dragging the bar.
+        let mut app = app_for_tests();
+        app.ann_drag = Some(crate::pen::DragState {
+            anchor: iced::Point::new(10.0, 10.0),
+            origin: iced::Point::new(0.0, 0.0),
+        });
+        let _ = update(&mut app, Message::WindowFocused(false));
+        assert!(app.ann_drag.is_none(), "a blur left the bar dragging");
+        app.ann_drag = Some(crate::pen::DragState {
+            anchor: iced::Point::new(10.0, 10.0),
+            origin: iced::Point::new(0.0, 0.0),
+        });
+        let _ = update(&mut app, Message::GlobalDragCancel);
+        assert!(app.ann_drag.is_none(), "a cancel left the bar dragging");
+    }
+
+    #[test]
     fn push_to_talk_is_refused_while_the_chat_composer_is_up() {
         // The chat face owns the keyboard: Space must reach the composer as a
         // space, not unmute the microphone. Closing the face gives Space back.
@@ -8331,6 +8775,28 @@ mod tests {
         assert!(!app.devices_open, "Esc did not close the device modal");
         assert_eq!(app.screen, Screen::Meeting, "Esc left the meeting instead");
         assert!(app.window_fullscreen, "Esc gave up the fullscreen Stage");
+    }
+
+    #[test]
+    fn pen_keys_name_their_tools_and_the_surface_follows_the_meeting() {
+        let key = |s: &str| Key::Character(s.into());
+        assert_eq!(pen_tool_for_key(&key("p")), Some(PenTool::Pen));
+        assert_eq!(pen_tool_for_key(&key("H")), Some(PenTool::Highlighter));
+        assert_eq!(pen_tool_for_key(&key("e")), Some(PenTool::Eraser));
+        assert_eq!(pen_tool_for_key(&key("t")), Some(PenTool::Text));
+        assert_eq!(pen_tool_for_key(&key("x")), None);
+        assert_eq!(pen_tool_for_key(&Key::Named(Named::Space)), None);
+
+        // The layer precedence: an open whiteboard, then a share session,
+        // then the plain Stage.
+        let mut app = app_for_tests();
+        assert_eq!(pen_surface(&app), PenSurface::Stage);
+        app.ann.active = true;
+        app.ann.session = 9;
+        assert_eq!(pen_surface(&app), PenSurface::Share { session: 9 });
+        app.wb.open = true;
+        app.wb.active_page = 2;
+        assert_eq!(pen_surface(&app), PenSurface::Whiteboard { page: 2 });
     }
 
     #[test]
@@ -9068,6 +9534,79 @@ mod tests {
             "the second Esc no longer leaves fullscreen"
         );
         assert_eq!(app.screen, Screen::Meeting);
+    }
+
+    #[test]
+    fn one_escape_closes_a_modal_even_with_the_pen_armed() {
+        // The pen opens armed; Esc must still mean the topmost overlay first.
+        // This goes through the key handler (not `on_escape` directly), which
+        // is where the pen's disarm guard used to run too early.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.settings_open = true;
+        // The pen is off on entry now; arm it to test the Esc precedence.
+        app.pen.toggle_armed();
+        assert!(app.pen.armed);
+
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Named(Named::Escape),
+            keyboard::Modifiers::default(),
+        );
+        assert!(
+            !app.settings_open,
+            "the armed pen swallowed Esc meant for the settings overlay"
+        );
+        assert!(app.pen.armed, "closing the modal also disarmed the pen");
+    }
+
+    #[test]
+    fn escape_still_closes_the_drawer_and_exits_fullscreen_with_the_pen_armed() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.panel = Some(crate::screens::PanelTab::People);
+        app.pen.toggle_armed();
+        assert!(app.pen.armed);
+
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Named(Named::Escape),
+            keyboard::Modifiers::default(),
+        );
+        assert!(
+            app.panel.is_none(),
+            "the armed pen swallowed Esc meant for the drawer"
+        );
+        assert!(app.pen.armed, "closing the drawer also disarmed the pen");
+
+        app.window_fullscreen = true;
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Named(Named::Escape),
+            keyboard::Modifiers::default(),
+        );
+        assert!(
+            !app.window_fullscreen,
+            "the armed pen swallowed Esc meant for fullscreen"
+        );
+        assert!(app.pen.armed, "leaving fullscreen also disarmed the pen");
+
+        // With nothing else to close, Esc is the pen's.
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Named(Named::Escape),
+            keyboard::Modifiers::default(),
+        );
+        assert!(
+            !app.pen.armed,
+            "Esc did not disarm the pen on the bare Stage"
+        );
     }
 
     #[test]
@@ -11735,10 +12274,10 @@ mod tests {
             app.wb.scene.undo().is_some(),
             "the seeded commit did not undo"
         );
-        let _ = update(
-            &mut app,
-            Message::Whiteboard(crate::whiteboard::WbMsg::Redo),
-        );
+        // The pen dock is the sheet's redo control now; with the board open
+        // it routes to the whiteboard's redo, which is optimistic and must
+        // arm the ticker that can roll it back.
+        let _ = update(&mut app, Message::Pen(PenMsg::Redo));
         assert!(
             app.wb.wb_ticker.is_some(),
             "a redo commit left no ticker to expire its optimistic object"

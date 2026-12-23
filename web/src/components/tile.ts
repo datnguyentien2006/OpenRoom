@@ -22,17 +22,29 @@ export function addTile(
   }
 
   const video = h("video", { autoplay: true, playsInline: true, muted: opts.muted });
+  const avatar = h("div", { class: "avatar", hidden: true });
   const name = h("span", { class: "tile-name", text: opts.label });
   const flags = h("div", { class: "tile-flags", hidden: true });
-  const wrap = h("div", { class: "tile", id, dataset: { key: opts.key } }, video, name, flags);
+  const wrap = h("div", { class: "tile", id, dataset: { key: opts.key } }, avatar, video, name, flags);
   container.append(wrap);
   video.srcObject = opts.stream;
   return wrap;
 }
 
+/** Two-letter initials for the audio-only avatar: first and last word. */
+function initials(label: string): string {
+  const words = label.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "?";
+  const first = words[0] as string;
+  const last = words[words.length - 1] as string;
+  return (words.length === 1 ? first.slice(0, 2) : first[0]! + last[0]!).toUpperCase();
+}
+
 export function setTileLabel(wrap: HTMLElement, label: string): void {
   const name = wrap.querySelector(".tile-name");
   if (name) name.textContent = label;
+  const avatar = wrap.querySelector<HTMLElement>(".avatar");
+  if (avatar) avatar.textContent = initials(label);
 }
 
 export function setTileFlags(wrap: HTMLElement, flags: TileFlags): void {
@@ -41,6 +53,11 @@ export function setTileFlags(wrap: HTMLElement, flags: TileFlags): void {
   // its last decoded frame on screen as if it were live. The class is what
   // hides that frame (screens.css); the icon below only says why.
   wrap.classList.toggle("cam-off", flags.camOff);
+  // The live-camera face is the prototype's silver gradient; an audio-only
+  // tile is the flat tile surface with an avatar on it.
+  wrap.classList.toggle("video-on", !flags.camOff);
+  const avatar = wrap.querySelector<HTMLElement>(".avatar");
+  if (avatar) avatar.hidden = !flags.camOff;
   const box = wrap.querySelector<HTMLElement>(".tile-flags");
   if (!box) return;
   box.replaceChildren();

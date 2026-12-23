@@ -1,14 +1,14 @@
 {
-  "welcome.phone": 0.002734,
-  "welcome.tablet": 0.004901,
-  "welcome.desktop": 0.004373,
-  "share.phone": 0.005502,
-  "share.tablet": 0.005279,
-  "share.desktop": 0.007482,
-  "prejoin.phone": 0.00765,
-  "prejoin.tablet": 0.004576,
-  "prejoin.desktop": 0.004056,
-  "meeting.phone": 0.033488,
-  "meeting.tablet": 0.017565,
-  "meeting.desktop": 0.012424
+  "welcome.phone": 0.00487,
+  "welcome.tablet": 0.01364,
+  "welcome.desktop": 0.013122,
+  "share.phone": 0.005891,
+  "share.tablet": 0.013734,
+  "share.desktop": 0.014248,
+  "prejoin.phone": 0.011812,
+  "prejoin.tablet": 0.013267,
+  "prejoin.desktop": 0.013732,
+  "meeting.phone": 0.086991,
+  "meeting.tablet": 0.04699,
+  "meeting.desktop": 0.035429
 }
