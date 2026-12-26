@@ -452,24 +452,45 @@ impl Nv12Frame {
 
     /// [`to_rgba`](Self::to_rgba) under a caller-chosen colour matrix.
     pub fn to_rgba_with(&self, matrix: ColorMatrix) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.to_rgba_into(&mut out, matrix);
+        out
+    }
+
+    /// The conversion behind [`to_rgba_with`](Self::to_rgba_with), writing into
+    /// a reused buffer: fixed-point integer arithmetic over 2x2 chroma blocks
+    /// (one `U, V` pair shared by both pixels of each pair, as in
+    /// [`YuvFrame::to_rgba_into`]), so a caller that converts every frame does
+    /// not allocate per frame.
+    pub fn to_rgba_into(&self, out: &mut Vec<u8>, matrix: ColorMatrix) {
         let c = matrix.coefficients();
         let w = self.width as usize;
-        let mut out = vec![255u8; w * self.height as usize * 4];
+        let pixels = w * self.height as usize;
+        out.clear();
+        out.resize(pixels * 4, 255);
 
         for row in 0..self.height as usize {
             let yrow = row * w;
             let uvrow = (row / 2) * w;
-            for col in 0..w {
-                let u = i32::from(self.uv[uvrow + (col / 2) * 2]) - 128;
-                let v = i32::from(self.uv[uvrow + (col / 2) * 2 + 1]) - 128;
-                let y = c.y_gain * (i32::from(self.y[yrow + col]) - c.y_offset);
-                let o = (yrow + col) * 4;
-                out[o] = clamp8((y + c.rv * v + 128) >> 8);
-                out[o + 1] = clamp8((y - c.gu * u - c.gv * v + 128) >> 8);
-                out[o + 2] = clamp8((y + c.bu * u + 128) >> 8);
+            let out_row = &mut out[yrow * 4..(yrow + w) * 4];
+            for (pair, quad) in out_row.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let uv = uvrow + pair * 2;
+                let u = i32::from(self.uv[uv]) - 128;
+                let v = i32::from(self.uv[uv + 1]) - 128;
+                let yr0 = c.y_gain * (i32::from(self.y[yrow + pair * 2]) - c.y_offset);
+                let yr1 = c.y_gain * (i32::from(self.y[yrow + pair * 2 + 1]) - c.y_offset);
+                let r = c.rv * v + 128;
+                let g = 128 - c.gu * u - c.gv * v;
+                let b = c.bu * u + 128;
+                // Alpha (index 3 and 7) is already 255 from the resize.
+                quad[0] = clamp8((yr0 + r) >> 8);
+                quad[1] = clamp8((yr0 + g) >> 8);
+                quad[2] = clamp8((yr0 + b) >> 8);
+                quad[4] = clamp8((yr1 + r) >> 8);
+                quad[5] = clamp8((yr1 + g) >> 8);
+                quad[6] = clamp8((yr1 + b) >> 8);
             }
         }
-        out
     }
 }
 
@@ -873,6 +894,31 @@ mod tests {
                 n.to_rgba_with(matrix),
                 "{matrix:?}: the I420 and NV12 paths disagree"
             );
+        }
+    }
+
+    #[test]
+    fn nv12_reused_buffer_matches_fresh_conversion() {
+        let mut f = Nv12Frame::black(8, 4);
+        f.y.iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = (i % 235) as u8);
+        for (i, pair) in f.uv.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            pair[0] = (60 + i * 3) as u8;
+            pair[1] = (200 - i * 2) as u8;
+        }
+        for matrix in [
+            ColorMatrix::Bt601Limited,
+            ColorMatrix::Bt601Full,
+            ColorMatrix::Bt709Limited,
+            ColorMatrix::Bt709Full,
+        ] {
+            let fresh = f.to_rgba_with(matrix);
+            // A buffer that starts dirty and too large: every byte is rewritten.
+            let mut reused = vec![7u8; fresh.len() + 64];
+            f.to_rgba_into(&mut reused, matrix);
+            assert_eq!(reused.len(), fresh.len());
+            assert_eq!(reused, fresh, "{matrix:?}: reused buffer disagrees");
         }
     }
 

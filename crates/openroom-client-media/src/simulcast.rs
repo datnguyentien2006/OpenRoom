@@ -19,7 +19,15 @@
 //! The camera delivers one size; the layers are fixed. [`crate::scale`] bridges
 //! them, nearest-neighbour and deterministic, so the encoder never sees a filter
 //! decision it did not make. The camera's native 640×360 *is* the `h` layer, so
-//! `h` is a copy and only `q` resamples.
+//! `h` reads the source frame directly (no copy) and only `q` resamples.
+//!
+//! # Per-layer cadence
+//!
+//! The camera runs at 30 fps but neither layer needs a picture every frame:
+//! `q` encodes at 15 fps and `h` at 20 fps ([`CAMERA_Q_FPS`] / [`CAMERA_H_FPS`]),
+//! a Bresenham-style cadence that spreads each layer's frames evenly. The first
+//! frame and any frame with a forced keyframe for a layer always encode, so a
+//! PLI/IDR is never delayed.
 //!
 //! # The governor is consulted, not obeyed blindly
 //!
@@ -42,6 +50,13 @@ pub const Q_HEIGHT: u32 = 180;
 /// The `h` layer: 360p.
 pub const H_WIDTH: u32 = 640;
 pub const H_HEIGHT: u32 = 360;
+
+/// Per-layer camera encode cadence at a 30 fps camera source. `q` encodes at
+/// 15 fps (every second source frame) and `h` at 20 fps (two of every three);
+/// the first frame and any frame carrying a forced keyframe for a layer always
+/// encode, so a PLI/IDR is never delayed by the cadence.
+pub const CAMERA_Q_FPS: u32 = 15;
+pub const CAMERA_H_FPS: u32 = 20;
 
 /// The video send's bitrate limits: each layer's encoder rate-control target.
 ///
@@ -141,6 +156,70 @@ impl Layer {
     }
 }
 
+/// Whether `frame` needs rescaling for `layer`: false when the source is
+/// already the layer's exact size, in which case the encoder reads the source
+/// frame directly instead of a pooled copy of it. Pure, so the no-copy decision
+/// is pinned by a unit test without an encoder.
+pub(crate) fn needs_scale(width: u32, height: u32, layer: Layer) -> bool {
+    let (w, h) = layer.dimensions();
+    width != w || height != h
+}
+
+/// Whether `layer` is due to encode on source frame `frame_index` (0-based) of
+/// a camera running at `source_fps`.
+///
+/// The first frame and any frame with a forced keyframe for the layer always
+/// encode; otherwise a Bresenham-style cadence spreads the layer's frames
+/// evenly: `((f * layer_fps) / source_fps)` steps up on the due frames (30→15:
+/// 0, 2, 4…; 30→20: 0, 2, 3, 5, 6… — two of every three). Pure, so the cadence
+/// is a unit test with no clock or encoder.
+pub(crate) fn layer_due(frame_index: u32, layer_fps: u32, source_fps: u32, forced: bool) -> bool {
+    if frame_index == 0 || forced {
+        return true;
+    }
+    let source_fps = u64::from(source_fps.max(1));
+    let layer_fps = u64::from(layer_fps.min(source_fps as u32));
+    let index = u64::from(frame_index);
+    ((index * layer_fps) / source_fps) != (((index - 1) * layer_fps) / source_fps)
+}
+
+/// Whether a frame counts as a governor skip: the cadence would have encoded
+/// `q` on it and the governor's half-rate stage disallowed that encode. A
+/// cadence-only skip (`!q_due`) never reached the governor's decision and is
+/// not counted, in any stage. Pure, so the definition is pinned by the
+/// half-rate test.
+fn governor_skipped(q_due: bool, allowance: Allowance) -> bool {
+    q_due && !allowance.low
+}
+
+/// The governor's allowance for one source frame.
+///
+/// In the half-rate stage (`Stage::LowFrameRate`) the governor alternates its
+/// `low` slots with a tick advanced by `begin_frame`. Advancing that tick on a
+/// frame where `q` is not due would lock its allowed slots onto the frames the
+/// layer cadence skips (`q` is due on even frames; a tick advanced on every
+/// source frame allows odd ones), so no layer would encode, `observe` would
+/// never run, and the send would sit in `LowFrameRate` forever. The tick is
+/// therefore advanced only on frames where `q` is due. `Full` and `HighShed`
+/// are stateless and take `begin_frame` every frame as before.
+fn frame_allowance(governor: Option<&mut EncodeGovernor>, q_due: bool) -> Allowance {
+    match governor {
+        Some(g) => {
+            if g.stage() == Stage::LowFrameRate && !q_due {
+                Allowance {
+                    high: false,
+                    low: false,
+                }
+            } else {
+                g.begin_frame()
+            }
+        }
+        // No governor: encode the due layers, the shape the healthy stage
+        // produces.
+        None => Allowance::FULL,
+    }
+}
+
 /// One encoded layer: the access unit and which layer it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerSend {
@@ -156,6 +235,11 @@ pub struct LayerSend {
 pub struct Simulcast {
     encoders: [Box<dyn VideoEncoder>; 2],
     governor: Option<EncodeGovernor>,
+    /// The source frame rate the send was built for, and the 0-based index of
+    /// the next source frame handed to [`encode`](Self::encode). Together they
+    /// drive the per-layer cadence ([`layer_due`]).
+    fps: u32,
+    frame_index: u32,
     /// The measured encode time of each layer's last frame, microseconds.
     last_us: [u64; 2],
     /// Encode refusals per layer. A refused frame is dropped and counted, never a
@@ -202,6 +286,8 @@ impl Simulcast {
         Ok(Self {
             encoders: [Box::new(q), Box::new(h)],
             governor,
+            fps,
+            frame_index: 0,
             last_us: [0; 2],
             errors: [0; 2],
             skipped: 0,
@@ -220,36 +306,43 @@ impl Simulcast {
     /// Encode one camera frame into the layers to send this frame.
     ///
     /// `force` is a bit mask of layers a keyframe was asked for (see
-    /// [`Layer::bit`]); a forced layer produces an IDR. Returns the access units
-    /// in `q`-then-`h` order; an empty result means the governor skipped the
-    /// frame entirely (the half-rate stage), not that the send died.
+    /// [`Layer::bit`]); a forced layer produces an IDR and bypasses the layer
+    /// cadence. Each layer is encoded only on its own due frames
+    /// ([`CAMERA_Q_FPS`]/[`CAMERA_H_FPS`], first frame always encoded), so a
+    /// call may return zero, one or two layers. Returns the access units in
+    /// `q`-then-`h` order; an empty result means neither layer was due (or the
+    /// governor skipped the frame), not that the send died.
     pub fn encode(&mut self, frame: &YuvFrame, force: u64) -> Vec<LayerSend> {
-        let allowance = match self.governor.as_mut() {
-            Some(g) => g.begin_frame(),
-            // No governor: encode both layers on every frame, the shape the
-            // healthy stage produces.
-            None => Allowance::FULL,
-        };
+        let index = self.frame_index;
+        self.frame_index = self.frame_index.wrapping_add(1);
+        let q_due = layer_due(index, CAMERA_Q_FPS, self.fps, force & Layer::Q.bit() != 0);
+        let h_due = layer_due(index, CAMERA_H_FPS, self.fps, force & Layer::H.bit() != 0);
+        let allowance = frame_allowance(self.governor.as_mut(), q_due);
         let mut out = Vec::with_capacity(2);
         let mut total_us = 0u64;
+        let mut attempted = false;
 
-        if allowance.low {
+        if governor_skipped(q_due, allowance) {
+            self.skipped += 1;
+        } else if q_due {
+            attempted = true;
             if let Some(send) = self.encode_layer(Layer::Q, frame, force) {
                 total_us += self.last_us[Layer::Q.index()];
                 out.push(send);
             }
-        } else {
-            self.skipped += 1;
         }
-        if allowance.high
-            && let Some(send) = self.encode_layer(Layer::H, frame, force)
-        {
-            total_us += self.last_us[Layer::H.index()];
-            out.push(send);
+        if allowance.high && h_due {
+            attempted = true;
+            if let Some(send) = self.encode_layer(Layer::H, frame, force) {
+                total_us += self.last_us[Layer::H.index()];
+                out.push(send);
+            }
         }
 
         // The cost of the frame just encoded decides the shape of the next one.
-        if let Some(g) = self.governor.as_mut() {
+        // A frame where no layer was due feeds no sample: a cadence skip is
+        // not evidence that encoding became cheap.
+        if attempted && let Some(g) = self.governor.as_mut() {
             g.observe(total_us);
         }
         out
@@ -258,10 +351,16 @@ impl Simulcast {
     fn encode_layer(&mut self, layer: Layer, frame: &YuvFrame, force: u64) -> Option<LayerSend> {
         let i = layer.index();
         let (w, h) = layer.dimensions();
-        let scaled = scaled_to(frame, w, h);
         let force_here = force & layer.bit() != 0;
         let start = Instant::now();
-        let result = self.encoders[i].encode(&scaled, force_here);
+        // A source already at the layer's size goes straight to the encoder;
+        // only a mismatched frame pays `scaled_to`'s pooled copy + resample.
+        let result = if needs_scale(frame.width, frame.height, layer) {
+            let scaled = scaled_to(frame, w, h);
+            self.encoders[i].encode(&scaled, force_here)
+        } else {
+            self.encoders[i].encode(frame, force_here)
+        };
         self.last_us[i] = start.elapsed().as_micros() as u64;
         match result {
             Ok(Some(encoded)) => Some(LayerSend { layer, encoded }),
@@ -276,7 +375,8 @@ impl Simulcast {
     }
 
     /// The governor's stage, for a stats line. An ungoverned send is always
-    /// [`Stage::Full`]: it does encode every frame at both layers.
+    /// [`Stage::Full`]: it never sheds a layer (each layer still follows its
+    /// own cadence).
     pub fn stage(&self) -> Stage {
         self.governor
             .as_ref()
@@ -296,13 +396,14 @@ impl Simulcast {
             .map_or(0.0, EncodeGovernor::budget_ms)
     }
 
-    /// The last frame's encode time for one layer, milliseconds.
+    /// The last encoded frame's encode time for one layer, milliseconds
+    /// (unchanged across a frame where the layer was not due).
     pub fn last_encode_ms(&self, layer: Layer) -> f64 {
         self.last_us[layer.index()] as f64 / 1000.0
     }
 
-    /// Whether the layer was encoded on the last frame (the governor may have
-    /// shed `h`, or skipped a frame at the half-rate stage).
+    /// Encoder refusals across both layers; the governor's shed/skip state is
+    /// separate ([`skipped`](Self::skipped)).
     pub fn errors(&self) -> u64 {
         self.errors.iter().sum()
     }
@@ -481,6 +582,148 @@ mod tests {
             }
         }
         assert_eq!(s.errors(), 0, "the encoder refused frames");
+    }
+
+    #[test]
+    fn a_low_frame_rate_stage_keeps_producing_q_and_can_promote() {
+        // Drive the governor into LowFrameRate: 8 over-budget samples in Full
+        // step down to HighShed, 8 more step down to LowFrameRate (the 30 fps
+        // budget is 33.3 ms; 40 ms is over the 75% high water).
+        let mut g = EncodeGovernor::new(30);
+        for _ in 0..16 {
+            g.observe(40_000);
+        }
+        assert_eq!(
+            g.stage(),
+            Stage::LowFrameRate,
+            "governor did not reach the half-rate stage"
+        );
+        // Source frames with q due on even indexes (15 fps cadence at 30 fps):
+        // the half-rate stage must allow every second q-due frame — never zero.
+        // The old free-running tick advanced on non-due frames too and could
+        // land its allowed slots on the skipped ones, freezing the send.
+        let mut allowed_q = 0;
+        let mut skipped_q = 0;
+        let mut due_q = 0;
+        for index in 0..20u32 {
+            let q_due = layer_due(index, CAMERA_Q_FPS, 30, false);
+            if !q_due {
+                continue;
+            }
+            due_q += 1;
+            let allowance = frame_allowance(Some(&mut g), q_due);
+            if governor_skipped(q_due, allowance) {
+                skipped_q += 1;
+            }
+            if allowance.low {
+                allowed_q += 1;
+                g.observe(1_000);
+            }
+        }
+        assert_eq!(due_q, 10);
+        assert_eq!(
+            allowed_q, 5,
+            "the half-rate stage must encode every other q-due frame, got {allowed_q}"
+        );
+        assert_eq!(
+            skipped_q, 5,
+            "only governor-suppressed q-due frames count as skips (cadence skips do not)"
+        );
+        // With enough cheap observed frames it leaves LowFrameRate (the
+        // under-run threshold is 45 samples).
+        let mut promoted = g.stage() != Stage::LowFrameRate;
+        for index in 20..260u32 {
+            if promoted {
+                break;
+            }
+            let q_due = layer_due(index, CAMERA_Q_FPS, 30, false);
+            if !q_due {
+                continue;
+            }
+            let allowance = frame_allowance(Some(&mut g), q_due);
+            if allowance.low {
+                g.observe(1_000);
+                promoted = g.stage() != Stage::LowFrameRate;
+            }
+        }
+        assert!(
+            promoted,
+            "cheap frames never promoted the governor out of LowFrameRate"
+        );
+    }
+
+    #[test]
+    fn an_exact_size_h_layer_is_not_copied() {
+        // A 640x360 source is already the `h` layer: the encoder reads the
+        // source frame directly (no `scaled_to` clone); `q` still scales, and
+        // any other source size scales to both.
+        assert!(!needs_scale(H_WIDTH, H_HEIGHT, Layer::H));
+        assert!(needs_scale(H_WIDTH, H_HEIGHT, Layer::Q));
+        assert!(needs_scale(800, 448, Layer::H));
+        assert!(needs_scale(Q_WIDTH, Q_HEIGHT, Layer::H));
+        assert!(!needs_scale(Q_WIDTH, Q_HEIGHT, Layer::Q));
+        // The encoder still produces the layer's picture through the no-copy
+        // path: a first frame at exact `h` size encodes and is an IDR.
+        let mut s = Simulcast::ungoverned(30, VideoConfig::default()).expect("simulcast");
+        let out = s.encode(&moving(H_WIDTH, H_HEIGHT, 0), 0);
+        let h = out.iter().find(|l| l.layer == Layer::H).expect("h layer");
+        assert!(h.encoded.keyframe);
+        assert!(!h.encoded.bytes.is_empty());
+    }
+
+    #[test]
+    fn layer_cadence_spreads_frames_evenly_and_first_frame_always_encodes() {
+        // First frame always encodes (both layers).
+        for layer_fps in [CAMERA_Q_FPS, CAMERA_H_FPS] {
+            assert!(layer_due(0, layer_fps, 30, false));
+            assert!(layer_due(0, layer_fps, 30, true));
+        }
+        // 30 -> 15: every second frame, starting at 0.
+        let q: Vec<u32> = (0..10)
+            .filter(|&f| layer_due(f, CAMERA_Q_FPS, 30, false))
+            .collect();
+        assert_eq!(q, vec![0, 2, 4, 6, 8]);
+        // 30 -> 20: two of every three frames, evenly spread.
+        let h: Vec<u32> = (0..9)
+            .filter(|&f| layer_due(f, CAMERA_H_FPS, 30, false))
+            .collect();
+        assert_eq!(h, vec![0, 2, 3, 5, 6, 8]);
+        // A forced keyframe bypasses the cadence on any frame.
+        for f in 0..10 {
+            assert!(layer_due(f, CAMERA_Q_FPS, 30, true), "forced q at {f}");
+            assert!(layer_due(f, CAMERA_H_FPS, 30, true), "forced h at {f}");
+        }
+        // A source slower than the layer encodes every frame.
+        for f in 0..5 {
+            assert!(layer_due(f, CAMERA_H_FPS, 10, false));
+        }
+    }
+
+    #[test]
+    fn encode_honours_the_layer_cadence_and_forced_keyframes_bypass_it() {
+        let mut s = Simulcast::ungoverned(30, VideoConfig::default()).expect("simulcast");
+        let mut q_frames = Vec::new();
+        let mut h_frames = Vec::new();
+        for i in 0..6u32 {
+            let out = s.encode(&moving(H_WIDTH, H_HEIGHT, i), 0);
+            for send in &out {
+                match send.layer {
+                    Layer::Q => q_frames.push(i),
+                    Layer::H => h_frames.push(i),
+                }
+            }
+        }
+        assert_eq!(q_frames, vec![0, 2, 4], "q should encode at 15 fps");
+        assert_eq!(h_frames, vec![0, 2, 3, 5], "h should encode at 20 fps");
+
+        // Frame 1 is due for neither layer by cadence; a forced `h` keyframe
+        // still encodes immediately and reaches only `h`.
+        let mut s = Simulcast::ungoverned(30, VideoConfig::default()).expect("simulcast");
+        let _ = s.encode(&moving(H_WIDTH, H_HEIGHT, 0), 0);
+        let forced = s.encode(&moving(H_WIDTH, H_HEIGHT, 1), Layer::H.bit());
+        assert_eq!(forced.len(), 1, "only the forced layer encodes off-cadence");
+        assert_eq!(forced[0].layer, Layer::H);
+        assert!(forced[0].encoded.keyframe);
     }
 
     #[test]

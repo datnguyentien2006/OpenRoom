@@ -527,6 +527,8 @@ fn slot_json(slot: &SlotView) -> serde_json::Value {
         "skipped": slot.skipped,
         "skipped_gops": slot.skipped_gops,
         "frozen_frames": slot.frozen_frames,
+        "pre_idr_dropped": slot.pre_idr_dropped,
+        "convert_ms_avg": slot.convert_ms_avg,
         // Every queue between the wire and the speaker, plus the counters that
         // say whether one of them is growing. Absent until the first audio
         // packet, rather than a row of zeros that reads like a measured silence.
@@ -1243,6 +1245,8 @@ mod tests {
                 hidden_decode_skipped: 0,
                 decode_ms_avg: 0.0,
                 decode_ms_max: 0.0,
+                pre_idr_dropped: 0,
+                convert_ms_avg: 0.0,
                 errors: 0,
                 backlog: 0,
                 backlog_max: 0,
@@ -1266,6 +1270,8 @@ mod tests {
         assert_eq!(j["per_slot"][0]["label"], "p1");
         assert_eq!(j["per_slot"][0]["skipped_gops"], 1);
         assert_eq!(j["per_slot"][0]["frozen_frames"], 2);
+        assert_eq!(j["per_slot"][0]["pre_idr_dropped"], 0);
+        assert_eq!(j["per_slot"][0]["convert_ms_avg"], 0.0);
         // No audio arrived for this slot, so the audio measurement is absent
         // rather than a zero-filled row that would read as a measured silence.
         assert!(j["per_slot"][0]["audio"].is_null());

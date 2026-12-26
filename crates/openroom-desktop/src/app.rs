@@ -2136,7 +2136,10 @@ fn video_frame_set(app: &App) -> VideoFrameSet {
 ///
 /// The comparison fills the thread-local scratch rather than calling
 /// [`Meeting::tiles`], so it allocates nothing once the cell buffer is warm
-/// and clones no participant names.
+/// and clones no participant names. Test/diagnostic key proxy only: ordinary
+/// presentation is driven by the coalesced media `Event::VideoFrame` nudge,
+/// never by arming the per-vsync `frames()` pump.
+#[cfg(test)]
 fn should_redraw_video(app: &App) -> bool {
     let Some(presented) = &app.video_presented else {
         return false;
@@ -2164,10 +2167,17 @@ fn record_video_presented(app: &mut App) {
     });
 }
 
-/// The pure decision behind [`wants_frame_events`], split out so the probe,
-/// fullscreen and motion terms are unit-testable without a real `Probe`.
-fn wants_frame_events_terms(probe: bool, fullscreen_meeting: bool, redraw_video: bool) -> bool {
-    probe || fullscreen_meeting || redraw_video
+/// The pure decision behind [`wants_frame_events`], split out so the probe and
+/// fullscreen terms are unit-testable without a real `Probe`.
+///
+/// Video motion is deliberately NOT a term: the media loop's coalesced
+/// `Event::VideoFrame` nudge (≤30 Hz) is itself the presentation message, and
+/// each message already causes one redraw. Arming `window::frames()` on motion
+/// re-created a 60 Hz per-vsync pump during any active share (the key's slot
+/// generations change faster than the vsync baseline advances), defeating the
+/// coalescer. `should_redraw_video` remains the test/diagnostic key proxy only.
+fn wants_frame_events_terms(probe: bool, fullscreen_meeting: bool) -> bool {
+    probe || fullscreen_meeting
 }
 
 /// Whether the app asks iced for an event after every presented frame.
@@ -2189,20 +2199,20 @@ fn wants_frame_events_terms(probe: bool, fullscreen_meeting: bool, redraw_video:
 ///   present may not compose on DX12 borderless fullscreen
 ///   (`.opencode/zr-cua-loop/phase2a2-dx12/diag-fullscreen-freeze.md`), so the
 ///   pump re-presents per vsync until it does; gated on `meeting.is_some()`
-///   so the lobby never pumps;
-/// - the visible video moved since the baseline was recorded (a frame landed
-///   between the last baseline advance and this subscription pass, so one
-///   vsync-clocked `Presented` bridges it without waiting for the next tick).
+///   so the lobby never pumps.
 ///
-/// The old always-armed "live meeting has publishers/presenter" term is gone:
-/// it was a 60 Hz redraw pump in every live meeting even when nothing moved.
+/// Ordinary video motion does NOT ask for this pump: the coalesced media
+/// `VideoFrame` nudge (≤30 Hz) presents each new picture, and the 5 Hz grid
+/// ticker carries housekeeping. The old always-armed "live meeting has
+/// publishers/presenter" term and the Sprint-1 motion-bridge term are both
+/// gone; the bridge kept the 60 Hz pump armed whenever slot generations moved
+/// faster than the vsync baseline.
 pub fn wants_frame_events(app: &App) -> bool {
     wants_frame_events_terms(
         app.probe
             .as_ref()
             .is_some_and(|probe| probe.wants_frame_events()),
         app.window_fullscreen && app.meeting.is_some(),
-        should_redraw_video(app),
     )
 }
 
@@ -10903,12 +10913,11 @@ mod tests {
     }
 
     #[test]
-    fn a_moving_picture_asks_for_a_frame_per_vsync_while_a_still_one_does_not() {
-        // The demand-driven half of `wants_frame_events`: the grid clock hands
-        // the renderer each picture, and while the picture moves the app asks
-        // for the per-vsync clock too. Once it is still, the subscription
-        // relaxes. This pins the windowed demand path; the fullscreen pump is
-        // pinned by the neighbouring test.
+    fn a_moving_picture_never_arms_the_per_vsync_pump() {
+        // Sprint 1B: video motion is presented by the coalesced media
+        // `VideoFrame` nudge (≤30 Hz), so even a moved picture leaves
+        // `wants_frame_events` false in a windowed meeting. The key proxy still
+        // sees the change, and a fullscreen meeting keeps its compose pump.
         let mut app = app_for_tests();
         app.screen = Screen::Meeting;
         app.meeting = Some(meeting_for_tests());
@@ -10921,13 +10930,17 @@ mod tests {
         );
         app.meeting.as_mut().expect("meeting").grid.tick();
         assert!(
-            wants_frame_events(&app),
-            "a moving picture asked for no frame events"
+            should_redraw_video(&app),
+            "the key proxy did not see the moved picture"
         );
-        app.video_presented = Some(video_frame_set(&app));
         assert!(
             !wants_frame_events(&app),
-            "the subscription did not relax once the picture was recorded"
+            "motion armed the per-vsync pump and defeated the ≤30 Hz coalescer"
+        );
+        app.window_fullscreen = true;
+        assert!(
+            wants_frame_events(&app),
+            "a fullscreen meeting must keep its compose pump"
         );
     }
 
@@ -11016,8 +11029,8 @@ mod tests {
             "a new screen picture did not read as a change"
         );
         assert!(
-            wants_frame_events(&app),
-            "a moved picture did not arm the bridging frame event"
+            !wants_frame_events(&app),
+            "a moved picture armed the per-vsync pump (the coalesced nudge presents it)"
         );
 
         let _ = update(
@@ -11267,21 +11280,18 @@ mod tests {
 
     #[test]
     fn wants_frame_events_terms_keep_probe_and_fullscreen_pumps() {
-        // The pure term table: an ordinary still windowed meeting asks for no
-        // per-vsync frames; a probe always does; a fullscreen meeting keeps
-        // its compose pump; moved video arms the bridging frame event.
-        assert!(!wants_frame_events_terms(false, false, false));
+        // The pure term table: an ordinary windowed meeting asks for no
+        // per-vsync frames whether still or moving (video is presented by the
+        // coalesced media nudge); a probe always does and a fullscreen meeting
+        // keeps its compose pump. Motion is deliberately NOT a term.
+        assert!(!wants_frame_events_terms(false, false));
         assert!(
-            wants_frame_events_terms(true, false, false),
+            wants_frame_events_terms(true, false),
             "a probe must still receive per-vsync frame events"
         );
         assert!(
-            wants_frame_events_terms(false, true, false),
+            wants_frame_events_terms(false, true),
             "a fullscreen meeting must keep its compose pump"
-        );
-        assert!(
-            wants_frame_events_terms(false, false, true),
-            "moved video must arm the bridging frame event"
         );
     }
 

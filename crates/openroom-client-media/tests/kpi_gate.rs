@@ -29,7 +29,7 @@ use openroom_client_media::encode::{EncodeError, OpenH264Encoder, SCREEN_720P_BP
 use openroom_client_media::frame::YuvFrame;
 use openroom_client_media::hw_codec::{
     AnnexBJoin, AutoH264Encoder, CodecBackend, HwPolicy, i420_to_nv12_into, parse_hw_decode,
-    parse_hw_policy, select_backend,
+    parse_hw_policy, resolve_hw_decode, select_backend,
 };
 use openroom_client_media::policy::{DecodeState, LayerPolicy, Priority};
 use openroom_client_media::pool::FrameBufferPool;
@@ -406,9 +406,20 @@ fn kpi_hw_codec_policy_fallback() {
     assert_eq!(parse_hw_policy(Some("hw")), HwPolicy::HardwareOnly);
     assert_eq!(parse_hw_policy(Some("garbage")), HwPolicy::Auto);
 
-    // parse_hw_decode: opt-in only.
+    // parse_hw_decode: opt-in only (resolve_hw_decode(_, false)).
     assert!(parse_hw_decode(Some("1")));
     assert!(!parse_hw_decode(None));
+
+    // resolve_hw_decode: explicit truthy/falsy win, unset/auto/unknown take
+    // the caller's platform default (a bool here; the runtime default is off).
+    assert!(resolve_hw_decode(None, true));
+    assert!(!resolve_hw_decode(None, false));
+    assert!(!resolve_hw_decode(Some("0"), true));
+    assert!(!resolve_hw_decode(Some("off"), true));
+    assert!(!resolve_hw_decode(Some("sw"), true));
+    assert!(resolve_hw_decode(Some("1"), false));
+    assert!(resolve_hw_decode(Some("auto"), true));
+    assert!(!resolve_hw_decode(Some("auto"), false));
 
     // select_backend matrix: Auto+hw -> MfHardware, Auto+none -> OpenH264,
     // SoftwareOnly+hw -> OpenH264, HardwareOnly+none -> Err(Unavailable).

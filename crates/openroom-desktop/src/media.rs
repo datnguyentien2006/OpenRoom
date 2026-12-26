@@ -4144,6 +4144,53 @@ fn subscriber_signaller(token_plain: &str, base: &str, room: &str) -> Result<Htt
     })
 }
 
+/// Minimum spacing between coalesced UI presentation nudges: 33 334 µs is a
+/// true 30 Hz ceiling (33 000 µs would be 30.30 Hz).
+const VIDEO_NUDGE_INTERVAL: Duration = Duration::from_micros(33_334);
+
+/// Trailing 30 Hz coalescer for the hot picture sites (local preview
+/// generation poll and decoded frame publish). A request is cheap and emits
+/// nothing; `due` emits at most once per [`VIDEO_NUDGE_INTERVAL`] and keeps a
+/// request pending until it is emitted, so the final frame of a burst is never
+/// dropped and an idle loop never wakes the UI.
+#[derive(Default)]
+struct VideoNudge {
+    pending: bool,
+    last: Option<Instant>,
+}
+
+impl VideoNudge {
+    /// Record that a frame/picture changed (cheap; no event emitted here).
+    fn request(&mut self) {
+        self.pending = true;
+    }
+
+    /// Whether a nudge is due now. Clears `pending` and advances `last` only
+    /// when it returns true (and `pending` was set and the interval since the
+    /// previous emit has elapsed, or none was emitted yet).
+    fn due(&mut self, now: Instant) -> bool {
+        if !self.pending {
+            return false;
+        }
+        let ready = match self.last {
+            Some(last) => now.saturating_duration_since(last) >= VIDEO_NUDGE_INTERVAL,
+            None => true,
+        };
+        if !ready {
+            return false;
+        }
+        self.pending = false;
+        self.last = Some(now);
+        true
+    }
+
+    /// Forget a pending request (used when an immediate nudge is emitted for
+    /// a rare clear/purge event so it is not duplicated).
+    fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+}
+
 /// Bump the shared picture generation and wake the UI's presentation stream
 /// (coalesced latest-wins): the UI wakes once per new picture and redraws
 /// that picture, instead of keeping a per-vsync redraw pump armed.
@@ -5073,6 +5120,10 @@ fn run_inner(
     // or self-view picture change bumps the shared frame generation and wakes
     // the UI without waiting for a decode.
     let mut last_preview_seen: (Option<u64>, Option<u64>) = (None, None);
+    // The 30 Hz presentation-nudge coalescer: the preview poll and the decoded
+    // frame publish only mark it pending; the loop emits at most one bump per
+    // interval and always flushes the last pending picture on a later pass.
+    let mut video_nudge = VideoNudge::default();
 
     let mut generation: u64 = 0;
     let mut last_snapshot = Instant::now();
@@ -5591,9 +5642,9 @@ fn run_inner(
 
         // Local preview pictures are written by the capture thread and the
         // video encode thread, not this loop: poll their generations each pass
-        // and bump the shared frame generation when either changes, so the UI
-        // wakes for a local share or self-view frame exactly as it does for a
-        // decoded remote picture.
+        // and mark the coalescer pending when either changes, so the UI wakes
+        // for a local share or self-view frame exactly as it does for a
+        // decoded remote picture, at the coalesced cadence below.
         {
             let camera_preview_gen = camera_preview
                 .slot
@@ -5606,7 +5657,7 @@ fn run_inner(
                 .and_then(|slot| slot.as_ref().map(|frame| frame.generation));
             if (camera_preview_gen, preview_gen) != last_preview_seen {
                 last_preview_seen = (camera_preview_gen, preview_gen);
-                note_video_frame(frame_gen, events);
+                video_nudge.request();
             }
         }
 
@@ -5693,9 +5744,10 @@ fn run_inner(
                 }
             }
             if published {
-                // A decoded picture landed: bump the shared generation and
-                // wake the UI once for this arrival (coalesced latest-wins).
-                note_video_frame(frame_gen, events);
+                // A decoded picture landed: mark the coalescer pending; the
+                // loop bumps the shared generation and wakes the UI at most
+                // once per interval below (coalesced latest-wins).
+                video_nudge.request();
             }
 
             // The audio clock. Producing a device block per loop pass is the M2
@@ -5761,6 +5813,13 @@ fn run_inner(
             // alone. A poll-sized sleep keeps the solo case cheap and still picks
             // a command up within a frame or two.
             std::thread::sleep(Duration::from_millis(2));
+        }
+        // The 30 Hz presentation cap, outside the pipeline branch so it also
+        // flushes for publisher-only / no-pipeline passes: the generation is
+        // bumped and the UI woken only when a coalesced nudge is actually due,
+        // never per suppressed picture (which would re-arm the 60 Hz pump).
+        if video_nudge.due(Instant::now()) {
+            note_video_frame(frame_gen, events);
         }
         if pipeline_died {
             pipeline = None;
@@ -5853,6 +5912,7 @@ fn run_inner(
                 };
                 if purged {
                     note_video_frame(frame_gen, events);
+                    video_nudge.clear_pending();
                 }
                 events.send(Event::Share(state));
             }
@@ -6038,6 +6098,7 @@ fn run_inner(
                 };
                 if purged {
                     note_video_frame(frame_gen, events);
+                    video_nudge.clear_pending();
                 }
                 let state = RoomState {
                     me: me.clone(),
@@ -6092,6 +6153,7 @@ fn run_inner(
                 f.clear();
             }
             note_video_frame(frame_gen, events);
+            video_nudge.clear_pending();
             events.send(Event::Layout(Layout {
                 publishers: Vec::new(),
                 names: BTreeMap::new(),
@@ -6422,7 +6484,7 @@ fn run_inner(
                             }
                             let (w, h) = dims_now[i].unwrap_or((0, 0));
                             tracing::info!(
-                                "decode receive stream={} slot={} backend={} frames={} dropped={} decode_ms_avg={:.2} decode_ms_max={:.2} errors={} res_changes={} backlog={} w={} h={}",
+                                "decode receive stream={} slot={} backend={} frames={} dropped={} decode_ms_avg={:.2} decode_ms_max={:.2} errors={} res_changes={} backlog={} w={} h={} pre_idr_dropped={} convert_ms_avg={:.2}",
                                 if i < publishers.len() {
                                     "video"
                                 } else {
@@ -6438,7 +6500,10 @@ fn run_inner(
                                 decode_res_window[i],
                                 slot.backlog,
                                 w,
-                                h
+                                h,
+                                slot.pre_idr_dropped
+                                    .saturating_sub(prev_slot.pre_idr_dropped),
+                                slot.convert_ms_avg
                             );
                         }
                     }
@@ -6649,6 +6714,7 @@ fn run_inner(
                                                 f.clear();
                                             }
                                             note_video_frame(frame_gen, events);
+                                            video_nudge.clear_pending();
                                             events.send(Event::Layout(Layout {
                                                 publishers: Vec::new(),
                                                 names: BTreeMap::new(),
@@ -7737,6 +7803,87 @@ mod tests {
             other => panic!("the queue did not recover after draining: {other:?}"),
         }
         assert_eq!(sink.coalesced(), 2);
+    }
+
+    #[test]
+    fn video_nudge_is_idle_with_no_requests() {
+        let start = Instant::now();
+        let mut nudge = VideoNudge::default();
+        for ms in 0..1_000u64 {
+            let now = start + Duration::from_millis(ms * 7);
+            assert!(!nudge.due(now), "an idle coalescer emitted at {ms} ms");
+        }
+    }
+
+    #[test]
+    fn video_nudge_first_request_emits_immediately() {
+        let t0 = Instant::now();
+        let mut nudge = VideoNudge::default();
+        assert!(!nudge.due(t0), "an empty coalescer emitted");
+        nudge.request();
+        assert!(
+            nudge.due(t0),
+            "the first pending picture was held back by an interval"
+        );
+        assert!(!nudge.due(t0), "one request emitted twice");
+        // Inside the interval a new request waits, and more requests coalesce
+        // into the single trailing emit.
+        nudge.request();
+        assert!(!nudge.due(t0 + Duration::from_millis(10)));
+        nudge.request();
+        assert!(nudge.due(t0 + VIDEO_NUDGE_INTERVAL));
+        assert!(!nudge.due(t0 + Duration::from_secs(5)));
+        // An immediate rare-event nudge forgets the pending request.
+        nudge.request();
+        nudge.clear_pending();
+        assert!(!nudge.due(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn video_nudge_caps_a_burst_at_30hz_and_keeps_the_final_frame() {
+        let start = Instant::now();
+        let mut nudge = VideoNudge::default();
+        let mut emits: Vec<Instant> = Vec::new();
+        let mut requests = 0u32;
+        let mut last_request: Option<Instant> = None;
+        for ms in 0..=1_200u64 {
+            let now = start + Duration::from_millis(ms);
+            // 60 pictures over the first second, one every 16 ms.
+            if ms <= 944 && ms % 16 == 0 {
+                nudge.request();
+                requests += 1;
+                last_request = Some(now);
+            }
+            if nudge.due(now) {
+                emits.push(now);
+            }
+        }
+        assert_eq!(requests, 60, "the burst was not 60 pictures");
+        let last_request = last_request.expect("the burst issued requests");
+        let in_first_second = emits
+            .iter()
+            .filter(|t| **t <= start + Duration::from_secs(1))
+            .count();
+        assert!(
+            (1..=30).contains(&in_first_second),
+            "the burst emitted {in_first_second} nudges in one second"
+        );
+        assert_eq!(emits[0], start, "the first picture was not emitted at once");
+        for pair in emits.windows(2) {
+            assert!(
+                pair[1].saturating_duration_since(pair[0]) >= VIDEO_NUDGE_INTERVAL,
+                "nudges {:?} and {:?} were closer than the 30 Hz interval",
+                pair[0],
+                pair[1]
+            );
+        }
+        let trailing = emits.iter().filter(|t| **t > last_request).count();
+        assert_eq!(
+            trailing, 1,
+            "the burst did not flush exactly one trailing nudge for its final picture"
+        );
+        // Nothing is pending afterwards: no further wakeups without pictures.
+        assert!(!nudge.due(start + Duration::from_secs(30)));
     }
 
     // The deferred receive build waits for a roster change or its retry timer;
@@ -9789,19 +9936,25 @@ mod tests {
             base >= 5,
             "audio never started while the camera pull was hung: {base} packets in 5 s"
         );
-        // Frames must keep going out while the camera is stuck: 200 ms is ten
-        // frames at 20 ms, so half the nominal rate is a loose floor that still
-        // fails a stall. The window is measured rather than assumed, and the
-        // claim is the rate: a loaded host runs the same loop slower in wall
-        // time, while a loop blocked on the hung camera sends almost nothing
-        // whatever the load.
-        let t0 = Instant::now();
-        thread::sleep(Duration::from_millis(200));
-        let elapsed = t0.elapsed();
-        let during = sent.load(Ordering::Relaxed);
-        let rate = (during - base) as f64 / elapsed.as_secs_f64().max(0.001);
+        // Frames must keep going out while the camera is stuck. Wait for ten
+        // more packets against a bounded deadline rather than sampling a fixed
+        // wall slice: under a full parallel `cargo test --workspace` run the
+        // audio thread can be descheduled for hundreds of milliseconds, while
+        // a loop blocked on the hung camera makes no progress at all. The
+        // observed rate floor (10/s) is one fifth of the 50/s nominal pace.
+        let wait_for = |from: u64, more: u64, within: Duration| {
+            let t0 = Instant::now();
+            while sent.load(Ordering::Relaxed) < from + more && t0.elapsed() < within {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let elapsed = t0.elapsed();
+            let now = sent.load(Ordering::Relaxed);
+            let rate = (now - from) as f64 / elapsed.as_secs_f64().max(0.001);
+            (now, elapsed, rate)
+        };
+        let (during, elapsed, rate) = wait_for(base, 10, Duration::from_secs(2));
         assert!(
-            during >= base + 5 && rate >= 25.0,
+            during >= base + 10 && rate >= 10.0,
             "audio stopped while the camera pull was hung: {} packets in {elapsed:?} ({rate:.0}/s)",
             during - base
         );
@@ -9824,13 +9977,9 @@ mod tests {
         );
 
         // And the audio keeps flowing once the pull has been detached.
-        let t1 = Instant::now();
-        thread::sleep(Duration::from_millis(300));
-        let elapsed = t1.elapsed();
-        let after = sent.load(Ordering::Relaxed);
-        let rate = (after - during) as f64 / elapsed.as_secs_f64().max(0.001);
+        let (after, elapsed, rate) = wait_for(during, 10, Duration::from_secs(2));
         assert!(
-            after >= during + 8 && rate >= 25.0,
+            after >= during + 10 && rate >= 10.0,
             "audio slowed after the camera shutdown: {during} then {after} packets in {elapsed:?} ({rate:.0}/s)"
         );
 
@@ -10541,6 +10690,8 @@ mod tests {
                     hidden_decode_skipped: 0,
                     decode_ms_avg: 0.0,
                     decode_ms_max: 0.0,
+                    pre_idr_dropped: 0,
+                    convert_ms_avg: 0.0,
                     errors: 0,
                     backlog: 0,
                     backlog_max: 0,

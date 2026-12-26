@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use crate::audio::{AudioDecoder, OPUS_RATE, OpusPure, Pcm};
 use crate::decode::VideoDecoder;
 use crate::frame::YuvFrame;
-use crate::hw_codec::AutoH264Decoder;
+use crate::hw_codec::{AnnexBScan, AutoH264Decoder, scan_annexb};
 use crate::jitter::{JitterBuffer, JitterConfig, JitterStats, RATE};
 use crate::mixer::{MixError, MixStats, Mixer};
 use crate::pacing::{AudioPacer, PaceConfig, PaceStats};
@@ -107,6 +107,13 @@ const MAX_VIDEO_UNITS_PER_STEP: u32 = 60;
 /// the pipeline must not ask a publisher faster than the session would, or a
 /// decoder that stays behind turns every dropped (queue-overflow) unit into a PLI.
 const RESYNC_INTERVAL: Duration = Duration::from_millis(300);
+
+/// The shortest gap between two keyframe requests the pre-IDR gate makes for
+/// one slot. A slot still awaiting its first decodable IDR drops every non-IDR
+/// unit before the decoder; the gate asks the publisher for a keyframe, but no
+/// faster than this — a 30 fps P-frame stream must not turn into 30 PLIs a
+/// second.
+const PRE_IDR_PLI_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How long one [`Pipeline::step`] may spend decoding video before it stops and
 /// queues the rest of the batch. The media thread is also the audio mixer and
@@ -262,6 +269,64 @@ fn backlog_flush_arms_resync(priority: Priority) -> bool {
     priority != Priority::Hidden
 }
 
+/// Whether the pre-IDR gate may arm a keyframe request for a slot now.
+///
+/// A Hidden slot never PLIs from the gate (the unhide transition in
+/// [`Pipeline::set_priority`] arms its resync instead), and a visible slot is
+/// throttled to one request per [`PRE_IDR_PLI_INTERVAL`]. Pure, so the throttle
+/// and the Hidden rule are unit tests with no session.
+fn pre_idr_should_arm_pli(priority: Priority, last: Option<Instant>, now: Instant) -> bool {
+    priority != Priority::Hidden
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= PRE_IDR_PLI_INTERVAL)
+}
+
+/// The pre-IDR gate's decision for one scanned access unit: `true` when the
+/// unit may reach the decoder (the slot is already past its first IDR, or this
+/// unit carries one), `false` when it must be dropped before the decoder.
+fn pre_idr_allows(awaiting_idr: bool, scan: &AnnexBScan) -> bool {
+    !awaiting_idr || scan.has_idr
+}
+
+/// The pre-IDR gate's state transition after one decoder call:
+/// `(clear_awaiting_idr, arm_resync)`.
+///
+/// An IDR the decoder accepted (`Ok`, picture or not) anchors the reference
+/// chain: a hardware MFT commonly emits its picture on a later input, so the
+/// gate clears and no keyframe is asked. A refused IDR (`Err`) keeps the gate
+/// armed AND asks for a keyframe — otherwise a corrupt/parameter-less IDR on a
+/// static share would leave the slot waiting forever with no PLI. A picture
+/// never asks for a keyframe; a picture-less non-IDR asks (lost reference).
+fn gate_transition(has_idr: bool, decoded_ok: bool, picture: bool) -> (bool, bool) {
+    let clear_awaiting_idr = decoded_ok && has_idr;
+    let arm_resync = !picture && !(has_idr && decoded_ok);
+    (clear_awaiting_idr, arm_resync)
+}
+
+/// Build the buffer handed to the decoder for one access unit: an IDR that
+/// lacks its own SPS or PPS gets both cached parameter sets prepended into
+/// `scratch` (cleared and reused); every other unit — and an IDR when the cache
+/// is incomplete — is borrowed unchanged, so the P-frame path never copies.
+fn idr_decode_buffer<'a>(
+    au: &'a [u8],
+    scan: &AnnexBScan,
+    cached_sps: Option<&[u8]>,
+    cached_pps: Option<&[u8]>,
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if scan.has_idr
+        && (!scan.has_sps || !scan.has_pps)
+        && let (Some(sps), Some(pps)) = (cached_sps, cached_pps)
+    {
+        scratch.clear();
+        scratch.reserve(sps.len() + pps.len() + au.len());
+        scratch.extend_from_slice(sps);
+        scratch.extend_from_slice(pps);
+        scratch.extend_from_slice(au);
+        return &scratch[..];
+    }
+    au
+}
+
 /// A packet waiting for an earlier one. Encoded, with its own arrival instant so
 /// the jitter and drift estimates still measure the wire rather than the hold.
 struct Pending {
@@ -390,6 +455,15 @@ struct Counter {
     decode_ms_max: f64,
     errors: u64,
     backlog_max: usize,
+    /// Video units dropped before the decoder by the pre-IDR gate: the slot
+    /// had not decoded a picture since it (re)started and the unit was not an
+    /// IDR. Kept apart from `errors`: these never reached a decoder.
+    pre_idr_dropped: u64,
+    /// CPU conversion/repack work on this slot's decode path: total ms over
+    /// `convert_calls` pictures that reported a conversion (MF hardware decode
+    /// only; OpenH264 reports none, so both stay 0).
+    convert_ms_total: f64,
+    convert_calls: u64,
 }
 
 /// What one pump produced. `frames` are the pictures decoded this step; the UI
@@ -465,6 +539,12 @@ pub struct SlotView {
     /// and the MF friendly name when one is in force.
     pub decode_ms_avg: f32,
     pub decode_ms_max: f32,
+    /// Units dropped before the decoder by the pre-IDR gate (cumulative).
+    pub pre_idr_dropped: u64,
+    /// Cumulative average ms of the CPU conversion/repack work on this slot's
+    /// decode path: 0.0 for the OpenH264 path, the measured NV12→I420 repack
+    /// for the MF hardware path.
+    pub convert_ms_avg: f32,
     pub errors: u64,
     pub backlog: usize,
     pub backlog_max: usize,
@@ -545,6 +625,22 @@ pub struct Pipeline {
     resync_wanted: Vec<bool>,
     /// When each slot may next be asked for a keyframe (see [`RESYNC_INTERVAL`]).
     resync_due: Vec<Option<Instant>>,
+    /// Per-slot pre-IDR gate: true until the slot's decoder has produced its
+    /// first picture since the slot (re)started. Non-IDR units arriving while
+    /// true are dropped before the decoder (counted as `pre_idr_dropped`), so a
+    /// decoder with no reference chain is never fed deltas it cannot use.
+    awaiting_idr: Vec<bool>,
+    /// Per-slot cache of the most recent SPS and PPS NALs (start code
+    /// included), refreshed from any AU that carries them. Used to prepend
+    /// missing parameter sets to an IDR so a mid-stream joiner can decode it.
+    sps: Vec<Option<Vec<u8>>>,
+    pps: Vec<Option<Vec<u8>>>,
+    /// When the pre-IDR gate last armed a keyframe request for each slot (the
+    /// [`PRE_IDR_PLI_INTERVAL`] throttle).
+    pre_idr_pli_at: Vec<Option<Instant>>,
+    /// Reusable buffer for the SPS+PPS+IDR prepend; used only on an IDR that
+    /// lacks its own parameter sets, never on the P-frame path.
+    pre_idr_scratch: Vec<u8>,
     connected: bool,
 }
 
@@ -592,6 +688,11 @@ impl Pipeline {
             video_backlog: (0..n).map(|_| VecDeque::new()).collect(),
             resync_wanted: vec![false; n],
             resync_due: vec![None; n],
+            awaiting_idr: vec![true; n],
+            sps: vec![None; n],
+            pps: vec![None; n],
+            pre_idr_pli_at: vec![None; n],
+            pre_idr_scratch: Vec::new(),
             connected: false,
         })
     }
@@ -791,6 +892,14 @@ impl Pipeline {
         // decoded, so a throttled step does not forget the need.
         for slot in due_resyncs(&self.resync_wanted, &mut self.resync_due, Instant::now()) {
             let _ = self.subscriber.request_keyframe(slot);
+            if self.awaiting_idr[slot] {
+                // The pre-IDR gate owns the PLI cadence for a slot still
+                // awaiting its first decodable IDR (500 ms, see
+                // PRE_IDR_PLI_INTERVAL); the sweep's 300 ms repeat would ask
+                // faster than that gate allows. The gate re-arms on the next
+                // pre-IDR drop once its interval has passed.
+                self.resync_wanted[slot] = false;
+            }
         }
         // Keyframe requests the session made on its own (a gap on the wire) are
         // real and belong in the report; the session owns the counter, so sync.
@@ -965,6 +1074,12 @@ impl Pipeline {
                         0.0
                     },
                     decode_ms_max: counter.decode_ms_max as f32,
+                    pre_idr_dropped: counter.pre_idr_dropped,
+                    convert_ms_avg: if counter.convert_calls > 0 {
+                        (counter.convert_ms_total / counter.convert_calls as f64) as f32
+                    } else {
+                        0.0
+                    },
                     errors: counter.errors,
                     backlog: self.video_backlog[i].len(),
                     backlog_max: counter.backlog_max,
@@ -1131,6 +1246,35 @@ impl Pipeline {
     }
 
     fn decode_video(&mut self, slot: usize, m: &Media, frames: &mut Vec<(usize, Arc<YuvFrame>)>) {
+        // Pillar A: pre-IDR gate. Scan the Annex-B unit (only SPS/PPS NALs are
+        // ever cloned; a P-frame's slices are only inspected) and refresh the
+        // slot's parameter-set cache before deciding anything.
+        let mut scan = scan_annexb(&m.data);
+        if let Some(sps) = scan.sps.take() {
+            self.sps[slot] = Some(sps);
+        }
+        if let Some(pps) = scan.pps.take() {
+            self.pps[slot] = Some(pps);
+        }
+        if !pre_idr_allows(self.awaiting_idr[slot], &scan) {
+            // A slot that has not decoded a picture since it (re)started drops
+            // every non-IDR unit before the decoder: a decoder with no
+            // reference chain would only turn it into an error. Counted apart
+            // from the decode report (`pre_idr_dropped` only) — record_video is
+            // deliberately NOT called, so neither `units` nor `errors` moves
+            // for a unit the decoder never saw. Ask for a keyframe through the
+            // existing resync sweep, throttled to PRE_IDR_PLI_INTERVAL and
+            // never for a Hidden slot (the unhide transition arms its resync).
+            self.counters[slot].pre_idr_dropped += 1;
+            self.report.pre_idr_dropped += 1;
+            let now = Instant::now();
+            if pre_idr_should_arm_pli(self.priorities[slot], self.pre_idr_pli_at[slot], now) {
+                self.pre_idr_pli_at[slot] = Some(now);
+                self.resync_wanted[slot] = true;
+                self.resync_due[slot] = None;
+            }
+            return;
+        }
         if self.video[slot].is_none() {
             match AutoH264Decoder::new() {
                 Ok(dec) => self.video[slot] = Some(dec),
@@ -1146,19 +1290,52 @@ impl Pipeline {
                 }
             }
         }
+        // On an IDR missing its own parameter sets, prepend the cached SPS+PPS
+        // into the reusable scratch buffer; every other unit is borrowed
+        // straight from `m.data`.
+        let decode_buf = idr_decode_buffer(
+            &m.data,
+            &scan,
+            self.sps[slot].as_deref(),
+            self.pps[slot].as_deref(),
+            &mut self.pre_idr_scratch,
+        );
         let decoder = self.video[slot].as_mut().expect("just built");
         let path = decoder.path();
+        let backend_before = decoder.resolved_backend();
         let started = Instant::now();
-        let decoded = decoder.decode(&m.data);
+        let decoded = decoder.decode(decode_buf);
         let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let backend_after = decoder.resolved_backend();
+        let convert_us = decoder.take_convert_us();
+        // Pillar B: a runtime hardware fallback inside the wrapper changed the
+        // resolved backend. The fresh software decoder has no reference chain,
+        // so re-arm the pre-IDR gate, drop the cached parameter sets (the new
+        // decoder needs fresh ones) and ask for a keyframe immediately when the
+        // slot is visible.
+        let fell_back = backend_before != backend_after;
         // FnF-6: per-slot decode telemetry (SlotView). Recorded for every
         // attempt, picture or not; a refused unit also lands in errors so
         // the per-slot line can attribute DecodeReport errors honestly.
         self.counters[slot].decode_calls += 1;
         self.counters[slot].decode_ms_total += decode_ms;
         self.counters[slot].decode_ms_max = self.counters[slot].decode_ms_max.max(decode_ms);
+        if let Some(us) = convert_us {
+            self.counters[slot].convert_calls += 1;
+            self.counters[slot].convert_ms_total += f64::from(us) / 1000.0;
+        }
         if decoded.is_err() {
             self.counters[slot].errors += 1;
+        }
+        let picture = matches!(&decoded, Ok(Some(_)));
+        let (clear_gate, arm_resync) = gate_transition(scan.has_idr, decoded.is_ok(), picture);
+        // An IDR the decoder accepted anchors the reference chain even when a
+        // hardware MFT has not emitted its picture yet (its output commonly
+        // lands on a later input); P-frames after it are valid and drain it.
+        // Only an Err (refused IDR) keeps the gate armed — and that case arms
+        // the resync below so a bad IDR is retried instead of stalling.
+        if clear_gate {
+            self.awaiting_idr[slot] = false;
         }
         if let Some(frame) = self.report.record_video(path, decoded) {
             frames.push((slot, Arc::new(frame)));
@@ -1181,12 +1358,26 @@ impl Pipeline {
                 self.resync_wanted[slot] = false;
                 self.resync_due[slot] = None;
             }
-        } else if !m.data.is_empty() {
-            // A unit that decoded to no picture means this decoder lost its
-            // reference. Ask for a keyframe, but through the same resync
-            // throttle a flushed backlog uses (`step` makes the request): a
-            // decoder that stays behind must not turn every step into a PLI.
+        } else if !m.data.is_empty() && arm_resync {
+            // A unit that decoded to no picture (and was not an accepted IDR,
+            // whose picture may simply be delayed by a hardware decoder) means
+            // this decoder lost its reference or refused the unit. Ask for a
+            // keyframe through the same resync throttle a flushed backlog uses
+            // (`step` makes the request).
             self.resync_wanted[slot] = true;
+        }
+        if fell_back {
+            // A backend fallback overrides the keyframe clear above: the new
+            // decoder has never seen a picture, so it waits for an IDR and the
+            // publisher is asked at once.
+            self.awaiting_idr[slot] = true;
+            self.sps[slot] = None;
+            self.pps[slot] = None;
+            self.pre_idr_pli_at[slot] = None;
+            if self.priorities[slot] != Priority::Hidden {
+                self.resync_wanted[slot] = true;
+                self.resync_due[slot] = None;
+            }
         }
     }
 
@@ -1614,6 +1805,268 @@ mod tests {
             due_resyncs(&[false, false], &mut due, now + 2 * RESYNC_INTERVAL).is_empty(),
             "a cleared slot was asked for a keyframe"
         );
+    }
+
+    /// A test harness around the pre-IDR gate's pure helpers and a real
+    /// OpenH264 decoder, mirroring `Pipeline::decode_video`'s scan → cache →
+    /// gate → prepend → decode sequence without needing a live str0m session.
+    struct GateHarness {
+        decoder: crate::decode::OpenH264,
+        awaiting_idr: bool,
+        sps: Option<Vec<u8>>,
+        pps: Option<Vec<u8>>,
+        scratch: Vec<u8>,
+        pre_idr_dropped: u64,
+        errors: u64,
+        pictures: u64,
+        resyncs: u64,
+    }
+
+    impl GateHarness {
+        fn new() -> Self {
+            Self {
+                decoder: crate::decode::OpenH264::new().expect("decoder"),
+                awaiting_idr: true,
+                sps: None,
+                pps: None,
+                scratch: Vec::new(),
+                pre_idr_dropped: 0,
+                errors: 0,
+                pictures: 0,
+                resyncs: 0,
+            }
+        }
+
+        fn feed(&mut self, au: &[u8]) {
+            let mut scan = scan_annexb(au);
+            if let Some(sps) = scan.sps.take() {
+                self.sps = Some(sps);
+            }
+            if let Some(pps) = scan.pps.take() {
+                self.pps = Some(pps);
+            }
+            if !pre_idr_allows(self.awaiting_idr, &scan) {
+                self.pre_idr_dropped += 1;
+                return;
+            }
+            let buf = idr_decode_buffer(
+                au,
+                &scan,
+                self.sps.as_deref(),
+                self.pps.as_deref(),
+                &mut self.scratch,
+            );
+            let decoded = self.decoder.decode(buf);
+            let decoded_ok = decoded.is_ok();
+            let picture = matches!(&decoded, Ok(Some(_)));
+            let (clear_gate, arm_resync) = gate_transition(scan.has_idr, decoded_ok, picture);
+            if clear_gate {
+                self.awaiting_idr = false;
+            }
+            if picture {
+                self.pictures += 1;
+            }
+            if decoded.is_err() {
+                self.errors += 1;
+            }
+            if !picture && !au.is_empty() && arm_resync {
+                self.resyncs += 1;
+            }
+        }
+    }
+
+    /// Encode one IDR followed by P frames with the product's own encoder:
+    /// (the IDR access unit, up to ten P-frame access units).
+    fn encode_gate_clip() -> (Vec<u8>, Vec<Vec<u8>>) {
+        use crate::encode::{OpenH264Encoder, VideoEncoder};
+        let mut enc = OpenH264Encoder::new(64, 36, 30, 400_000).expect("encoder");
+        let mut idr: Option<Vec<u8>> = None;
+        let mut p_frames: Vec<Vec<u8>> = Vec::new();
+        for i in 0..60u32 {
+            let mut frame = YuvFrame::black(64, 36);
+            for (p, b) in frame.y.iter_mut().enumerate() {
+                *b = (16 + ((p as u32 + i * 3) % 200)) as u8;
+            }
+            let Some(au) = enc.encode(&frame, i == 0).expect("encode") else {
+                continue;
+            };
+            if au.keyframe && idr.is_none() {
+                idr = Some(au.bytes);
+            } else if idr.is_some() && !au.keyframe {
+                p_frames.push(au.bytes);
+                if p_frames.len() == 10 {
+                    break;
+                }
+            }
+        }
+        (idr.expect("an IDR access unit"), p_frames)
+    }
+
+    /// Strip the leading SPS/PPS NALs from an Annex-B access unit, returning
+    /// the slice from the first non-parameter-set NAL onward.
+    fn strip_parameter_sets(au: &[u8]) -> &[u8] {
+        let mut i = 0usize;
+        while i + 2 < au.len() {
+            let code_len = if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+                3
+            } else if i + 3 < au.len()
+                && au[i] == 0
+                && au[i + 1] == 0
+                && au[i + 2] == 0
+                && au[i + 3] == 1
+            {
+                4
+            } else {
+                i += 1;
+                continue;
+            };
+            let header = i + code_len;
+            if header >= au.len() {
+                break;
+            }
+            let nal_type = au[header] & 0x1f;
+            if nal_type != 7 && nal_type != 8 {
+                return &au[i..];
+            }
+            i = header + 1;
+        }
+        au
+    }
+
+    #[test]
+    fn pre_idr_p_frames_are_dropped_without_errors_until_an_idr_arrives() {
+        let (idr, p_frames) = encode_gate_clip();
+        assert!(p_frames.len() >= 3, "clip produced too few P frames");
+        let mut h = GateHarness::new();
+        for p in &p_frames {
+            h.feed(p);
+        }
+        assert_eq!(h.pre_idr_dropped, p_frames.len() as u64);
+        assert_eq!(h.errors, 0, "a pre-IDR drop reached the decoder");
+        assert_eq!(h.pictures, 0);
+        assert!(h.awaiting_idr, "P frames cleared the pre-IDR gate");
+
+        // The IDR opens the gate and decodes a picture.
+        h.feed(&idr);
+        assert_eq!(h.pictures, 1, "the IDR did not decode");
+        assert_eq!(h.errors, 0);
+        assert!(!h.awaiting_idr, "a decoded IDR did not clear the gate");
+
+        // P frames after the IDR decode cleanly: no errors, no more drops.
+        for p in &p_frames {
+            h.feed(p);
+        }
+        assert_eq!(h.errors, 0, "a P frame after the IDR failed to decode");
+        assert_eq!(h.pre_idr_dropped, p_frames.len() as u64);
+        assert!(
+            h.pictures > 1,
+            "P frames after the IDR produced no pictures"
+        );
+    }
+
+    #[test]
+    fn pre_idr_pli_is_throttled_and_hidden_slots_never_pli() {
+        let t0 = Instant::now();
+        // Visible/Focused: the first drop arms, then throttled for 500 ms.
+        for priority in [Priority::Visible, Priority::Focused] {
+            assert!(pre_idr_should_arm_pli(priority, None, t0));
+            assert!(
+                !pre_idr_should_arm_pli(priority, Some(t0), t0 + Duration::from_millis(499)),
+                "pre-IDR PLI armed inside the 500 ms window"
+            );
+            assert!(pre_idr_should_arm_pli(
+                priority,
+                Some(t0),
+                t0 + PRE_IDR_PLI_INTERVAL
+            ));
+        }
+        // Hidden slots never PLI from the gate, however long it has been.
+        assert!(!pre_idr_should_arm_pli(Priority::Hidden, None, t0));
+        assert!(!pre_idr_should_arm_pli(
+            Priority::Hidden,
+            Some(t0),
+            t0 + Duration::from_secs(60)
+        ));
+        // The gate's decision: only an IDR opens a fresh slot.
+        let scan_p = scan_annexb(&[0, 0, 0, 1, 0x41, 0x9a]);
+        let scan_idr = scan_annexb(&[0, 0, 0, 1, 0x65, 0x88]);
+        assert!(!pre_idr_allows(true, &scan_p));
+        assert!(pre_idr_allows(true, &scan_idr));
+        assert!(pre_idr_allows(false, &scan_p));
+        assert!(pre_idr_allows(false, &scan_idr));
+    }
+
+    #[test]
+    fn an_idr_without_parameter_sets_gets_cached_sps_pps_prepended() {
+        let (idr, _p_frames) = encode_gate_clip();
+        let scan = scan_annexb(&idr);
+        assert!(scan.has_idr, "encoder IDR AU carries no IDR NAL");
+        let (sps, pps) = match (scan.sps.clone(), scan.pps.clone()) {
+            (Some(sps), Some(pps)) => (sps, pps),
+            _ => panic!("encoder IDR AU carries no inline SPS/PPS to split"),
+        };
+        let bare_idr = strip_parameter_sets(&idr);
+        let bare_scan = scan_annexb(bare_idr);
+        assert!(
+            bare_scan.has_idr && !bare_scan.has_sps && !bare_scan.has_pps,
+            "stripping the leading parameter sets left a bare IDR"
+        );
+
+        let mut h = GateHarness::new();
+        // A parameter-set-only AU refreshes the cache; the gate still drops it
+        // (it carries no IDR), then the bare IDR gets the cache prepended.
+        let mut params_only = Vec::new();
+        params_only.extend_from_slice(&sps);
+        params_only.extend_from_slice(&pps);
+        h.feed(&params_only);
+        assert_eq!(h.sps.as_deref(), Some(&sps[..]));
+        assert_eq!(h.pps.as_deref(), Some(&pps[..]));
+        assert_eq!(
+            h.pre_idr_dropped, 1,
+            "a parameter-set-only AU is not an IDR"
+        );
+
+        h.feed(bare_idr);
+        assert_eq!(h.errors, 0, "the bare IDR failed even with cached SPS/PPS");
+        assert_eq!(h.pictures, 1, "the bare IDR did not decode");
+        assert!(!h.awaiting_idr);
+    }
+
+    #[test]
+    fn the_gate_rearms_on_a_refused_idr_and_clears_on_an_accepted_one() {
+        // Accepted IDR with a picture, or accepted IDR whose picture a hardware
+        // decoder delays (Ok(None)): the gate clears and no keyframe is asked.
+        assert_eq!(gate_transition(true, true, true), (true, false));
+        assert_eq!(gate_transition(true, true, false), (true, false));
+        // Refused IDR (Err): the gate stays armed AND asks for a keyframe — a
+        // corrupt IDR on a static share must not wait forever with no PLI.
+        assert_eq!(gate_transition(true, false, false), (false, true));
+        // A picture-less non-IDR (lost reference) asks; a picture never does.
+        assert_eq!(gate_transition(false, true, false), (false, true));
+        assert_eq!(gate_transition(false, false, false), (false, true));
+        assert_eq!(gate_transition(false, true, true), (false, false));
+        assert_eq!(gate_transition(true, false, true), (false, false));
+    }
+
+    #[test]
+    fn a_refused_idr_keeps_the_gate_armed_and_arms_a_keyframe_request() {
+        let (idr, _p_frames) = encode_gate_clip();
+        let bare_idr = strip_parameter_sets(&idr);
+        let mut h = GateHarness::new();
+        // A bare IDR with no SPS/PPS cached yet is refused by the decoder.
+        h.feed(bare_idr);
+        assert!(h.errors >= 1, "a parameter-less IDR unexpectedly decoded");
+        assert_eq!(h.pictures, 0);
+        assert!(h.awaiting_idr, "a refused IDR cleared the pre-IDR gate");
+        assert!(
+            h.resyncs >= 1,
+            "a refused IDR did not arm a keyframe request"
+        );
+        // The full IDR (SPS+PPS+IDR) still opens the gate cleanly.
+        h.feed(&idr);
+        assert_eq!(h.pictures, 1, "the full IDR did not decode");
+        assert!(!h.awaiting_idr);
+        assert_eq!(h.errors, 1, "the earlier refusal was miscounted");
     }
 
     #[test]

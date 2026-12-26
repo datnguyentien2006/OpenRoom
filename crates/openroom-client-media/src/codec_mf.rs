@@ -48,7 +48,7 @@
 //! such a call is remembered (`force_next`) for the next fed frame, and
 //! in the async pump an unfed frame at the 100 ms deadline is dropped and
 //! `Ok(None)` returned — the encoder-skip semantics the trait documents.
-//! The decoder is the opposite: `decode_nv12` queues every access unit in
+//! The decoder is the opposite: `decode_i420` queues every access unit in
 //! an internal input queue and only consumes a sample when the MFT accepts
 //! it, so backpressure never drops an access unit; already-decoded pictures
 //! drain first on later calls. At most one frame of internal delay is ever
@@ -2387,17 +2387,21 @@ fn display_aperture_dims(
 }
 
 /// Convert one decoder output sample (rows padded to `stride`, possibly
-/// bottom-up) into a row-tight `Nv12Frame` cropped to the display aperture
-/// (coded width/height with a zero offset when no sane aperture is known,
-/// which reproduces the uncropped copy exactly).
+/// bottom-up) straight into a pooled row-tight I420 `YuvFrame` cropped to the
+/// display aperture (coded width/height with a zero offset when no sane
+/// aperture is known, which reproduces the uncropped copy exactly), and
+/// return the frame with the conversion time in microseconds.
 ///
-/// windows-0.62.2's `IMFAttributes` has no `GetI64`, so `MF_MT_DEFAULT_STRIDE`
-/// is read through `GetUINT64` and bit-cast; when the attribute is absent or
-/// unreadable the stride is recovered from the sample length itself (exact
-/// multiples of the plane-row count), falling back to the width. All layout
-/// arithmetic is checked before any indexing.
+/// The NV12 chroma pairs are de-interleaved directly into the frame's U/V
+/// planes: no intermediate joined buffer and no fresh per-plane `Vec`s (the
+/// planes come from the pool). windows-0.62.2's `IMFAttributes` has no
+/// `GetI64`, so `MF_MT_DEFAULT_STRIDE` is read through `GetUINT64` and
+/// bit-cast; when the attribute is absent or unreadable the stride is
+/// recovered from the sample length itself (exact multiples of the plane-row
+/// count), falling back to the width. All layout arithmetic is checked before
+/// any indexing.
 #[allow(clippy::too_many_arguments)]
-fn bytes_to_nv12(
+fn bytes_to_i420(
     bytes: &[u8],
     width: u32,
     height: u32,
@@ -2407,7 +2411,7 @@ fn bytes_to_nv12(
     display_height: u32,
     display_offset_x: u32,
     display_offset_y: u32,
-) -> Result<Nv12Frame, DecodeError> {
+) -> Result<(YuvFrame, u32), DecodeError> {
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(DecodeError::Shape(format!(
             "{width}x{height} is not an even, non-empty picture"
@@ -2463,7 +2467,9 @@ fn bytes_to_nv12(
     } else {
         (w, h, 0, 0)
     };
-    let mut y = vec![0u8; dw * dh];
+
+    let started = Instant::now();
+    let mut frame = YuvFrame::pooled(dw as u32, dh as u32);
     for row in 0..dh {
         let coded_row = oy + row;
         let src_row = if bottom_up {
@@ -2472,12 +2478,12 @@ fn bytes_to_nv12(
             coded_row
         };
         let start = src_row * eff_stride + ox;
-        y[row * dw..(row + 1) * dw].copy_from_slice(&bytes[start..start + dw]);
+        frame.y[row * dw..(row + 1) * dw].copy_from_slice(&bytes[start..start + dw]);
     }
     let ch = h / 2;
     let dch = dh / 2;
+    let cw = dw / 2;
     let och = oy / 2;
-    let mut uv = vec![0u8; dw * dch];
     for row in 0..dch {
         let coded_row = och + row;
         let src_row = if bottom_up {
@@ -2486,15 +2492,16 @@ fn bytes_to_nv12(
             coded_row
         };
         let start = eff_stride * h + src_row * eff_stride + ox;
-        uv[row * dw..(row + 1) * dw].copy_from_slice(&bytes[start..start + dw]);
+        let uv = &bytes[start..start + dw];
+        let u_row = &mut frame.u[row * cw..(row + 1) * cw];
+        let v_row = &mut frame.v[row * cw..(row + 1) * cw];
+        for pair in 0..cw {
+            u_row[pair] = uv[pair * 2];
+            v_row[pair] = uv[pair * 2 + 1];
+        }
     }
-    let frame = Nv12Frame::from_planes(dw as u32, dh as u32, y, uv);
-    if !frame.is_valid() {
-        return Err(DecodeError::Shape(format!(
-            "decoder produced a malformed {dw}x{dh} NV12 picture"
-        )));
-    }
-    Ok(frame)
+    let convert_us = started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+    Ok((frame, convert_us))
 }
 
 /// A hardware H.264 decoder: an MF transform fed Annex-B H.264, producing NV12.
@@ -2524,7 +2531,7 @@ pub struct MfH264Decoder {
     selected_name: Option<String>,
     sample_counter: i64,
     fed_total: u64,
-    pending: VecDeque<Nv12Frame>,
+    pending: VecDeque<(YuvFrame, u32)>,
     input_queue: VecDeque<IMFSample>,
     /// Decoder twin of the encoder flag (see MfH264Encoder).
     stream_change_exhausted: bool,
@@ -2535,7 +2542,7 @@ pub struct MfH264Decoder {
     /// propagates as before. Reset at every drain/pump start. A bool
     /// suffices here (unlike the encoder, which retains the raw error for
     /// strikes): the decoder has no strike counter, its escalation is the
-    /// bounded input queue in decode_nv12.
+    /// bounded input queue in decode_i420.
     drain_unexpected: bool,
     _session: Arc<SessionInner>,
     _com: ComApartment,
@@ -2758,7 +2765,7 @@ impl MfH264Decoder {
     /// classify it by code -- dec_unavailable would otherwise lose the
     /// code in a String. Signature stays DecodeError deliberately, unlike
     /// the encoder: this fn also returns non-COM DecodeErrors (refresh_
-    /// output steps, bytes_to_nv12 Shape), so a raw windows::core::Error
+    /// output steps, bytes_to_i420 Shape), so a raw windows::core::Error
     /// refactor would need a new internal error enum; the flag mirrors
     /// stream_change_exhausted instead.
     fn drain_one(&mut self) -> Result<bool, DecodeError> {
@@ -2775,7 +2782,7 @@ impl MfH264Decoder {
                     if self.out_width == 0 {
                         self.refresh_output()?;
                     }
-                    let frame = bytes_to_nv12(
+                    let frame = bytes_to_i420(
                         &bytes,
                         self.out_width,
                         self.out_height,
@@ -2863,7 +2870,7 @@ impl MfH264Decoder {
     // pump passes false and keeps propagating, like the encoder's sync
     // pump (no evidence of a sync first-feed E_UNEXPECTED). The decoder
     // needs no strike counter like the encoder's: its samples stay queued
-    // and decode_nv12 bounds that queue (90 samples -> Err), which is its
+    // and decode_i420 bounds that queue (90 samples -> Err), which is its
     // escalation path if a wedged MFT never accepts input.
     fn try_feed_head(&mut self, allow_startup_transient: bool) -> Result<FeedHead, DecodeError> {
         if let Some(sample) = self.input_queue.front() {
@@ -2886,7 +2893,7 @@ impl MfH264Decoder {
         }
     }
 
-    fn pump_sync(&mut self) -> Result<Option<Nv12Frame>, DecodeError> {
+    fn pump_sync(&mut self) -> Result<Option<(YuvFrame, u32)>, DecodeError> {
         self.stream_change_exhausted = false;
         self.drain_unexpected = false;
         // Sync drain E_UNEXPECTED propagates via drain_one()? below,
@@ -2921,7 +2928,7 @@ impl MfH264Decoder {
         Ok(self.pending.pop_front())
     }
 
-    fn pump_async(&mut self) -> Result<Option<Nv12Frame>, DecodeError> {
+    fn pump_async(&mut self) -> Result<Option<(YuvFrame, u32)>, DecodeError> {
         if self.event_gen.is_none() {
             return self.pump_sync();
         }
@@ -2956,7 +2963,7 @@ impl MfH264Decoder {
                         // propagate. No log line here (live gates count
                         // 0x8000FFFF at INFO+); the loop continues to the
                         // deadline, the sample stays queued, and decode_
-                        // nv12's 90-sample queue bound remains the
+                        // i420's 90-sample queue bound remains the
                         // escalation if the MFT wedges for good.
                         self.drain_unexpected = false;
                     }
@@ -2979,11 +2986,17 @@ impl MfH264Decoder {
 }
 
 impl MfH264Decoder {
-    /// Feed one Annex-B access unit and return the next decoded NV12 picture,
-    /// if the transform produced one. Input samples queue internally and are
-    /// only consumed when the MFT accepts them, so backpressure never drops
-    /// an access unit; already-decoded pictures drain first on later calls.
-    pub fn decode_nv12(&mut self, access_unit: &[u8]) -> Result<Option<Nv12Frame>, DecodeError> {
+    /// Feed one Annex-B access unit and return the next decoded picture
+    /// already repacked into pooled I420 planes, with the CPU NV12→I420
+    /// conversion time in microseconds.
+    ///
+    /// Input samples queue internally and are only consumed when the MFT
+    /// accepts them, so backpressure never drops an access unit; already-
+    /// decoded pictures drain first on later calls.
+    pub fn decode_i420(
+        &mut self,
+        access_unit: &[u8],
+    ) -> Result<Option<(YuvFrame, u32)>, DecodeError> {
         if access_unit.is_empty() {
             return Err(DecodeError::Bitstream("empty access unit".to_string()));
         }
@@ -3007,6 +3020,33 @@ impl MfH264Decoder {
             self.pump_sync()
         }
     }
+
+    /// Feed one Annex-B access unit and return the next decoded NV12 picture,
+    /// if the transform produced one. Input samples queue internally and are
+    /// only consumed when the MFT accepts them, so backpressure never drops
+    /// an access unit; already-decoded pictures drain first on later calls.
+    ///
+    /// NV12 view of [`decode_i420`](Self::decode_i420): used by the codec
+    /// tests; the product decode path takes the pooled I420 picture directly.
+    pub fn decode_nv12(&mut self, access_unit: &[u8]) -> Result<Option<Nv12Frame>, DecodeError> {
+        let Some((frame, _convert_us)) = self.decode_i420(access_unit)? else {
+            return Ok(None);
+        };
+        let (w, h) = (frame.width, frame.height);
+        let cw = (w / 2) as usize;
+        let ch = (h / 2) as usize;
+        let mut uv = vec![0u8; cw * 2 * ch];
+        for row in 0..ch {
+            let u_row = &frame.u[row * cw..(row + 1) * cw];
+            let v_row = &frame.v[row * cw..(row + 1) * cw];
+            let uv_row = &mut uv[row * cw * 2..(row + 1) * cw * 2];
+            for pair in 0..cw {
+                uv_row[pair * 2] = u_row[pair];
+                uv_row[pair * 2 + 1] = v_row[pair];
+            }
+        }
+        Ok(Some(Nv12Frame::from_planes(w, h, frame.y.clone(), uv)))
+    }
 }
 
 impl Drop for MfH264Decoder {
@@ -3025,30 +3065,9 @@ impl VideoDecoder for MfH264Decoder {
     }
 
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<YuvFrame>, DecodeError> {
-        let nv = match self.decode_nv12(access_unit)? {
-            Some(frame) => frame,
-            None => return Ok(None),
-        };
-        if !nv.is_valid() {
-            return Err(DecodeError::Shape(format!(
-                "decoder produced a malformed {}x{} NV12 picture",
-                nv.width, nv.height
-            )));
-        }
-        let (width, height) = (nv.width, nv.height);
-        let mut frame = YuvFrame::pooled(width, height);
-        frame.y.copy_from_slice(&nv.y);
-        for (pair, (u, v)) in nv
-            .uv
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(frame.u.iter_mut().zip(frame.v.iter_mut()))
-        {
-            *u = pair[0];
-            *v = pair[1];
-        }
-        Ok(Some(frame))
+        Ok(self
+            .decode_i420(access_unit)?
+            .map(|(frame, _convert_us)| frame))
     }
 }
 
@@ -3191,6 +3210,39 @@ mod tests {
     /// segment boundary cannot mix geometries through the pending queue —
     /// the size-less output type still exercises the stream-change refresh
     /// on each segment's first frame).
+    #[test]
+    fn bytes_to_i420_deinterleaves_chroma_and_honours_stride_and_aperture() {
+        // 4x2, tight stride: luma rows 1..=8, one UV row [U0,V0,U1,V1].
+        let tight = [1u8, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40];
+        let (frame, _us) = bytes_to_i420(&tight, 4, 2, 4, false, 4, 2, 0, 0).expect("tight NV12");
+        assert_eq!(frame.width, 4);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.y, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(frame.u, vec![10, 30]);
+        assert_eq!(frame.v, vec![20, 40]);
+
+        // Padded stride 6 (two pad bytes per row) decodes identically.
+        let padded = [
+            1u8, 2, 3, 4, 99, 99, 5, 6, 7, 8, 99, 99, 10, 20, 30, 40, 99, 99,
+        ];
+        let (frame, _us) = bytes_to_i420(&padded, 4, 2, 6, false, 4, 2, 0, 0).expect("padded NV12");
+        assert_eq!(frame.y, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(frame.u, vec![10, 30]);
+        assert_eq!(frame.v, vec![20, 40]);
+
+        // Aperture crop: the right 2x2 block of the padded picture.
+        let (frame, _us) =
+            bytes_to_i420(&padded, 4, 2, 6, false, 2, 2, 2, 0).expect("cropped NV12");
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.y, vec![3, 4, 7, 8]);
+        assert_eq!(frame.u, vec![30]);
+        assert_eq!(frame.v, vec![40]);
+
+        // A short sample is a Shape error, never a panic.
+        assert!(bytes_to_i420(&[0u8; 5], 4, 2, 4, false, 4, 2, 0, 0).is_err());
+    }
+
     #[test]
     fn saturating_dec_token_never_underflows() {
         let counter = AtomicUsize::new(0);
@@ -3449,8 +3501,8 @@ mod tests {
         // each on a timed thread: the sync decoder MFT on this host blocks
         // inside ProcessOutput after ~10 AUs without producing a frame
         // (observed live), so MF decode is bounded here and reported as
-        // unverified-blocked on timeout. It stays strictly opt-in
-        // (OPENROOM_HW_DECODE=1) in production either way.
+        // unverified-blocked on timeout. Decode is auto on where the MF module
+        // is compiled in and can be forced off with OPENROOM_HW_DECODE=0.
         eprintln!(
             "codec_mf live: dec_mf_start elapsed={:?}",
             test_start.elapsed()
@@ -3481,7 +3533,7 @@ mod tests {
             }
             _ => {
                 eprintln!(
-                    "codec_mf live: mf_decode=blocked-timeout (segment1={:?} segment2={:?}); MF decoder stays opt-in, OpenH264 cross-decode above is the proof",
+                    "codec_mf live: mf_decode=blocked-timeout (segment1={:?} segment2={:?}); hardware decode can be disabled with OPENROOM_HW_DECODE=0, OpenH264 cross-decode above is the proof",
                     match &mf1 {
                         Ok(Some(n)) => n.to_string(),
                         _ => "timeout".into(),

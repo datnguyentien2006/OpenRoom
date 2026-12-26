@@ -25,14 +25,23 @@
 //!
 //! # Decode (`OPENROOM_HW_DECODE`)
 //!
-//! Hardware decode is **opt-in** (`1`/`true`/`on`/`yes`, trimmed and
-//! case-insensitive) and off by default, even though hardware encode is on by
-//! default: a decode regression is the receive path, and the default must not
-//! change what already works there. When enabled, a Media Foundation decoder
-//! failure swaps that slot to OpenH264 and drops one access unit — except
-//! under HardwareOnly, where it propagates (see above). Without
-//! `OPENROOM_HW_DECODE=1` the decoder constructs OpenH264 regardless of
-//! `OPENROOM_HW_VIDEO`.
+//! Hardware decode is **opt-in** (`1`/`true`/`on`/`yes`); unset/`auto` keeps
+//! OpenH264, and an explicit falsy value (`0`/`off`/`false`/`sw`/`software`/
+//! `no`) also selects OpenH264. Measured reason (Sprint 1B, Windows RTX 4050 +
+//! Intel UHD host): the only H.264 decoder MFT returned by the hardware
+//! enumeration is Microsoft's inbox H.264 decoder, which decodes the CPU-buffer
+//! samples this path feeds it in software — 1920x1080 decode 6.1-6.9 ms/frame
+//! and ~57% active-share CPU versus OpenH264's 4.7-5.6 ms/frame and ~47% on the
+//! same run. Until the D3D11-surface hardware decode path exists, MF decode is
+//! selected only when explicitly asked (`OPENROOM_HW_DECODE=1`); `auto` keeps
+//! the faster default. `OPENROOM_HW_VIDEO=0`/`sw` still overrides everything:
+//! software-only never probes Media Foundation for decode either (see
+//! [`decode_mf_allowed`]).
+//!
+//! A Media Foundation decoder swaps its slot to OpenH264 after three
+//! consecutive failed decodes (a produced picture resets the count), warning
+//! once and dropping the failed unit — except under HardwareOnly, where the
+//! failure propagates (see above).
 //!
 //! # Linux / VA-API honesty
 //!
@@ -131,31 +140,55 @@ pub fn hw_policy_from_env() -> HwPolicy {
     parse_hw_policy(value.as_deref())
 }
 
-/// Parse a `OPENROOM_HW_DECODE` value: truthy only for `1`/`true`/`on`/`yes`
-/// (trimmed, case-insensitive). Everything else, including unset, is off —
-/// hardware decode is opt-in by design (see the module note).
-pub fn parse_hw_decode(value: Option<&str>) -> bool {
-    let Some(value) = value else { return false };
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "on" | "yes"
-    )
+/// Resolve a `OPENROOM_HW_DECODE` value against the platform default.
+///
+/// Explicit truthy spellings (`1`/`true`/`on`/`yes`) request hardware decode;
+/// explicit falsy spellings (`0`/`off`/`false`/`sw`/`software`/`no`) refuse
+/// it; unset, `auto`, and anything unrecognised take `default_on`. Trimmed and
+/// case-insensitive. Pure, so the whole matrix is a unit test on every OS.
+pub fn resolve_hw_decode(value: Option<&str>, default_on: bool) -> bool {
+    let Some(value) = value else {
+        return default_on;
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => true,
+        "0" | "off" | "false" | "sw" | "software" | "no" => false,
+        _ => default_on,
+    }
 }
 
-/// Whether hardware decode is enabled in this process (`OPENROOM_HW_DECODE`).
+/// Parse a `OPENROOM_HW_DECODE` value with the historical opt-in default:
+/// truthy only for `1`/`true`/`on`/`yes` (trimmed, case-insensitive),
+/// everything else — including unset — is off. Equivalent to
+/// `resolve_hw_decode(value, false)`; kept so callers/tests that pin the
+/// explicit-opt-in parse stay unchanged.
+pub fn parse_hw_decode(value: Option<&str>) -> bool {
+    resolve_hw_decode(value, false)
+}
+
+/// Whether Media Foundation decode is enabled in this process
+/// (`OPENROOM_HW_DECODE`). Explicit truthy values opt in; unset, `auto`,
+/// unknown spellings and explicit falsy values all stay on OpenH264. The
+/// measured reason for keeping the default off (rather than auto-on) is in the
+/// module docs: the MF decoder available on the reference host is Microsoft's
+/// inbox software decoder and is slower than OpenH264 with the CPU-buffer
+/// samples this path feeds it. `resolve_hw_decode` keeps the parameterised
+/// matrix so a platform default can be switched when a real hardware path
+/// lands.
 pub fn hw_decode_enabled_env() -> bool {
     let value = std::env::var("OPENROOM_HW_DECODE").ok();
-    parse_hw_decode(value.as_deref())
+    resolve_hw_decode(value.as_deref(), false)
 }
 
 /// Whether the decoder may attempt Media Foundation hardware decode, given the
-/// `OPENROOM_HW_DECODE` opt-in bit and the `OPENROOM_HW_VIDEO` policy.
+/// resolved `OPENROOM_HW_DECODE` bit and the `OPENROOM_HW_VIDEO` policy.
 ///
 /// `OPENROOM_HW_VIDEO=0` ([`HwPolicy::SoftwareOnly`]) is the stronger switch: it
-/// beats `OPENROOM_HW_DECODE=1`, so no Media Foundation **codec** probe happens on
-/// either side (no `MFStartup`, no MFT enumeration, no COM activation for the
-/// codec); the camera layer's own, unrelated MF session (`camera_mf`) still
-/// runs for device enumeration and opening. `Auto`/`HardwareOnly` keep the opt-in.
+/// beats an explicit hardware-decode opt-in, so no
+/// Media Foundation **codec** probe happens on either side (no `MFStartup`, no
+/// MFT enumeration, no COM activation for the codec); the camera layer's own,
+/// unrelated MF session (`camera_mf`) still runs for device enumeration and
+/// opening. `Auto`/`HardwareOnly` keep the resolved decode bit.
 pub fn decode_mf_allowed(hw_decode: bool, policy: HwPolicy) -> bool {
     hw_decode && policy != HwPolicy::SoftwareOnly
 }
@@ -376,6 +409,92 @@ fn find_start_codes(au: &[u8]) -> Vec<(usize, usize)> {
         }
     }
     starts
+}
+
+/// What one Annex-B access unit carries, from a single non-copying scan.
+///
+/// `sps`/`pps` are the most recent parameter-set NALs found in the unit, start
+/// code included (the form a decoder expects prepended to an IDR that lacks
+/// its own). Every other NAL — a P-frame's slices above all — is only
+/// inspected for its type, never copied.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AnnexBScan {
+    pub has_idr: bool,
+    pub has_sps: bool,
+    pub has_pps: bool,
+    pub sps: Option<Vec<u8>>,
+    pub pps: Option<Vec<u8>>,
+}
+
+/// Scan one Annex-B access unit for an IDR slice (NAL type 5) and SPS/PPS
+/// parameter sets (types 7 and 8), handling both 3- and 4-byte start codes,
+/// ignoring trailing zero bytes and every other NAL type (AUD, SEI, slices).
+/// Pure, and allocation-free for a unit with no parameter sets.
+pub(crate) fn scan_annexb(au: &[u8]) -> AnnexBScan {
+    let mut out = AnnexBScan::default();
+    // (offset of the start code, its length, NAL type) of the NAL in progress.
+    let mut current: Option<(usize, usize, u8)> = None;
+    let mut i = 0usize;
+    while i + 2 < au.len() {
+        let code_len = if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+            3
+        } else if i + 3 < au.len()
+            && au[i] == 0
+            && au[i + 1] == 0
+            && au[i + 2] == 0
+            && au[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some((start, clen, nal_type)) = current {
+            record_nal(&mut out, au, start, i, clen, nal_type);
+        }
+        let header = i + code_len;
+        current = if header < au.len() {
+            Some((i, code_len, au[header] & 0x1f))
+        } else {
+            None
+        };
+        i += code_len;
+    }
+    if let Some((start, clen, nal_type)) = current {
+        record_nal(&mut out, au, start, au.len(), clen, nal_type);
+    }
+    out
+}
+
+/// Record one scanned NAL: set the presence flags, and clone only SPS/PPS
+/// bytes (start code included) after trimming Annex-B trailing zero bytes.
+fn record_nal(
+    out: &mut AnnexBScan,
+    au: &[u8],
+    start: usize,
+    end: usize,
+    code_len: usize,
+    nal_type: u8,
+) {
+    let mut end = end.min(au.len());
+    while end > start + code_len && au[end - 1] == 0 {
+        end -= 1;
+    }
+    if end <= start + code_len {
+        return; // a start code with no NAL payload
+    }
+    match nal_type {
+        5 => out.has_idr = true,
+        7 => {
+            out.has_sps = true;
+            out.sps = Some(au[start..end].to_vec());
+        }
+        8 => {
+            out.has_pps = true;
+            out.pps = Some(au[start..end].to_vec());
+        }
+        _ => {}
+    }
 }
 
 /// The OpenH264 encoder for one content profile, boxed behind the trait.
@@ -720,11 +839,11 @@ impl VideoEncoder for AutoH264Encoder {
     }
 }
 
-/// The Media Foundation decoder behind the [`VideoDecoder`] trait: MF hands
-/// back NV12, the pipeline's contract is I420, so each decoded picture is
-/// repacked through `camera::nv12_to_i420` (the same conversion the camera
-/// adapters use). A repack failure is a `Shape` error, which the wrapper
-/// answers with its software fallback like any other MF failure.
+/// The Media Foundation decoder behind the decode worker: MF hands back NV12,
+/// the pipeline's contract is I420, so each decoded picture is repacked
+/// straight into a pooled I420 `YuvFrame` by `MfH264Decoder::decode_i420`
+/// (aperture/stride aware, no intermediate joined buffer) and the repack time
+/// travels back to the pipeline with the picture.
 #[cfg(all(
     target_os = "windows",
     any(
@@ -735,6 +854,29 @@ impl VideoEncoder for AutoH264Encoder {
 ))]
 struct MfDecoderShim {
     inner: crate::codec_mf::MfH264Decoder,
+}
+
+/// One decode worker reply: the decoded picture (if any) and the CPU
+/// NV12→I420 repack time of that picture in microseconds.
+type MfDecodeReply = Result<Option<(YuvFrame, u32)>, DecodeError>;
+
+/// What the MF decode worker calls: decode one access unit into a picture and
+/// the CPU conversion time in microseconds (0 when the backend has no CPU
+/// conversion). Separate from [`VideoDecoder`] so the reply can carry the
+/// repack timing without changing that trait.
+#[cfg(any(
+    all(
+        target_os = "windows",
+        any(
+            feature = "camera-mf",
+            feature = "screen-wgc",
+            feature = "audio-device"
+        )
+    ),
+    test
+))]
+trait MfWorkerDecoder {
+    fn decode_for_worker(&mut self, access_unit: &[u8]) -> MfDecodeReply;
 }
 
 #[cfg(all(
@@ -751,35 +893,24 @@ impl VideoDecoder for MfDecoderShim {
     }
 
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<YuvFrame>, DecodeError> {
-        match self.inner.decode_nv12(access_unit)? {
-            None => Ok(None),
-            Some(nv12) => {
-                if !nv12.is_valid() {
-                    return Err(DecodeError::Shape(format!(
-                        "MF decoder returned a malformed NV12 picture ({}x{}, {}+{} bytes)",
-                        nv12.width,
-                        nv12.height,
-                        nv12.y.len(),
-                        nv12.uv.len()
-                    )));
-                }
-                // nv12_to_i420 takes one contiguous buffer (luma, then
-                // interleaved chroma); Nv12Frame holds the planes apart, so
-                // join them for the call. One allocation per decoded frame,
-                // on a path that only runs when OPENROOM_HW_DECODE opts in.
-                let mut joined = Vec::with_capacity(nv12.y.len() + nv12.uv.len());
-                joined.extend_from_slice(&nv12.y);
-                joined.extend_from_slice(&nv12.uv);
-                crate::camera::nv12_to_i420(&joined, nv12.width, nv12.height, nv12.width)
-                    .map(Some)
-                    .ok_or_else(|| {
-                        DecodeError::Shape(format!(
-                            "MF decoder NV12 picture ({}x{}) did not repack to I420",
-                            nv12.width, nv12.height
-                        ))
-                    })
-            }
-        }
+        Ok(self
+            .inner
+            .decode_i420(access_unit)?
+            .map(|(frame, _convert_us)| frame))
+    }
+}
+
+#[cfg(all(
+    target_os = "windows",
+    any(
+        feature = "camera-mf",
+        feature = "screen-wgc",
+        feature = "audio-device"
+    )
+))]
+impl MfWorkerDecoder for MfDecoderShim {
+    fn decode_for_worker(&mut self, access_unit: &[u8]) -> MfDecodeReply {
+        self.inner.decode_i420(access_unit)
     }
 }
 
@@ -809,7 +940,7 @@ const MF_DECODE_TIMEOUT: Duration = Duration::from_millis(250);
 )]
 struct MfDecodeRequest {
     au: Vec<u8>,
-    reply: Sender<Result<Option<YuvFrame>, DecodeError>>,
+    reply: Sender<MfDecodeReply>,
 }
 
 /// Spawn the MF decode worker, constructing the decoder inside the worker
@@ -832,7 +963,7 @@ fn spawn_mf_decode_worker_with<D>(
     make: impl FnOnce() -> Result<(D, Option<String>), DecodeError> + Send + 'static,
 ) -> Result<(Sender<MfDecodeRequest>, Option<String>), DecodeError>
 where
-    D: VideoDecoder + 'static,
+    D: MfWorkerDecoder + 'static,
 {
     let (request_tx, request_rx) = mpsc::channel::<MfDecodeRequest>();
     let (init_tx, init_rx) = mpsc::channel::<Result<Option<String>, DecodeError>>();
@@ -850,7 +981,7 @@ where
                 return;
             }
             while let Ok(request) = request_rx.recv() {
-                let result = decoder.decode(&request.au);
+                let result = decoder.decode_for_worker(&request.au);
                 let _ = request.reply.send(result);
             }
         })
@@ -900,11 +1031,30 @@ fn spawn_mf_decode_worker() -> Result<(Sender<MfDecodeRequest>, Option<String>),
     ))
 }
 
+/// How many consecutive hardware decode failures (error or timeout, with no
+/// picture in between) swap a slot to OpenH264. One bad access unit is not a
+/// dead decoder; three in a row is.
+pub const HW_FALLBACK_STRIKES: u32 = 3;
+
+/// Next consecutive-failure strike count after one hardware decode attempt: a
+/// produced picture (`failed = false`) resets to 0; a failed attempt increments,
+/// saturating at [`HW_FALLBACK_STRIKES`]. Pure, so the fallback threshold is a
+/// unit test with no hardware.
+pub fn next_hw_failure_strikes(strikes: u32, failed: bool) -> u32 {
+    if failed {
+        strikes.saturating_add(1).min(HW_FALLBACK_STRIKES)
+    } else {
+        0
+    }
+}
+
 /// The decoder a pipeline slot actually holds: OpenH264 by default, Media
-/// Foundation only when `OPENROOM_HW_DECODE` opts in, with a one-way runtime
-/// fallback to OpenH264 if the hardware decoder fails mid-stream (the access
-/// unit that failed is dropped and reported as `Ok(None)`; the caller's
-/// existing keyframe-request machinery repairs the chain).
+/// Foundation when `OPENROOM_HW_DECODE` explicitly opts in (`1`/truthy; unset
+/// and `auto` keep OpenH264 — see the module docs for the measured reason),
+/// with a one-way runtime fallback to OpenH264 after [`HW_FALLBACK_STRIKES`]
+/// consecutive hardware failures (each failed unit is dropped and reported as
+/// `Ok(None)`; the caller's keyframe-request machinery and pre-IDR gate repair
+/// the chain).
 pub struct AutoH264Decoder {
     inner: Box<dyn VideoDecoder>,
     backend: CodecBackend,
@@ -913,12 +1063,19 @@ pub struct AutoH264Decoder {
     mf_tx: Option<Sender<MfDecodeRequest>>,
     mf_dead: bool,
     mft_name: Option<String>,
+    /// Consecutive failed hardware decodes since the last produced picture.
+    hw_strikes: u32,
+    /// The CPU repack time reported by the last hardware picture, microseconds;
+    /// taken by the pipeline to accumulate `convert_ms_avg`.
+    last_convert_us: Option<u32>,
 }
 
 impl AutoH264Decoder {
-    /// Build a decoder slot by the `OPENROOM_HW_DECODE` policy. When hardware
-    /// decode is not opted in (or not compiled in) the slot is OpenH264;
-    /// only a broken OpenH264 install makes this fail, and that failure is
+    /// Build a decoder slot by the `OPENROOM_HW_DECODE` policy: Media Foundation
+    /// only when explicitly opted in (`1`/`true`/`on`/`yes`), OpenH264 otherwise
+    /// (unset, `auto`, and falsy values) — and `OPENROOM_HW_VIDEO=off`/`sw` still
+    /// forces OpenH264 over an explicit opt-in.
+    /// Only a broken OpenH264 install makes this fail, and that failure is
     /// reported rather than hidden.
     pub fn new() -> Result<Self, DecodeError> {
         Self::new_with_policy(hw_decode_enabled_env())
@@ -927,10 +1084,10 @@ impl AutoH264Decoder {
     /// Build a decoder slot with an explicit hardware-decode decision,
     /// bypassing `OPENROOM_HW_DECODE`. The `OPENROOM_HW_VIDEO` policy is still read from
     /// the environment: `HardwareOnly` propagates hardware failures instead of
-    /// swapping to OpenH264, and `SoftwareOnly` overrides the opt-in so the
+    /// swapping to OpenH264, and `SoftwareOnly` overrides the decision so the
     /// slot is OpenH264 with no Media Foundation probe (see
     /// [`decode_mf_allowed`]). `hw_decode = false` is exactly the OpenH264
-    /// path [`Self::new`] takes today.
+    /// path.
     pub fn new_with_policy(hw_decode: bool) -> Result<Self, DecodeError> {
         Self::new_with_hw_policy(hw_decode, hw_policy_from_env())
     }
@@ -968,6 +1125,8 @@ impl AutoH264Decoder {
                         mf_tx: Some(mf_tx),
                         mf_dead: false,
                         mft_name,
+                        hw_strikes: 0,
+                        last_convert_us: None,
                     });
                 }
                 Err(e) => {
@@ -1000,6 +1159,8 @@ impl AutoH264Decoder {
             mf_tx: None,
             mf_dead: false,
             mft_name: None,
+            hw_strikes: 0,
+            last_convert_us: None,
         }
     }
 
@@ -1007,6 +1168,58 @@ impl AutoH264Decoder {
     /// fallback already swapped it to OpenH264).
     pub fn resolved_backend(&self) -> CodecBackend {
         self.backend
+    }
+
+    /// The CPU conversion time (microseconds) reported by the last hardware
+    /// decode call that produced a picture, if any. `None` for OpenH264 and
+    /// for calls that produced no picture; taking it clears it so one call's
+    /// repack is counted once.
+    pub fn take_convert_us(&mut self) -> Option<u32> {
+        self.last_convert_us.take()
+    }
+
+    /// Record one failed hardware attempt on the MF worker path. Below the
+    /// strike limit the slot keeps trying and the unit is dropped (`Ok(None)`);
+    /// on the third consecutive failure it swaps to the prebuilt OpenH264
+    /// inner decoder with one `warn!` line and drops the worker sender (the
+    /// worker exits and drops the MFT on its own thread).
+    fn note_worker_failure(&mut self, timed_out: bool) {
+        self.hw_strikes = next_hw_failure_strikes(self.hw_strikes, true);
+        if self.hw_strikes < HW_FALLBACK_STRIKES {
+            return;
+        }
+        if !self.warned {
+            tracing::warn!("mf_hw decode failed 3 consecutive times; falling back to openh264");
+            self.warned = true;
+        }
+        self.mf_tx = None;
+        if timed_out {
+            self.mf_dead = true;
+        }
+        self.mft_name = None;
+        self.backend = CodecBackend::OpenH264;
+        self.hw_strikes = 0;
+    }
+
+    /// Record one failed hardware attempt on the inner-decoder path (the
+    /// from-box shape and any non-worker hardware backend). Below the strike
+    /// limit it just counts; on the third consecutive failure it builds a
+    /// fresh OpenH264 decoder and swaps to it.
+    fn note_inner_failure(&mut self) -> Result<(), DecodeError> {
+        self.hw_strikes = next_hw_failure_strikes(self.hw_strikes, true);
+        if self.hw_strikes < HW_FALLBACK_STRIKES {
+            return Ok(());
+        }
+        if !self.warned {
+            tracing::warn!("mf_hw decode failed 3 consecutive times; falling back to openh264");
+            self.warned = true;
+        }
+        let decoder = OpenH264Decoder::new()?;
+        self.inner = Box::new(decoder);
+        self.mft_name = None;
+        self.backend = CodecBackend::OpenH264;
+        self.hw_strikes = 0;
+        Ok(())
     }
 
     /// The friendly name of the Media Foundation decoder MFT behind this
@@ -1032,6 +1245,7 @@ impl VideoDecoder for AutoH264Decoder {
     }
 
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<YuvFrame>, DecodeError> {
+        self.last_convert_us = None;
         if self.mf_dead
             && self.backend == CodecBackend::MfHardware
             && self.policy == HwPolicy::HardwareOnly
@@ -1042,78 +1256,67 @@ impl VideoDecoder for AutoH264Decoder {
         }
         if let Some(mf_tx) = self.mf_tx.clone() {
             let (reply_tx, reply_rx) = mpsc::channel();
-            let timed_out = match mf_tx.send(MfDecodeRequest {
+            let reply = match mf_tx.send(MfDecodeRequest {
                 au: access_unit.to_vec(),
                 reply: reply_tx,
             }) {
-                Ok(()) => match reply_rx.recv_timeout(MF_DECODE_TIMEOUT) {
-                    Ok(Ok(picture)) => return Ok(picture),
-                    Ok(Err(e)) => {
-                        if self.policy == HwPolicy::HardwareOnly {
-                            return Err(e);
-                        }
+                Ok(()) => reply_rx.recv_timeout(MF_DECODE_TIMEOUT).ok(),
+                Err(_) => None,
+            };
+            match reply {
+                Some(Ok(Some((frame, convert_us)))) => {
+                    self.last_convert_us = Some(convert_us);
+                    self.hw_strikes = next_hw_failure_strikes(self.hw_strikes, false);
+                    return Ok(Some(frame));
+                }
+                // The MFT produced no picture this call: normal reorder or
+                // warm-up latency, neither a success nor a strike.
+                Some(Ok(None)) => return Ok(None),
+                Some(Err(e)) => {
+                    if self.policy == HwPolicy::HardwareOnly {
+                        return Err(e);
+                    }
+                    // Strikes 1-2 drop the unit (Ok(None)) so the pipeline
+                    // asks for a keyframe; strike 3 swaps to OpenH264.
+                    self.note_worker_failure(false);
+                    return Ok(None);
+                }
+                None => {
+                    // Timed out (or the worker is gone).
+                    if self.policy == HwPolicy::HardwareOnly {
                         if !self.warned {
                             tracing::info!(
-                                "hw_codec: mf-hw decoder failed ({e}); falling back to OpenH264"
+                                "hw_codec: mf-hw decoder timed out; no fallback (hardware forced)"
                             );
                             self.warned = true;
                         }
                         self.mf_tx = None;
+                        self.mf_dead = true;
                         self.mft_name = None;
-                        self.backend = CodecBackend::OpenH264;
-                        return Ok(None);
+                        return Err(DecodeError::Unavailable(
+                            "mf-hw decoder timed out".to_string(),
+                        ));
                     }
-                    Err(_) => true,
-                },
-                Err(_) => true,
-            };
-            if timed_out {
-                if !self.warned {
-                    if self.policy == HwPolicy::HardwareOnly {
-                        tracing::info!(
-                            "hw_codec: mf-hw decoder timed out; no fallback (hardware forced)"
-                        );
-                    } else {
-                        tracing::info!(
-                            "hw_codec: mf-hw decoder timed out; falling back to OpenH264"
-                        );
-                    }
-                    self.warned = true;
+                    self.note_worker_failure(true);
+                    return Ok(None);
                 }
-                self.mf_tx = None;
-                self.mf_dead = true;
-                self.mft_name = None;
-                if self.policy == HwPolicy::HardwareOnly {
-                    return Err(DecodeError::Unavailable(
-                        "mf-hw decoder timed out".to_string(),
-                    ));
-                }
-                self.backend = CodecBackend::OpenH264;
-                return Ok(None);
             }
         }
         match self.inner.decode(access_unit) {
-            Ok(result) => Ok(result),
+            Ok(Some(frame)) => {
+                self.hw_strikes = next_hw_failure_strikes(self.hw_strikes, false);
+                Ok(Some(frame))
+            }
+            Ok(None) => Ok(None),
             Err(e)
                 if self.backend == CodecBackend::MfHardware
                     && self.policy != HwPolicy::HardwareOnly =>
             {
-                if !self.warned {
-                    tracing::info!(
-                        "hw_codec: mf-hw decoder failed ({e}); falling back to OpenH264"
-                    );
-                    self.warned = true;
-                }
-                match OpenH264Decoder::new() {
-                    Ok(decoder) => {
-                        self.inner = Box::new(decoder);
-                        self.mft_name = None;
-                        self.backend = CodecBackend::OpenH264;
-                        // This AU was fed to the dead decoder; report "no
-                        // picture" and let the caller's PLI machinery ask
-                        // for a keyframe the new decoder can start from.
-                        Ok(None)
-                    }
+                // Strikes 1-2 drop the unit without an error so the pipeline
+                // asks for a keyframe; strike 3 swaps to OpenH264 and drops
+                // the unit that failed on the dead decoder.
+                match self.note_inner_failure() {
+                    Ok(()) => Ok(None),
                     Err(_) => Err(e),
                 }
             }
@@ -1173,6 +1376,75 @@ mod tests {
             assert!(!parse_hw_decode(Some(value)), "{value:?}");
         }
         assert!(!parse_hw_decode(None));
+    }
+
+    #[test]
+    fn resolve_hw_decode_default_on_selects_auto_but_explicit_off_wins() {
+        // Unset / auto / unknown take the platform default.
+        assert!(resolve_hw_decode(None, true));
+        assert!(!resolve_hw_decode(None, false));
+        for value in ["auto", " AUTO ", "", "banana", "2", "hw"] {
+            assert!(resolve_hw_decode(Some(value), true), "{value:?} default on");
+            assert!(
+                !resolve_hw_decode(Some(value), false),
+                "{value:?} default off"
+            );
+        }
+        // Explicit truthy always enables, whatever the default.
+        for value in ["1", "true", "on", "yes", " TRUE ", "On"] {
+            assert!(resolve_hw_decode(Some(value), false), "{value:?}");
+            assert!(resolve_hw_decode(Some(value), true), "{value:?}");
+        }
+        // Explicit falsy always disables, even when the default is on.
+        for value in ["0", "off", "false", "sw", "software", "no", " OFF ", "Sw"] {
+            assert!(!resolve_hw_decode(Some(value), true), "{value:?}");
+            assert!(!resolve_hw_decode(Some(value), false), "{value:?}");
+        }
+        // OPENROOM_HW_VIDEO=off still beats an auto-on decode default.
+        assert!(!decode_mf_allowed(
+            resolve_hw_decode(None, true),
+            HwPolicy::SoftwareOnly
+        ));
+    }
+
+    #[test]
+    fn scan_annexb_finds_idr_and_parameter_sets_without_copying_slices() {
+        let complete = join(&[&sps(), &pps(), &idr()]);
+        let scan = scan_annexb(&complete);
+        assert!(scan.has_idr && scan.has_sps && scan.has_pps);
+        assert_eq!(scan.sps.as_deref(), Some(&sps()[..]));
+        assert_eq!(scan.pps.as_deref(), Some(&pps()[..]));
+
+        // A P-frame AU carries no IDR and no parameter sets; the scan does not
+        // clone anything for it.
+        let scan = scan_annexb(&p_frame());
+        assert!(!scan.has_idr && !scan.has_sps && !scan.has_pps);
+        assert!(scan.sps.is_none() && scan.pps.is_none());
+
+        // 3- and 4-byte start codes, AUD/SEI ignored, trailing zero bytes
+        // trimmed from the extracted parameter sets.
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xf0]); // AUD
+        mixed.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x05, 0x01]); // SEI
+        mixed.extend_from_slice(&sps());
+        mixed.push(0);
+        mixed.extend_from_slice(&pps());
+        mixed.extend_from_slice(&idr());
+        mixed.extend_from_slice(&[0, 0, 0]); // trailing zero bytes
+        let scan = scan_annexb(&mixed);
+        assert!(scan.has_idr && scan.has_sps && scan.has_pps);
+        assert_eq!(scan.sps.as_deref(), Some(&sps()[..]));
+        assert_eq!(scan.pps.as_deref(), Some(&pps()[..]));
+
+        // Garbage and truncations never panic and never invent a NAL.
+        assert_eq!(scan_annexb(&[]), AnnexBScan::default());
+        assert_eq!(
+            scan_annexb(&[0xde, 0xad, 0xbe, 0xef]),
+            AnnexBScan::default()
+        );
+        for len in 0..=complete.len() {
+            let _ = scan_annexb(&complete[..len]);
+        }
     }
 
     #[test]
@@ -1396,14 +1668,51 @@ mod tests {
         );
         assert_eq!(decoder.path(), DecodePath::Hardware);
 
-        // The failed AU reports "no picture" (the caller's PLI machinery
-        // asks for a keyframe) rather than tearing the slot down.
+        // Strikes 1 and 2: the failed AU reports "no picture" (the caller's
+        // PLI machinery asks for a keyframe) and the slot stays on hardware.
+        for strike in 1..HW_FALLBACK_STRIKES {
+            let out = decoder
+                .decode(&[0, 0, 0, 1, 0x65])
+                .expect("strike drops the unit, not an error");
+            assert!(out.is_none());
+            assert_eq!(
+                decoder.resolved_backend(),
+                CodecBackend::MfHardware,
+                "strike {strike} swapped too early"
+            );
+        }
+        // Strike 3: the slot swaps to OpenH264 and drops the failing unit.
         let out = decoder
             .decode(&[0, 0, 0, 1, 0x65])
             .expect("swap, not error");
         assert!(out.is_none());
         assert_eq!(decoder.path(), DecodePath::Software);
         assert_eq!(decoder.resolved_backend(), CodecBackend::OpenH264);
+    }
+
+    #[test]
+    fn hw_fallback_needs_three_consecutive_failures_and_a_picture_resets_the_count() {
+        assert_eq!(HW_FALLBACK_STRIKES, 3);
+        let mut strikes = 0;
+        strikes = next_hw_failure_strikes(strikes, true);
+        assert_eq!(strikes, 1);
+        strikes = next_hw_failure_strikes(strikes, true);
+        assert_eq!(strikes, 2);
+        assert!(
+            strikes < HW_FALLBACK_STRIKES,
+            "two failures must not swap yet"
+        );
+        // A produced picture resets the consecutive count to zero (the
+        // variable must be assigned, or the next loop starts from 2).
+        strikes = next_hw_failure_strikes(strikes, false);
+        assert_eq!(strikes, 0);
+        // Three consecutive failures reach the threshold and saturate there.
+        for expected in 1..=HW_FALLBACK_STRIKES {
+            strikes = next_hw_failure_strikes(strikes, true);
+            assert_eq!(strikes, expected);
+        }
+        assert_eq!(next_hw_failure_strikes(strikes, true), HW_FALLBACK_STRIKES);
+        assert_eq!(next_hw_failure_strikes(strikes, false), 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -1477,6 +1786,12 @@ mod tests {
         }
     }
 
+    impl MfWorkerDecoder for BlockingDecoder {
+        fn decode_for_worker(&mut self, access_unit: &[u8]) -> MfDecodeReply {
+            Ok(self.decode(access_unit)?.map(|frame| (frame, 0)))
+        }
+    }
+
     #[test]
     fn a_blocking_mf_decode_worker_times_out_and_falls_back_to_openh264() {
         let mut encoder = OpenH264Encoder::new(64, 36, 30, 200_000).expect("encoder");
@@ -1509,13 +1824,35 @@ mod tests {
             mf_tx: Some(mf_tx),
             mf_dead: false,
             mft_name: None,
+            hw_strikes: 0,
+            last_convert_us: None,
         };
         assert_eq!(decoder.path(), DecodePath::Hardware);
 
+        // Each timed-out call drops its unit and takes one strike; the slot
+        // stays on hardware for the first two and swaps to OpenH264 on the
+        // third consecutive timeout.
+        for strike in 1..HW_FALLBACK_STRIKES {
+            let started = std::time::Instant::now();
+            let out = decoder
+                .decode(&au)
+                .expect("timeout drops the unit, not an error");
+            let elapsed = started.elapsed();
+            assert!(out.is_none(), "the timed-out AU reports no picture");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "decode blocked for {elapsed:?}"
+            );
+            assert_eq!(
+                decoder.resolved_backend(),
+                CodecBackend::MfHardware,
+                "strike {strike} swapped too early"
+            );
+        }
         let started = std::time::Instant::now();
         let out = decoder
             .decode(&au)
-            .expect("timeout swaps to OpenH264, not an error");
+            .expect("third timeout swaps to OpenH264, not an error");
         let elapsed = started.elapsed();
         assert!(out.is_none(), "the timed-out AU reports no picture");
         assert!(

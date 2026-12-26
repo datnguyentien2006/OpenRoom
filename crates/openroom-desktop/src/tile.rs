@@ -874,12 +874,19 @@ impl TilePipeline {
         };
 
         slot.used_at = self.clock;
-        if slot.generation != Some(primitive.generation) {
+        if needs_upload(slot.generation, primitive.generation) {
             slot.upload(queue, &primitive.frame);
             slot.generation = Some(primitive.generation);
         }
         slot.write_uniform(queue, transform, self.linearize, primitive.matrix, format);
     }
+}
+
+/// Whether a slot whose textures hold `held` must upload `generation`: only a
+/// moved generation uploads, a repaint of the same generation reuses the
+/// textures already on the GPU.
+fn needs_upload(held: Option<u64>, generation: u64) -> bool {
+    held != Some(generation)
 }
 
 /// The plane layout a slot's textures hold, and the tag the fragment shader
@@ -1490,6 +1497,38 @@ mod tests {
             VideoFrame::I420(held) => assert!(Arc::ptr_eq(held, &frame)),
             other => panic!("a Tile::new picture is not I420: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_repaint_of_the_same_generation_reuses_the_uploaded_textures() {
+        // The upload skip condition (`TilePipeline::upload`): a slot already
+        // holding the picture's generation must not upload again, while a
+        // fresh slot (even at generation 0) and a moved generation must.
+        assert!(needs_upload(None, 0), "a fresh slot skipped generation 0");
+        assert!(needs_upload(None, 5), "a fresh slot skipped an upload");
+        assert!(
+            !needs_upload(Some(5), 5),
+            "a repaint of generation 5 uploaded again"
+        );
+        assert!(
+            needs_upload(Some(5), 6),
+            "a moved generation reused the old textures"
+        );
+        assert!(
+            needs_upload(Some(5), 0),
+            "a generation back to 0 reused the old textures"
+        );
+        // Two prepares of the same tile id and generation carry the same key
+        // the reuse check reads, whatever the pixel data is.
+        let frame = Arc::new(YuvFrame::black(4, 2));
+        let first = Tile::new(7, 5, frame.clone());
+        let repaint = Tile::new(7, 5, frame);
+        assert_eq!(first.id(), repaint.id());
+        assert_eq!(first.generation(), repaint.generation());
+        assert!(!needs_upload(
+            Some(first.generation()),
+            repaint.generation()
+        ));
     }
 
     #[test]

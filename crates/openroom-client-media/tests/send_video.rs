@@ -470,23 +470,35 @@ fn stopping_video_stops_the_packets_and_resuming_opens_a_fresh_keyframe() {
         "the publisher wrote video packets while the camera was off"
     );
 
-    // And the silence holds: no picture arrives in a further half second.
+    // And the silence holds: no picture arrives once the queues have drained.
+    // Wait (bounded) for half a second with no video event at all instead of
+    // counting a fixed slice: an isolated late retransmit resets the quiet
+    // clock, while a camera-off that keeps leaking packets never reaches
+    // 500 ms of silence inside the bound. The publisher-side assertion above
+    // is deterministic; this re-checks it across the quiet hold.
     let quiet_at = Instant::now();
-    let mut during_quiet = 0usize;
-    while quiet_at.elapsed() < Duration::from_millis(500) {
+    while last_video.elapsed() < Duration::from_millis(500)
+        && quiet_at.elapsed() < Duration::from_secs(5)
+    {
         let _ = sender.pump(Duration::from_millis(2));
         for event in subscriber.pump(Duration::from_millis(2)).events {
             if let Event::Media(m) = event
                 && m.kind == Kind::Video
             {
-                during_quiet += 1;
+                last_video = Instant::now();
             }
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    assert!(
+        last_video.elapsed() >= Duration::from_millis(500),
+        "camera-off kept forwarding video: a packet landed {:?} ago after 5 s",
+        last_video.elapsed()
+    );
     assert_eq!(
-        during_quiet, 0,
-        "camera-off still forwarded {during_quiet} video packets in a quiet window"
+        sender.stats().video_packets,
+        packets_at_off,
+        "the publisher wrote video packets while the camera was off (quiet window)"
     );
 
     // Camera on: a fresh frame and a fresh keyframe. The first decoded picture

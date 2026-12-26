@@ -62,6 +62,12 @@ pub struct DecodeReport {
     /// Keyframes asked of a publisher after a gap. Video only: audio has no
     /// reference frame to lose, so a gap there is never answered with a PLI.
     pub keyframe_requests: u64,
+    /// Video access units dropped before the decoder by the pre-IDR gate: a
+    /// slot that has not yet decoded a picture since it (re)started discards
+    /// non-IDR units instead of handing a decoder with no reference chain a
+    /// delta it cannot use. Kept apart from `units` and `errors` because these
+    /// units never reached a decoder.
+    pub pre_idr_dropped: u64,
 }
 
 impl DecodeReport {
@@ -196,6 +202,7 @@ impl DecodeReport {
             },
             "gaps": self.gaps,
             "keyframe_requests": self.keyframe_requests,
+            "pre_idr_dropped": self.pre_idr_dropped,
             "hardware_share": self.hardware_share(),
         })
     }
@@ -207,7 +214,7 @@ impl fmt::Display for DecodeReport {
         write!(
             f,
             "video {}f/{}u ({} hw, {} err), audio {}f/{}u ({} hw, {} err), \
-             {} gaps, {} plis, {:.0}% hardware",
+             {} gaps, {} plis, {} pre-idr dropped, {:.0}% hardware",
             self.video_frames(),
             self.video.iter().map(|c| c.units).sum::<u64>(),
             self.video_on(DecodePath::Hardware).frames,
@@ -218,6 +225,7 @@ impl fmt::Display for DecodeReport {
             self.audio_errors(),
             self.gaps,
             self.keyframe_requests,
+            self.pre_idr_dropped,
             self.hardware_share() * 100.0,
         )
     }
@@ -340,7 +348,22 @@ mod tests {
         assert_eq!(j["audio"]["software"]["frames"], 1);
         assert_eq!(j["gaps"], 1);
         assert_eq!(j["keyframe_requests"], 0);
+        assert_eq!(j["pre_idr_dropped"], 0);
         assert_eq!(j["hardware_share"], 0.0);
+    }
+
+    #[test]
+    fn pre_idr_drops_are_published_and_survive_a_decode_attempt() {
+        // Pre-IDR drops are counted apart from the decode paths: the counter
+        // is not touched by `record_video`, so a slot that drops P-frames and
+        // later decodes a picture reports both numbers honestly.
+        let mut r = DecodeReport::default();
+        r.pre_idr_dropped += 7;
+        let _ = r.record_video(DecodePath::Software, Ok(Some(picture())));
+        let _ = r.record_video(DecodePath::Software, Ok(None));
+        assert_eq!(r.pre_idr_dropped, 7);
+        assert_eq!(r.to_json()["pre_idr_dropped"], 7);
+        assert!(r.to_string().contains("7 pre-idr dropped"), "{r}");
     }
 
     #[test]

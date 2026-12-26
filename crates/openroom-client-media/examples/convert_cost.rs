@@ -15,7 +15,7 @@
 use std::time::Instant;
 
 use openroom_client_media::capture::Capture;
-use openroom_client_media::frame::YuvFrame;
+use openroom_client_media::frame::{ColorMatrix, Nv12Frame, YuvFrame};
 use openroom_client_media::synthetic::SyntheticSource;
 
 /// One tile's picture — the high simulcast layer the grid uses (`grid::TILE_W`
@@ -64,6 +64,25 @@ fn main() {
     println!(
         "25 tiles, reused buffer:      {:.2} ms/frame",
         reuse_total / frames as f64
+    );
+
+    // NV12 (the hardware decoder's output shape) into a reused RGBA buffer:
+    // the reference path `Nv12Frame::to_rgba_into` measures, with no fresh
+    // allocation per tile. The product renderer samples NV12 on the GPU.
+    let nv12 = Nv12Frame::black(TILE_W, TILE_H);
+    let mut nv12_out = Vec::with_capacity((TILE_W * TILE_H * 4) as usize);
+    let mut nv12_total = 0.0f64;
+    for _ in 0..frames {
+        let started = Instant::now();
+        for _ in 0..25 {
+            nv12.to_rgba_into(&mut nv12_out, ColorMatrix::default());
+            std::hint::black_box(&nv12_out);
+        }
+        nv12_total += started.elapsed().as_secs_f64() * 1000.0;
+    }
+    println!(
+        "25 tiles, NV12 reused buffer: {:.2} ms/frame",
+        nv12_total / frames as f64
     );
 
     // The grid's other per-frame cost: making the 25 synthetic frames. It is part
