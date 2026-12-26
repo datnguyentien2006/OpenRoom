@@ -80,7 +80,6 @@ const TOOL_LABELS: Record<PenTool, string> = {
   era: "wb.eraser",
 };
 const LASER_TTL = 700;
-const MIN_STEP = 0.002;
 const ERASER_RADIUS = 0.02;
 const MAX_HISTORY = 50;
 
@@ -112,9 +111,23 @@ export interface PenHost {
  */
 let toggleDock: (() => void) | null = null;
 
+/** The initialized pen's reset hook; bound by `initPen`, invoked by room. */
+let resetRuntime: (() => void) | null = null;
+
 /** Arm and show the pen dock, or disarm and hide it. Strokes stay on screen. */
 export function togglePen(): void {
   toggleDock?.();
+}
+
+/**
+ * Forget the pen's meeting state (AU-P3-04): disarm, close any active text
+ * editor, drop the in-progress stroke, cancel the laser loop, clear every
+ * surface's items and history, invalidate the static cache and repaint empty,
+ * syncing `#b-pen` / the dock pressed state. The dock's position and folded
+ * state are user preferences (localStorage), so they are preserved.
+ */
+export function resetPen(): void {
+  resetRuntime?.();
 }
 
 function clamp01(v: number): number {
@@ -176,11 +189,27 @@ export function initPen(host: PenHost): void {
       ? savedPos
       : { x: 14, y: 96 };
   let cur: PenItem | null = null;
+  // The active inline text editor's cancel callback (reset closes it without
+  // committing partial text).
+  let cancelActiveText: (() => void) | null = null;
   // The surface the in-progress stroke started on: a share that ends
   // mid-drag must not commit the stroke into the next surface's layer.
   let curKey: string | null = null;
+  // The picture rect the last pointer event mapped through (for CSS-px
+  // decimation without reading layout again).
+  let lastPointerRect: PenContentRect | null = null;
   let W = 1;
   let H = 1;
+  // Cached theme ink (read once per theme, never per drawn item) and the
+  // committed-layer static cache rebuilt only when the layer/theme/geometry
+  // changes, never on pointermove.
+  let inkColorCache: string | null = null;
+  let staticCanvas: HTMLCanvasElement | null = null;
+  let staticDirty = true;
+  let lastSurface: string | null = null;
+  let paintDirty = false;
+  let paintRaf = 0;
+  const dprNow = (): number => Math.min(window.devicePixelRatio || 1, 2);
 
   /** The one arm/disarm path: #b-pen, the P shortcut and Escape all use it. */
   const toggle = (): void => {
@@ -338,37 +367,102 @@ export function initPen(host: PenHost): void {
 
   const resize = (): void => {
     const rect = stage.getBoundingClientRect();
-    W = Math.max(1, rect.width);
-    H = Math.max(1, rect.height);
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(W * dpr);
-    canvas.height = Math.round(H * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const nextW = Math.max(1, rect.width);
+    const nextH = Math.max(1, rect.height);
+    const dpr = dprNow();
+    const pw = Math.max(1, Math.round(nextW * dpr));
+    const ph = Math.max(1, Math.round(nextH * dpr));
+    let changed = W !== nextW || H !== nextH;
+    W = nextW;
+    H = nextH;
+    if (canvas.width !== pw) {
+      canvas.width = pw;
+      changed = true;
+    }
+    if (canvas.height !== ph) {
+      canvas.height = ph;
+      changed = true;
+    }
+    if (changed) staticDirty = true;
     applyPos();
     redraw();
   };
-  new ResizeObserver(resize).observe(stage);
-  window.addEventListener("resize", resize);
+  let resizeRaf = 0;
+  const scheduleResize = (): void => {
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      resize();
+    });
+  };
+  new ResizeObserver(scheduleResize).observe(stage);
+  window.addEventListener("resize", scheduleResize);
 
   // -- drag ------------------------------------------------------------------
 
-  let drag: { px: number; py: number; x: number; y: number } | null = null;
+  let drag: {
+    px: number;
+    py: number;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    vw: number;
+    vh: number;
+    visX: number;
+    visY: number;
+    live: PenPoint | null;
+  } | null = null;
+  const clampDock = (
+    d: { w: number; h: number; vw: number; vh: number },
+    rawX: number,
+    rawY: number,
+  ): PenPoint => {
+    if (d.vw <= 1 || d.vh <= 1 || d.w === 0 || d.h === 0) return { x: rawX, y: rawY };
+    return {
+      x: Math.max(0, Math.min(rawX, d.vw - d.w)),
+      y: Math.max(0, Math.min(rawY, d.vh - d.h)),
+    };
+  };
   grip.addEventListener("pointerdown", (e) => {
     if ((e.target as HTMLElement).closest("[data-pen-fold]")) return;
     if (e.button !== 0) return;
     grip.setPointerCapture(e.pointerId);
-    drag = { px: e.clientX, py: e.clientY, x: pos.x, y: pos.y };
+    // Snapshot everything the drag needs once: pointermove never reads layout.
+    drag = {
+      px: e.clientX,
+      py: e.clientY,
+      x: pos.x,
+      y: pos.y,
+      w: dock.offsetWidth,
+      h: dock.offsetHeight,
+      vw: W,
+      vh: H,
+      visX: dock.offsetLeft,
+      visY: dock.offsetTop,
+      live: null,
+    };
     grip.classList.add("dragging");
   });
   grip.addEventListener("pointermove", (e) => {
     if (!drag) return;
-    pos = { x: drag.x + (e.clientX - drag.px), y: drag.y + (e.clientY - drag.py) };
-    applyPos();
+    const rawX = drag.x + (e.clientX - drag.px);
+    const rawY = drag.y + (e.clientY - drag.py);
+    const shown = clampDock(drag, rawX, rawY);
+    drag.live = shown;
+    dock.style.transform = `translate3d(${shown.x - drag.visX}px, ${shown.y - drag.visY}px, 0)`;
   });
   const endDrag = (): void => {
     if (!drag) return;
+    const d = drag;
     drag = null;
     grip.classList.remove("dragging");
+    dock.style.transform = "";
+    if (d.live !== null) {
+      pos = d.live;
+      dock.style.left = `${pos.x}px`;
+      dock.style.top = `${pos.y}px`;
+    }
     save("or.pen.pos", JSON.stringify(pos));
   };
   grip.addEventListener("pointerup", endDrag);
@@ -440,6 +534,7 @@ export function initPen(host: PenHost): void {
     if (!prev) return;
     l.future.push([...l.items]);
     l.items = prev;
+    staticDirty = true;
     redraw();
   };
   const redo = (): void => {
@@ -448,6 +543,7 @@ export function initPen(host: PenHost): void {
     if (!next) return;
     l.past.push([...l.items]);
     l.items = next;
+    staticDirty = true;
     redraw();
   };
   const clear = (): void => {
@@ -455,6 +551,7 @@ export function initPen(host: PenHost): void {
     if (l.items.length === 0) return;
     pushHistory(l);
     l.items = [];
+    staticDirty = true;
     redraw();
   };
 
@@ -483,14 +580,16 @@ export function initPen(host: PenHost): void {
     return Math.hypot(a.x + abx * t - p.x, a.y + aby * t - p.y);
   };
 
-  const erase = (p: PenPoint): void => {
+  const erase = (p: PenPoint, deferred = false): void => {
     const l = layer();
     for (let i = l.items.length - 1; i >= 0; i--) {
       const item = l.items[i];
       if (item && itemHits(item, p)) {
         pushHistory(l);
         l.items.splice(i, 1);
-        redraw();
+        staticDirty = true;
+        if (deferred) requestPaint();
+        else redraw();
         return;
       }
     }
@@ -516,6 +615,7 @@ export function initPen(host: PenHost): void {
     const finish = (commit: boolean): void => {
       if (finished) return;
       finished = true;
+      cancelActiveText = null;
       const value = input.value.trim();
       if (commit && value) {
         const l = layer();
@@ -527,10 +627,12 @@ export function initPen(host: PenHost): void {
           pts: [{ x: p.x, y: p.y }],
           text: value.slice(0, 500),
         });
+        staticDirty = true;
       }
       closeText();
       redraw();
     };
+    cancelActiveText = () => finish(false);
     input.addEventListener("keydown", (e) => {
       e.stopPropagation();
       if (e.key === "Enter") finish(true);
@@ -541,43 +643,48 @@ export function initPen(host: PenHost): void {
 
   // -- drawing ---------------------------------------------------------------
 
-  const inkColor = (): string =>
-    getComputedStyle(document.documentElement).getPropertyValue("--text").trim() || "#09090b";
+  const inkColor = (): string => {
+    if (inkColorCache === null) {
+      inkColorCache =
+        getComputedStyle(document.documentElement).getPropertyValue("--text").trim() || "#09090b";
+    }
+    return inkColorCache;
+  };
 
-  const drawItem = (item: PenItem, rect: PenContentRect | null): void => {
+  const drawItem = (c: CanvasRenderingContext2D, item: PenItem, rect: PenContentRect | null): void => {
     const pts = item.pts.map((p) => toCanvas(p, rect));
     const first = pts[0];
     if (!first) return;
     const isHi = item.tool === "hi";
     const base = COLORS[item.color] ?? inkColor();
-    ctx.save();
-    ctx.strokeStyle = base;
-    ctx.fillStyle = base;
-    ctx.lineWidth = isHi ? item.size * 4 : item.size;
-    ctx.lineCap = isHi ? "butt" : "round";
-    ctx.lineJoin = "round";
-    ctx.globalAlpha = isHi ? 0.32 : 1;
+    c.save();
+    c.strokeStyle = base;
+    c.fillStyle = base;
+    c.lineWidth = isHi ? item.size * 4 : item.size;
+    c.lineCap = isHi ? "butt" : "round";
+    c.lineJoin = "round";
+    c.globalAlpha = isHi ? 0.32 : 1;
     switch (item.tool) {
       case "pen":
       case "hi": {
         if (pts.length === 1) {
-          ctx.beginPath();
-          ctx.arc(first.x, first.y, Math.max(1, ctx.lineWidth / 2), 0, Math.PI * 2);
-          ctx.fill();
+          c.beginPath();
+          c.arc(first.x, first.y, Math.max(1, c.lineWidth / 2), 0, Math.PI * 2);
+          c.fill();
           break;
         }
-        ctx.beginPath();
-        ctx.moveTo(first.x, first.y);
-        for (const p of pts.slice(1)) ctx.lineTo(p.x, p.y);
-        ctx.stroke();
+        c.beginPath();
+        c.moveTo(first.x, first.y);
+        for (const p of pts.slice(1)) c.lineTo(p.x, p.y);
+        c.stroke();
         break;
       }
       case "arr": {
         const last = pts.at(-1) ?? first;
-        ctx.beginPath();
-        ctx.moveTo(first.x, first.y);
-        ctx.lineTo(last.x, last.y);
-        ctx.stroke();
+        c.beginPath();
+        c.moveTo(first.x, first.y);
+        c.lineTo(last.x, last.y);
+        c.stroke();
         const dx = last.x - first.x;
         const dy = last.y - first.y;
         const len = Math.hypot(dx, dy);
@@ -587,17 +694,17 @@ export function initPen(host: PenHost): void {
           const wing = Math.min(len * 0.18, 18) + 4;
           const bx = last.x - ux * wing;
           const by = last.y - uy * wing;
-          ctx.beginPath();
-          ctx.moveTo(bx - uy * wing * 0.5, by + ux * wing * 0.5);
-          ctx.lineTo(last.x, last.y);
-          ctx.lineTo(bx + uy * wing * 0.5, by - ux * wing * 0.5);
-          ctx.stroke();
+          c.beginPath();
+          c.moveTo(bx - uy * wing * 0.5, by + ux * wing * 0.5);
+          c.lineTo(last.x, last.y);
+          c.lineTo(bx + uy * wing * 0.5, by - ux * wing * 0.5);
+          c.stroke();
         }
         break;
       }
       case "rect": {
         const last = pts.at(-1) ?? first;
-        ctx.strokeRect(
+        c.strokeRect(
           Math.min(first.x, last.x),
           Math.min(first.y, last.y),
           Math.abs(last.x - first.x),
@@ -606,16 +713,16 @@ export function initPen(host: PenHost): void {
         break;
       }
       case "txt": {
-        ctx.globalAlpha = 1;
-        ctx.font = '600 18px "Inter", system-ui, sans-serif';
-        ctx.fillText(item.text ?? "", first.x, first.y);
+        c.globalAlpha = 1;
+        c.font = '600 18px "Inter", system-ui, sans-serif';
+        c.fillText(item.text ?? "", first.x, first.y);
         break;
       }
       case "las":
       case "era":
         break;
     }
-    ctx.restore();
+    c.restore();
   };
 
   const drawLaser = (rect: PenContentRect | null): void => {
@@ -643,11 +750,56 @@ export function initPen(host: PenHost): void {
   };
 
   function redraw(): void {
-    ctx.clearRect(0, 0, W, H);
+    paintDirty = false;
+    if (paintRaf) {
+      cancelAnimationFrame(paintRaf);
+      paintRaf = 0;
+    }
     const rect = contentRect();
-    for (const item of layer().items) drawItem(item, rect);
-    if (cur) drawItem(cur, rect);
+    const key = host.surfaceKey();
+    if (!staticCanvas) staticCanvas = document.createElement("canvas");
+    if (staticCanvas.width !== canvas.width || staticCanvas.height !== canvas.height) {
+      staticCanvas.width = canvas.width;
+      staticCanvas.height = canvas.height;
+      staticDirty = true;
+    }
+    if (lastSurface !== key) {
+      lastSurface = key;
+      staticDirty = true;
+    }
+    if (staticDirty) {
+      const sctx = staticCanvas.getContext("2d");
+      if (sctx) {
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.clearRect(0, 0, staticCanvas.width, staticCanvas.height);
+        const dpr = dprNow();
+        sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        for (const item of layer().items) drawItem(sctx, item, rect);
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+      staticDirty = false;
+    }
+    // Committed ink: blit the static cache 1:1 in device pixels, then paint
+    // only the live stroke and fading laser on top.
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(staticCanvas, 0, 0);
+    const dpr = dprNow();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (cur) drawItem(ctx, cur, rect);
     drawLaser(rect);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+
+  /** One coalesced live repaint per frame for pointermove. */
+  function requestPaint(): void {
+    paintDirty = true;
+    if (!paintRaf) {
+      paintRaf = requestAnimationFrame(() => {
+        paintRaf = 0;
+        if (paintDirty) redraw();
+      });
+    }
   }
 
   let laserRaf = 0;
@@ -676,6 +828,7 @@ export function initPen(host: PenHost): void {
     const cx = e.clientX - r.left;
     const cy = e.clientY - r.top;
     const rect = contentRect();
+    lastPointerRect = rect;
     if (!rect) {
       return {
         x: clamp01(cx / Math.max(1, r.width)),
@@ -689,6 +842,13 @@ export function initPen(host: PenHost): void {
     // is rejected instead.
     if (x < 0 || x > 1 || y < 0 || y > 1) return null;
     return { x, y };
+  };
+
+  /** Distance in canvas CSS pixels, using the rect from the same event. */
+  const cssDist = (a: PenPoint, b: PenPoint): number => {
+    const rect = lastPointerRect;
+    if (rect) return Math.hypot((b.x - a.x) * rect.w, (b.y - a.y) * rect.h);
+    return Math.hypot((b.x - a.x) * W, (b.y - a.y) * H);
   };
 
   canvas.addEventListener("pointerdown", (e) => {
@@ -715,7 +875,7 @@ export function initPen(host: PenHost): void {
     const p = pointOf(e);
     if (!p) return;
     if (e.buttons === 1 && tool === "era") {
-      erase(p);
+      erase(p, true);
       return;
     }
     if (e.buttons === 1 && tool === "las") {
@@ -725,16 +885,31 @@ export function initPen(host: PenHost): void {
     if (!cur) return;
     if (cur.tool === "pen" || cur.tool === "hi") {
       const last = cur.pts.at(-1);
-      if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= MIN_STEP) cur.pts.push(p);
+      // 2 CSS px distance decimation; live repaint is rAF-coalesced.
+      if (!last || cssDist(last, p) >= 2) cur.pts.push(p);
     } else {
       const start = cur.pts[0];
       if (start) cur.pts = [start, p];
     }
-    redraw();
+    requestPaint();
   });
 
-  const finishStroke = (): void => {
+  const finishStroke = (e?: PointerEvent): void => {
     if (!cur) return;
+    // The final moved point is committed synchronously, even when the whole
+    // down -> move -> up sequence landed inside one frame.
+    if (e) {
+      const p = pointOf(e);
+      if (p) {
+        const last = cur.pts.at(-1);
+        if (cur.tool === "pen" || cur.tool === "hi") {
+          if (!last || cssDist(last, p) > 0.01) cur.pts.push(p);
+        } else {
+          const start = cur.pts[0];
+          if (start) cur.pts = [start, p];
+        }
+      }
+    }
     const item = cur;
     cur = null;
     const start = item.pts[0];
@@ -746,12 +921,13 @@ export function initPen(host: PenHost): void {
       const l = layerFor(curKey ?? host.surfaceKey());
       pushHistory(l);
       l.items.push(item);
+      staticDirty = true;
     }
     curKey = null;
     redraw();
   };
-  canvas.addEventListener("pointerup", finishStroke);
-  canvas.addEventListener("pointercancel", finishStroke);
+  canvas.addEventListener("pointerup", (e) => finishStroke(e));
+  canvas.addEventListener("pointercancel", (e) => finishStroke(e));
 
   // -- dock clicks -----------------------------------------------------------
 
@@ -810,14 +986,23 @@ export function initPen(host: PenHost): void {
   });
 
   // The picture rect moves under the ink on a resize, a Fit/1:1 switch or a
-  // scroll of the share tile; the strokes are normalised, so a repaint is all
-  // that is needed to keep them locked to the video content.
-  document.addEventListener("or:stagerect", redraw);
-  stage.addEventListener("scroll", redraw, { capture: true, passive: true });
+  // scroll of the share tile; the strokes are normalised, so the committed
+  // static cache is invalidated and repainted to keep them locked to the
+  // video content.
+  const invalidateAndRedraw = (): void => {
+    staticDirty = true;
+    redraw();
+  };
+  document.addEventListener("or:stagerect", invalidateAndRedraw);
+  stage.addEventListener("scroll", invalidateAndRedraw, { capture: true, passive: true });
 
   // A light/dark switch recolours existing ink: the strokes store a symbolic
   // colour, and `redraw` resolves it against the new tokens.
-  document.addEventListener("or:theme", redraw);
+  document.addEventListener("or:theme", () => {
+    inkColorCache = null;
+    staticDirty = true;
+    redraw();
+  });
 
   // Re-label on a language switch: the dock's text is all in labels/tooltips.
   document.addEventListener("or:lang", () => {
@@ -858,6 +1043,36 @@ export function initPen(host: PenHost): void {
       el.title = label;
     });
   });
+
+  /** AU-P3-04: wipe every surface's ink/history; keep dock position + fold. */
+  const reset = (): void => {
+    armed = false;
+    cancelActiveText?.();
+    cancelActiveText = null;
+    closeText();
+    cur = null;
+    curKey = null;
+    if (laserRaf) {
+      cancelAnimationFrame(laserRaf);
+      laserRaf = 0;
+    }
+    if (paintRaf) {
+      cancelAnimationFrame(paintRaf);
+      paintRaf = 0;
+    }
+    paintDirty = false;
+    drag = null;
+    grip.classList.remove("dragging");
+    dock.style.transform = "";
+    layers.clear();
+    staticDirty = true;
+    lastSurface = null;
+    redraw();
+    layers.clear();
+    paint();
+    applyPos();
+  };
+  resetRuntime = reset;
 
   resize();
   paint();

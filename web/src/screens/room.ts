@@ -37,7 +37,7 @@ import { clearBanner, setBanner } from "../components/banner";
 import { closeDialog, openDialog } from "../components/dialog";
 import { isPanelOpen, setPanelOpen } from "../components/panel";
 import { button } from "../components/button";
-import { initPen, togglePen } from "../pen";
+import { initPen, resetPen, togglePen } from "../pen";
 import { shareFace } from "../share-face";
 import { openSettings } from "./settings";
 import { inviteLink } from "./share";
@@ -156,6 +156,15 @@ let bInactiveFallbackTimer: number | null = null;
 let bAssignDraft = new Map<string, number>();
 /// Where the parent room id and passcode survive a reload in a child room.
 const BREAKOUT_TREE_KEY = "or.breakout.tree";
+/// One REST breakout bootstrap per WS connection, hosts only. Guests must
+/// never call `/breakout` (the server answers 403); the WS snapshot is their
+/// authority. Reset when a room is entered or left.
+let breakoutRefreshDone = false;
+let breakoutRefreshInFlight = false;
+/// Local seat's host role on the previous roster evaluation (demotion check).
+let breakoutWasHost = false;
+/// Invalidates in-flight host bootstrap after a demotion / room reset.
+let breakoutBootstrapGen = 0;
 
 export const getRoster = (): signal.RosterEntry[] => roster;
 
@@ -444,6 +453,7 @@ export async function enterRoom(id: string): Promise<void> {
   clearReactionSurfaces();
   resetWhiteboard();
   resetAnnotation();
+  resetPen();
   resetFiles();
   enterBreakoutRoom(id);
   clearTiles();
@@ -472,6 +482,7 @@ export async function enterRoom(id: string): Promise<void> {
     },
     onClose: () => {
       if (!room || room !== id || bTransitioning) return;
+      wbAbortOutbound(true);
       setConn("closed");
       setBanner(t("room.socketClosed"), "danger");
     },
@@ -486,6 +497,7 @@ export async function enterRoom(id: string): Promise<void> {
       // something stale, or the person was removed. Drop it and send them
       // through the door again — minting is the only way back in.
       room = "";
+      wbAbortOutbound(true);
       clearCredential();
       showView("view-welcome", { reset: true });
       setError("welcome-error", t("err.joinAgain"));
@@ -525,7 +537,9 @@ export async function enterRoom(id: string): Promise<void> {
   paintMicCam();
   paintFlags();
   paintLayout();
-  void refreshBreakout(id);
+  // Breakout bootstrap is host-only and waits for the first roster frame on
+  // the attached socket: a guest must never probe `/breakout` (403 + noise).
+  resetBreakoutBootstrap();
 }
 
 async function onServer(msg: signal.ServerMsg): Promise<void> {
@@ -555,6 +569,7 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       paintShareControls();
       paintStage();
       renderSharePanel();
+      maybeRefreshBreakout();
       break;
     case "peer_joined":
       if (!roster.some((p) => p.participant_id === msg.entry.participant_id)) roster.push(msg.entry);
@@ -602,6 +617,8 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       break;
     }
     case "room_ended":
+      // `leaveRoom` clears the join credential after housekeeping so a rejoin
+      // mints a fresh seat instead of replaying a dead one.
       leaveRoom(t("room.ended"));
       break;
     case "removed":
@@ -616,6 +633,7 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       // can never leave a stale badge behind.
       roster = msg.roster;
       renderRoster();
+      maybeRefreshBreakout();
       break;
     case "room_locked":
       locked = msg.locked;
@@ -2044,7 +2062,9 @@ function beginBreakoutTransition(target: breakout.TransitionTarget): void {
   media.teardownForTransition();
   resetWhiteboard();
   resetAnnotation();
+  resetPen();
   resetFiles();
+  resetBreakoutBootstrap();
   bBarrier.markMediaStopped();
   bBarrier.markFilesCleaned();
   bBarrier.markOverlayClosed();
@@ -2660,16 +2680,60 @@ function pushBreakoutHelp(alert: breakout.HelpAlert): void {
 
 /* -- REST bootstrap --------------------------------------------------------- */
 
+/** Whether the local seat is a host according to the joined roster. */
+function localIsHost(): boolean {
+  const me = getMe()?.participant_id;
+  return !!me && roster.some((p) => p.participant_id === me && p.role === "host");
+}
+
+/** Reset the once-per-connection bootstrap guard (enter/leave). */
+function resetBreakoutBootstrap(): void {
+  breakoutBootstrapGen += 1;
+  breakoutRefreshDone = false;
+  breakoutRefreshInFlight = false;
+  breakoutWasHost = false;
+}
+
+/**
+ * Fetch the REST breakout snapshot for the local host, once per connection,
+ * only after the socket is attached and the roster names this seat as host.
+ * Promoted hosts call this when their roster role changes; guests never do.
+ * A demoted host loses the cached is_host privilege immediately.
+ */
+function maybeRefreshBreakout(): void {
+  const isHost = localIsHost();
+  if (breakoutWasHost && !isHost) {
+    if (bSnapshot) bSnapshot = { ...bSnapshot, is_host: false };
+    breakoutRefreshDone = false;
+    breakoutRefreshInFlight = false;
+    breakoutBootstrapGen += 1;
+    renderBreakoutTitles();
+    renderBreakoutAssignments();
+    renderBreakout();
+    paintBreakoutTransition();
+  }
+  breakoutWasHost = isHost;
+  if (!room || !isHost || breakoutRefreshDone || breakoutRefreshInFlight) return;
+  breakoutRefreshInFlight = true;
+  const gen = breakoutBootstrapGen;
+  void refreshBreakout(room).finally(() => {
+    if (gen === breakoutBootstrapGen) breakoutRefreshInFlight = false;
+  });
+}
+
 /** Read the authoritative snapshot for `id` (the WS pushes it too; this is the
- *  reconnect-safe path and the initial paint). */
+ *  reconnect-safe path and the initial paint). Hosts only, once per connection. */
 async function refreshBreakout(id: string): Promise<void> {
+  if (breakoutRefreshDone) return;
   const held = credentialFor(id);
   if (!held) return;
+  breakoutRefreshDone = true;
+  const gen = breakoutBootstrapGen;
   try {
     const snap = await breakoutStatus(id, held.token);
-    // The tab may have moved to another room while this was in flight: a
-    // stale answer must never overwrite the new room's state.
-    if (room !== id) return;
+    // The tab may have moved to another room, or the seat was demoted, while
+    // this was in flight: a stale answer must not overwrite newer state.
+    if (room !== id || gen !== breakoutBootstrapGen) return;
     applyBreakoutSnapshot(snap);
   } catch {
     // Not fatal: the room still works, and the WS snapshot is the authority.
@@ -3050,8 +3114,10 @@ function leaveRoom(notice?: string): void {
   clearReactionSurfaces();
   resetWhiteboard();
   resetAnnotation();
+  resetPen();
   resetFiles();
   resetBreakout();
+  resetBreakoutBootstrap();
   // No chat, no unread, no raised hand, no speaking. The speaking poll is
   // stopped inside `media.teardown()` above, with the rest of the capture.
   chatLines = [];
@@ -3080,6 +3146,10 @@ function leaveRoom(notice?: string): void {
   paintHand();
   setText("p-count", "");
   setText("conn", "");
+  // Drop the seat's join credential: a rejoin from this tab (same room or a
+  // new one) must POST a fresh `/join` ticket; a stale seat token would be
+  // refused 401 on the next handshake.
+  clearCredential();
   // `reset`: the meeting is over, so "back" from settings must not reopen an
   // empty room view.
   showView("view-welcome", { reset: true });
@@ -3193,8 +3263,15 @@ let wbLiveStrokes = new Map<string, WbLiveStroke>();
 let wbLasers = new Map<string, WbLaserTrail>();
 let wbSnapshots = new Map<number, WbSnapshotAssembly>();
 let wbLastResyncAt = 0;
+/// A rollback requested a snapshot but the send failed: retry on transport.
+let wbResyncPending = false;
+let wbResyncRetryTimer: number | null = null;
 let wbMySeq = 0;
 let wbLocalZ = 0n;
+/// Next server zOrder for the board (max observed server z + 1).
+let wbAckZ = 0n;
+/// Local object/history mutation counter guarding rollback restoration.
+let wbEpoch = 0;
 let wbTool: WbToolName = "pen";
 let wbColorIdx = 0;
 let wbWidthBp = 130;
@@ -3208,6 +3285,246 @@ let wbRect: wbcodec.ContentRect = { x: 0, y: 0, w: 0, h: 0 };
 let wbCssW = 0;
 let wbCssH = 0;
 let wbWarnedSend = false;
+
+/* -- render caches / scheduling (Pillar 3) ---------------------------------- */
+// A per-surface offscreen canvas holds the committed scene, rebuilt only when
+// committed objects, geometry, surface or theme change. Live strokes/lasers
+// are drawn on top each frame; pointermove only marks dirty and schedules one
+// rAF, so a stroke never repaints the committed scene synchronously.
+let wbDirty = false;
+let wbStaticDirty = true;
+let wbStatic: HTMLCanvasElement | null = null;
+let wbStaticMaxZ: bigint | null = null;
+let wbGeneration = 0;
+let wbSorted: { gen: number; page: number; list: wbcodec.CommittedObject[] } | null = null;
+let annDirty = false;
+let annStaticDirty = true;
+let annStatic: HTMLCanvasElement | null = null;
+let annStaticMaxZ: bigint | null = null;
+let annGeneration = 0;
+let annSorted: { gen: number; list: wbcodec.CommittedObject[] } | null = null;
+let surfaceResizeRaf: number | null = null;
+
+/** Capped device pixel ratio: crisp on 2x displays, bounded on 4x devices. */
+function canvasDpr(): number {
+  return Math.min(window.devicePixelRatio || 1, 2);
+}
+
+function wbInvalidateCommitted(): void {
+  wbGeneration += 1;
+  wbSorted = null;
+  wbStaticMaxZ = null;
+  wbStaticDirty = true;
+  wbDirty = true;
+  scheduleOrPaint();
+}
+
+/**
+ * Append one new committed object to the cached static whiteboard surface
+ * instead of rebuilding the whole scene (300-stroke commit cost is O(1)).
+ * Only valid when the static cache already holds the current board geometry
+ * and page; anything else falls back to the full invalidation.
+ */
+/** Structural equality for committed canvas data (echo vs optimistic). */
+function wbSameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!wbSameValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const keys = Object.keys(ao);
+  if (keys.length !== Object.keys(bo).length) return false;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(bo, key) || !wbSameValue(ao[key], bo[key])) return false;
+  }
+  return true;
+}
+
+function wbSameObjectData(a: wbcodec.CanvasObjectData, b: wbcodec.CanvasObjectData): boolean {
+  return wbSameValue(a, b);
+}
+
+function wbAppendStaticObject(obj: wbcodec.CommittedObject): boolean {
+  if (!wbStatic || wbStaticDirty || wbCssW === 0) return false;
+  if (obj.page !== wbBoard.activePage) return true;
+  // Drawing on top is only correct when this object is at least the highest
+  // zOrder already painted on the static layer; lower z needs a full re-sort.
+  if (wbStaticMaxZ !== null && obj.zOrder < wbStaticMaxZ) return false;
+  const canvas = document.getElementById("wb-canvas") as HTMLCanvasElement | null;
+  if (!canvas || canvas.width !== wbStatic.width || canvas.height !== wbStatic.height) return false;
+  const sctx = wbStatic.getContext("2d");
+  if (!sctx) return false;
+  const dpr = canvasDpr();
+  sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  sctx.save();
+  sctx.beginPath();
+  sctx.rect(wbRect.x, wbRect.y, wbRect.w, wbRect.h);
+  sctx.clip();
+  drawWbObject(sctx, wbRect, obj.data);
+  sctx.restore();
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  wbStaticMaxZ = obj.zOrder;
+  return true;
+}
+
+/** A single object was added locally or arrived new: append or full rebuild. */
+function wbOnObjectAdded(obj: wbcodec.CommittedObject): void {
+  wbGeneration += 1;
+  wbSorted = null;
+  wbDirty = true;
+  if (!wbAppendStaticObject(obj)) {
+    wbStaticDirty = true;
+    wbStaticMaxZ = null;
+  }
+  scheduleOrPaint();
+}
+
+function annInvalidateObjects(): void {
+  annGeneration += 1;
+  annSorted = null;
+  annStaticMaxZ = null;
+  annStaticDirty = true;
+  annDirty = true;
+  scheduleOrPaint();
+}
+
+/** Append one committed annotation object to its static cache when valid. */
+function annAppendStaticObject(obj: wbcodec.CommittedObject): boolean {
+  if (!annState.active || !annCanvas || !annStatic || annStaticDirty || annCssW === 0) return false;
+  if (annStaticMaxZ !== null && obj.zOrder < annStaticMaxZ) return false;
+  if (annStatic.width !== annCanvas.width || annStatic.height !== annCanvas.height) return false;
+  const sctx = annStatic.getContext("2d");
+  if (!sctx) return false;
+  const dpr = canvasDpr();
+  sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // No clip: the old annotation renderer drew committed objects unclipped and
+  // live strokes/lasers/tags are unclipped too.
+  drawWbObject(sctx, annRect, obj.data);
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  annStaticMaxZ = obj.zOrder;
+  return true;
+}
+
+/** A single annotation object was added: append to static or rebuild once. */
+function annOnObjectAdded(obj: wbcodec.CommittedObject): void {
+  annGeneration += 1;
+  annSorted = null;
+  annDirty = true;
+  if (!annAppendStaticObject(obj)) {
+    annStaticDirty = true;
+    annStaticMaxZ = null;
+  }
+  scheduleOrPaint();
+}
+
+/** Keep the static max-z guard in step after a pure z renumber. */
+function wbRefreshStaticMaxZ(): void {
+  if (wbStaticDirty || !wbStatic) return;
+  let maxZ: bigint | null = null;
+  for (const obj of wbObjects.values()) {
+    if (obj.page !== wbBoard.activePage) continue;
+    if (maxZ === null || obj.zOrder > maxZ) maxZ = obj.zOrder;
+  }
+  wbStaticMaxZ = maxZ;
+}
+
+function annRefreshStaticMaxZ(): void {
+  if (annStaticDirty || !annStatic) return;
+  let maxZ: bigint | null = null;
+  for (const obj of annObjects.values()) {
+    if (maxZ === null || obj.zOrder > maxZ) maxZ = obj.zOrder;
+  }
+  annStaticMaxZ = maxZ;
+}
+
+/**
+ * Re-number all outstanding optimistic commits (in-flight pending first, then
+ * queued) consecutively from the server-acknowledged next z. Mutates the
+ * shared object references so undo entries and queued commits follow along,
+ * preserving their relative order (static pixels stay valid).
+ */
+function wbRenumberOutstanding(): void {
+  let z = wbAckZ;
+  let changed = false;
+  const seen = new Set<string>();
+  for (const key of wbPending.keys()) {
+    seen.add(key);
+    const obj = wbObjects.get(key);
+    if (!obj) continue;
+    if (obj.zOrder !== z) {
+      obj.zOrder = z;
+      changed = true;
+    }
+    z += 1n;
+  }
+  for (const item of wbOutbound) {
+    const commit = item.commit;
+    if (!commit || commit.plane !== "wb" || seen.has(commit.key)) continue;
+    if (wbObjects.get(commit.key) !== commit.obj) continue;
+    seen.add(commit.key);
+    if (commit.obj.zOrder !== z) {
+      commit.obj.zOrder = z;
+      changed = true;
+    }
+    z += 1n;
+  }
+  wbLocalZ = z;
+  if (changed) {
+    wbGeneration += 1;
+    wbSorted = null;
+  }
+  wbRefreshStaticMaxZ();
+}
+
+function annRenumberOutstanding(): void {
+  let z = annAckZ;
+  let changed = false;
+  const seen = new Set<string>();
+  for (const key of annPending.keys()) {
+    seen.add(key);
+    const obj = annObjects.get(key);
+    if (!obj) continue;
+    if (obj.zOrder !== z) {
+      obj.zOrder = z;
+      changed = true;
+    }
+    z += 1n;
+  }
+  for (const item of wbOutbound) {
+    const commit = item.commit;
+    if (!commit || commit.plane !== "ann" || seen.has(commit.key)) continue;
+    if (annObjects.get(commit.key) !== commit.obj) continue;
+    seen.add(commit.key);
+    if (commit.obj.zOrder !== z) {
+      commit.obj.zOrder = z;
+      changed = true;
+    }
+    z += 1n;
+  }
+  annLocalZ = z;
+  if (changed) {
+    annGeneration += 1;
+    annSorted = null;
+  }
+  annRefreshStaticMaxZ();
+}
+
+/** Coalesce all resize observers / window resizes into one rAF pass. */
+function scheduleSurfaceResize(): void {
+  if (surfaceResizeRaf !== null) return;
+  surfaceResizeRaf = requestAnimationFrame(() => {
+    surfaceResizeRaf = null;
+    sizeWbCanvas();
+    sizeAnnCanvas();
+    if (annBar && !annBar.hidden) applyAnnBarPos(annBar);
+  });
+}
 
 function wbAuthorOf(participantId: string): bigint {
   return fnv1a64(participantId);
@@ -3240,15 +3557,18 @@ type WbMediaAdapter = {
   sendCanvasMessage?: (label: wbcodec.CanvasChannel, bytes: Uint8Array) => boolean;
 };
 
-/** Encode and write one canvas message on its channel. False when dropped. */
-function wbSend(label: wbcodec.CanvasChannel, msg: wbcodec.CanvasMsg): boolean {
-  let bytes: Uint8Array;
+/** Encode one canvas message; null (with one warn) when it cannot be encoded. */
+function wbEncodeCanvas(msg: wbcodec.CanvasMsg): Uint8Array | null {
   try {
-    bytes = wbcodec.encodeCanvasMessage(msg);
+    return wbcodec.encodeCanvasMessage(msg);
   } catch (error) {
     wbWarnOnce(`not encoding ${msg.type}: ${(error as Error).message}`);
-    return false;
+    return null;
   }
+}
+
+/** Write already-encoded bytes to the canvas data channel. False when dropped. */
+function wbWriteCanvasBytes(label: wbcodec.CanvasChannel, bytes: Uint8Array): boolean {
   const adapter = media as unknown as WbMediaAdapter;
   const send = adapter.sendCanvas ?? adapter.sendCanvasMessage;
   if (!send) {
@@ -3262,22 +3582,77 @@ function wbSend(label: wbcodec.CanvasChannel, msg: wbcodec.CanvasMsg): boolean {
   }
 }
 
+/** Encode and write one canvas message on its channel. False when dropped. */
+function wbSend(label: wbcodec.CanvasChannel, msg: wbcodec.CanvasMsg): boolean {
+  const bytes = wbEncodeCanvas(msg);
+  if (!bytes) return false;
+  return wbWriteCanvasBytes(label, bytes);
+}
+
 function wbSendControl(action: wbcodec.BoardAction): boolean {
-  return wbSend("or-rel", { type: "boardControl", action });
+  // Board controls share the server's 20/s burst-10 reliable whiteboard
+  // bucket, so they queue behind commits in the paced outbound FIFO.
+  return wbQueueReliable({ type: "boardControl", action });
+}
+
+const RESYNC_RETRY_MS = 250;
+
+function wbClearResyncRetry(): void {
+  if (wbResyncRetryTimer !== null) {
+    window.clearTimeout(wbResyncRetryTimer);
+    wbResyncRetryTimer = null;
+  }
+}
+
+function wbSchedulePendingResync(): void {
+  if (!wbResyncPending || wbResyncRetryTimer !== null) return;
+  wbResyncRetryTimer = window.setTimeout(() => {
+    wbResyncRetryTimer = null;
+    if (!wbResyncPending || !room) return;
+    wbTryPendingResync();
+    if (wbResyncPending) wbSchedulePendingResync();
+  }, RESYNC_RETRY_MS);
+}
+
+function wbSendResync(): boolean {
+  if (wbSend("or-rel", { type: "resyncRequest", domain: wbcodec.RESYNC_DOMAIN_WHITEBOARD })) {
+    wbLastResyncAt = Date.now();
+    wbResyncPending = false;
+    wbClearResyncRetry();
+    return true;
+  }
+  if (wbResyncPending) wbSchedulePendingResync();
+  return false;
+}
+
+function wbRequestResyncNow(): void {
+  wbResyncPending = true;
+  wbSendResync();
+}
+
+/** Retry a failed one-shot rollback resync once the transport writes again. */
+function wbTryPendingResync(): void {
+  if (!wbResyncPending) return;
+  wbSendResync();
 }
 
 /** Ask for a snapshot, at most once per 2 s (the SFU's own resync budget). */
 function wbRequestResync(): void {
   const now = Date.now();
   if (now - wbLastResyncAt < 2000) return;
-  wbLastResyncAt = now;
-  wbSend("or-rel", { type: "resyncRequest", domain: wbcodec.RESYNC_DOMAIN_WHITEBOARD });
+  if (!wbSendResync()) wbResyncPending = true;
+  if (wbResyncPending) wbSchedulePendingResync();
 }
 
 /** Open (when closed) and resync: the late-joiner's snapshot request. */
 function wbOpenWire(): void {
   const openSent = wbBoard.open || wbSendControl({ kind: "open" });
-  const syncSent = wbSend("or-rel", { type: "resyncRequest", domain: wbcodec.RESYNC_DOMAIN_WHITEBOARD });
+  const syncSent = wbSendResync();
+  if (!syncSent) {
+    wbResyncPending = true;
+    wbSchedulePendingResync();
+  }
+  annTryPendingResync();
   if ((!openSent || !syncSent) && wbPanelOpen && wbWireAttempts < 40 && wbWireRetry === null) {
     wbWireAttempts += 1;
     wbWireRetry = window.setTimeout(() => {
@@ -3370,14 +3745,15 @@ function initWhiteboard(): void {
   });
 
   if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(() => sizeWbCanvas()).observe(byId("wb-canvas-wrap"));
+    new ResizeObserver(() => scheduleSurfaceResize()).observe(byId("wb-canvas-wrap"));
   }
-  window.addEventListener("resize", () => sizeWbCanvas());
+  window.addEventListener("resize", () => scheduleSurfaceResize());
   paintWbChrome();
 }
 
 /** Forget the board: room entered or left, no object carries over. */
 function resetWhiteboard(): void {
+  wbAbortOutbound(false);
   wbBoard = { open: false, activePage: 0, pageCount: 1, ownerId: 0n, allow: true, revision: 0n };
   wbPanelOpen = false;
   wbObjects = new Map();
@@ -3386,6 +3762,8 @@ function resetWhiteboard(): void {
   wbSnapshots = new Map();
   wbMySeq = 0;
   wbLocalZ = 0n;
+  wbAckZ = 0n;
+  wbEpoch += 1;
   wbTool = "pen";
   wbColorIdx = 0;
   wbWidthBp = 130;
@@ -3398,6 +3776,7 @@ function resetWhiteboard(): void {
     cancelAnimationFrame(wbAnimId);
     wbAnimId = null;
   }
+  wbInvalidateCommitted();
   const input = document.getElementById("wb-text-input") as HTMLInputElement | null;
   if (input) input.hidden = true;
   paintWbPanel();
@@ -3560,6 +3939,7 @@ function applyWbMsg(msg: wbcodec.CanvasMsg): void {
         allow: msg.allowParticipantsDraw,
         revision: msg.revision,
       };
+      wbInvalidateCommitted();
       if (!msg.open) wbPanelOpen = false;
       paintWbPanel();
       paintWbChrome();
@@ -3577,10 +3957,44 @@ function applyWbMsg(msg: wbcodec.CanvasMsg): void {
         data: msg.data,
       };
       const key = wbcodec.objectKey(obj.author, obj.localSeq);
+      const prev = wbObjects.get(key);
+      const prevZ = prev?.zOrder ?? null;
       wbConfirmPending(key);
       wbObjects.set(key, obj);
       wbLiveStrokes.delete(key);
-      if (msg.zOrder > wbLocalZ) wbLocalZ = msg.zOrder;
+      if (msg.zOrder >= wbAckZ) wbAckZ = msg.zOrder + 1n;
+      if (prev && prevZ !== null) {
+        let rankBefore = 0;
+        for (const [otherKey, other] of wbObjects) {
+          if (otherKey !== key && other.zOrder < prevZ) rankBefore++;
+        }
+        wbRenumberOutstanding();
+        let rankAfter = 0;
+        let tie = false;
+        for (const [otherKey, other] of wbObjects) {
+          if (otherKey === key) continue;
+          if (other.zOrder < obj.zOrder) rankAfter++;
+          else if (other.zOrder === obj.zOrder) tie = true;
+        }
+        const dataChanged = !wbSameObjectData(prev.data, obj.data);
+        const orderChanged = prevZ !== obj.zOrder && (rankBefore !== rankAfter || tie);
+        if (dataChanged || orderChanged) {
+          wbInvalidateCommitted();
+          renderWb();
+        } else {
+          // Rank-preserving z renumber: update caches only, no static rebuild.
+          wbGeneration += 1;
+          wbSorted = null;
+          wbRefreshStaticMaxZ();
+          if (wbStaticDirty) {
+            wbDirty = true;
+            scheduleOrPaint();
+          }
+        }
+        return;
+      }
+      wbRenumberOutstanding();
+      wbOnObjectAdded(obj);
       renderWb();
       return;
     }
@@ -3589,6 +4003,7 @@ function applyWbMsg(msg: wbcodec.CanvasMsg): void {
       wbConfirmPending(key);
       wbObjects.delete(key);
       wbLiveStrokes.delete(key);
+      wbInvalidateCommitted();
       renderWb();
       return;
     }
@@ -3599,6 +4014,7 @@ function applyWbMsg(msg: wbcodec.CanvasMsg): void {
         if (obj.page !== page) continue;
         if (msg.clearMode === wbcodec.CLEAR_PAGE || obj.author === msg.actorId) wbObjects.delete(key);
       }
+      wbInvalidateCommitted();
       renderWb();
       return;
     }
@@ -3683,33 +4099,87 @@ function applySnapshotStream(msgs: wbcodec.CanvasMsg[]): void {
     // the annotation layer at its revision, so anything it does not contain
     // is gone. Strictly older is stale and refused whole.
     if (state.revision < annState.revision) return;
+    annEpoch += 1;
+    const queuedAnnCommits = wbQueuedCommits("ann").filter((commit) => annObjects.get(commit.key) === commit.obj);
+    for (const timer of annPending.values()) window.clearTimeout(timer);
+    annPending.clear();
+    annAckZ = 0n;
+    annLocalZ = 0n;
     annObjects.clear();
     annLive.clear();
     annUndoStack = [];
     annRedoStack = [];
+    annInvalidateObjects();
     for (const inner of msgs) applyAnnMsg(inner);
+    const activeSession = annState.shareSession;
+    const active = annState.active;
+    wbDropStaleAnnOutbound(active, activeSession);
+    let restored = 0;
+    for (const pendingCommit of queuedAnnCommits) {
+      const { key, obj, recordUndo, session } = pendingCommit;
+      if (!active || session !== activeSession) continue;
+      if (annObjects.has(key)) continue;
+      annObjects.set(key, obj);
+      if (recordUndo) {
+        annUndoStack.push({ kind: "commit", obj });
+        if (annUndoStack.length > ANN_HISTORY_MAX) annUndoStack.shift();
+      }
+      restored += 1;
+    }
+    annRenumberOutstanding();
+    annResyncPending = false;
+    annClearResyncRetry();
+    if (restored > 0) annInvalidateObjects();
+    renderAnn();
     return;
   }
   // Strictly older is stale: the SFU sends the standalone state broadcast
   // (same revision) just before the chunks, so `<=` would refuse every
   // snapshot. A duplicate at the same revision re-applies idempotently.
   if (state?.type !== "boardStateBroadcast" || state.revision < wbBoard.revision) return;
+  wbEpoch += 1;
   // Atomic replacement, like the Rust scene's apply_board_snapshot: the
   // snapshot is the truth at its revision, so local objects and history it
-  // does not contain are gone.
+  // does not contain are gone - except commits still queued locally, which
+  // have not reached the SFU yet and must survive the snapshot.
+  const queuedCommits = wbQueuedCommits("wb").filter((commit) => wbObjects.get(commit.key) === commit.obj);
+  for (const timer of wbPending.values()) window.clearTimeout(timer);
+  wbPending.clear();
+  wbAckZ = 0n;
+  wbLocalZ = 0n;
   wbObjects.clear();
   wbLiveStrokes.clear();
   wbUndoStack = [];
   wbRedoStack = [];
+  wbInvalidateCommitted();
   for (const inner of msgs) applyWbMsg(inner);
+  for (const pendingCommit of queuedCommits) {
+    const { key, obj, recordUndo } = pendingCommit;
+    if (wbObjects.has(key)) continue;
+    wbObjects.set(key, obj);
+    if (recordUndo) {
+      wbUndoStack.push({ kind: "commit", obj });
+      if (wbUndoStack.length > WB_HISTORY_MAX) wbUndoStack.shift();
+    }
+  }
+  wbRenumberOutstanding();
+  wbResyncPending = false;
+  wbClearResyncRetry();
+  if (queuedCommits.length > 0) wbInvalidateCommitted();
+  renderWb();
 }
 
 /* -- rendering ------------------------------------------------------------------ */
 
 function wbActiveObjects(): wbcodec.CommittedObject[] {
-  return [...wbObjects.values()]
+  if (wbSorted && wbSorted.gen === wbGeneration && wbSorted.page === wbBoard.activePage) {
+    return wbSorted.list;
+  }
+  const list = [...wbObjects.values()]
     .filter((obj) => obj.page === wbBoard.activePage)
     .sort((a, b) => (a.zOrder < b.zOrder ? -1 : a.zOrder > b.zOrder ? 1 : 0));
+  wbSorted = { gen: wbGeneration, page: wbBoard.activePage, list };
+  return list;
 }
 
 function wbAuthorName(author: bigint): string {
@@ -3926,6 +4396,59 @@ function drawWbLasers(ctx: CanvasRenderingContext2D, rect: wbcodec.ContentRect):
   }
 }
 
+function drawWbStaticBase(
+  ctx: CanvasRenderingContext2D,
+  cssW: number,
+  cssH: number,
+  rect: wbcodec.ContentRect,
+): void {
+  ctx.fillStyle = "rgba(9, 9, 11, 0.14)";
+  ctx.fillRect(0, 0, cssW, cssH);
+  ctx.save();
+  ctx.globalCompositeOperation = "destination-out";
+  ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+  ctx.restore();
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rect.x, rect.y, rect.w, rect.h);
+  ctx.clip();
+  for (const obj of wbActiveObjects()) drawWbObject(ctx, rect, obj.data);
+  ctx.restore();
+}
+
+/** Remote live strokes (with author name) and the local in-progress drag. */
+function drawWbLiveLayer(ctx: CanvasRenderingContext2D, rect: wbcodec.ContentRect): void {
+  for (const live of wbLiveStrokes.values()) {
+    if (live.page !== wbBoard.activePage || live.points.length === 0) continue;
+    drawWbFreehand(ctx, rect, live.tool, live.style, live.points);
+    const first = wbScreen(rect, live.points[0] as wbcodec.NormPoint);
+    ctx.save();
+    ctx.font = "600 12px sans-serif";
+    ctx.fillStyle = "rgba(17,24,39,0.85)";
+    ctx.fillText(wbAuthorName(live.author), first.x + 8, first.y - 8);
+    ctx.restore();
+  }
+  if (wbDrag?.mode === "freehand") {
+    drawWbFreehand(ctx, rect, wbDrag.tool, wbDrag.style, wbDrag.points);
+  } else if (wbDrag?.mode === "shape") {
+    if (wbDrag.shape === "arrow") {
+      drawWbObject(ctx, rect, {
+        kind: "arrow",
+        style: wbCurrentStyle(),
+        start: wbDrag.start,
+        end: wbDrag.end,
+      });
+    } else {
+      drawWbObject(ctx, rect, {
+        kind: "rect",
+        style: wbCurrentStyle(),
+        min: { x: Math.min(wbDrag.start.x, wbDrag.end.x), y: Math.min(wbDrag.start.y, wbDrag.end.y) },
+        max: { x: Math.max(wbDrag.start.x, wbDrag.end.x), y: Math.max(wbDrag.start.y, wbDrag.end.y) },
+      });
+    }
+  }
+}
+
 function sizeWbCanvas(): void {
   const wrap = document.getElementById("wb-canvas-wrap");
   const canvas = document.getElementById("wb-canvas") as HTMLCanvasElement | null;
@@ -3933,26 +4456,98 @@ function sizeWbCanvas(): void {
   const cw = wrap.clientWidth;
   const ch = wrap.clientHeight;
   if (!cw || !ch) return;
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(cw * dpr);
-  canvas.height = Math.round(ch * dpr);
+  const dpr = canvasDpr();
+  const pw = Math.max(1, Math.round(cw * dpr));
+  const ph = Math.max(1, Math.round(ch * dpr));
+  let sizeChanged = false;
+  if (canvas.width !== pw) {
+    canvas.width = pw;
+    sizeChanged = true;
+  }
+  if (canvas.height !== ph) {
+    canvas.height = ph;
+    sizeChanged = true;
+  }
+  const rect = wbcodec.fitContain(cw, ch);
+  const geomChanged =
+    wbCssW !== cw ||
+    wbCssH !== ch ||
+    wbRect.x !== rect.x ||
+    wbRect.y !== rect.y ||
+    wbRect.w !== rect.w ||
+    wbRect.h !== rect.h;
   wbCssW = cw;
   wbCssH = ch;
-  wbRect = wbcodec.fitContain(cw, ch);
-  renderWb();
+  wbRect = rect;
+  if (sizeChanged || geomChanged) {
+    wbStaticDirty = true;
+    wbStaticMaxZ = null;
+    wbDirty = true;
+    scheduleOrPaint();
+  }
 }
 
+/** Mark the whiteboard dirty; the rAF loop paints it (coalesced per frame). */
 function renderWb(): void {
+  wbDirty = true;
+  scheduleOrPaint();
+}
+
+/** Draw the whiteboard now (pointerup / commit flush, or the rAF loop tick). */
+function renderWbNow(): void {
+  wbDirty = false;
   const canvas = document.getElementById("wb-canvas") as HTMLCanvasElement | null;
   if (!canvas || canvas.width === 0 || wbCssW === 0) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = canvasDpr();
+  if (!wbStatic) wbStatic = document.createElement("canvas");
+  if (wbStatic.width !== canvas.width || wbStatic.height !== canvas.height) {
+    wbStatic.width = canvas.width;
+    wbStatic.height = canvas.height;
+    wbStaticDirty = true;
+    wbStaticMaxZ = null;
+  }
+  if (wbStaticDirty) {
+    const sctx = wbStatic.getContext("2d");
+    if (!sctx) return;
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.clearRect(0, 0, wbStatic.width, wbStatic.height);
+    sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawWbStaticBase(sctx, wbCssW, wbCssH, wbRect);
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    const drawn = wbActiveObjects();
+    wbStaticMaxZ =
+      drawn.length > 0 ? (drawn[drawn.length - 1] as wbcodec.CommittedObject).zOrder : null;
+    wbStaticDirty = false;
+  }
+  // Committed layer: blit the cached static surface 1:1 in device pixels.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(wbStatic, 0, 0);
+  // Live layer: only in-progress strokes, drag preview and fading lasers.
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  drawWbBoard(ctx, wbCssW, wbCssH, wbRect, { live: true, lasers: true });
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(wbRect.x, wbRect.y, wbRect.w, wbRect.h);
+  ctx.clip();
+  drawWbLiveLayer(ctx, wbRect);
+  drawWbLasers(ctx, wbRect);
+  ctx.restore();
+  ctx.save();
+  ctx.strokeStyle = "#d4d4d8";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(wbRect.x + 0.5, wbRect.y + 0.5, wbRect.w - 1, wbRect.h - 1);
+  ctx.restore();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
-function wbNeedsAnim(now: number): boolean {
+/** Synchronous flush for a commit (pointerup/cancel): never waits for a rAF. */
+function flushWbNow(): void {
+  renderWbNow();
+}
+
+function wbAnimating(now: number): boolean {
   for (const trail of wbLasers.values()) {
     if (trail.page === wbBoard.activePage && now - trail.lastAt <= wbcodec.LASER_FADE_MS) return true;
   }
@@ -3961,10 +4556,13 @@ function wbNeedsAnim(now: number): boolean {
       return true;
     }
   }
-  if (wbDrag !== null) return true;
-  // The annotation layer shares this loop: its lasers fade on the same clock,
-  // its orphaned live strokes expire, its author tags time out, and a drag is
-  // animating while it lasts.
+  // An in-progress drag repaints only when it is marked dirty by a pointer
+  // event or commit, so it does not keep the rAF loop alive by itself.
+  return false;
+}
+
+/** The annotation layer's own animation predicate (decoupled from the board). */
+function annAnimating(now: number): boolean {
   for (const trail of annLasers.values()) {
     if (now - trail.lastAt <= wbcodec.LASER_FADE_MS) return true;
   }
@@ -3974,23 +4572,35 @@ function wbNeedsAnim(now: number): boolean {
   for (const tag of annTags.values()) {
     if (tag.expiresAt > now) return true;
   }
-  return annDrag !== null;
+  // A drag is dirty-driven: pointermove marks it dirty and pointerup flushes.
+  return false;
 }
 
-/** The idle loop is off: rAF runs only while lasers/live strokes/drags exist. */
-function ensureWbAnim(): void {
+/** Schedule one rAF tick; the tick paints only dirty/animating canvases. */
+function scheduleOrPaint(): void {
   if (wbAnimId !== null) return;
-  wbAnimId = requestAnimationFrame(() => {
-    wbAnimId = null;
-    pruneWbLasers(performance.now());
-    pruneWbLiveStrokes(performance.now());
-    pruneAnnLasers(performance.now());
-    pruneAnnLiveStrokes(performance.now());
-    pruneAnnTags(performance.now());
-    renderWb();
-    renderAnn();
-    if (wbNeedsAnim(performance.now())) ensureWbAnim();
-  });
+  wbAnimId = requestAnimationFrame(orPaintTick);
+}
+
+function orPaintTick(): void {
+  wbAnimId = null;
+  const now = performance.now();
+  const wbActive = wbAnimating(now);
+  const annActive = annAnimating(now);
+  pruneWbLasers(now);
+  pruneWbLiveStrokes(now);
+  pruneAnnLasers(now);
+  pruneAnnLiveStrokes(now);
+  pruneAnnTags(now);
+  if (wbDirty || wbActive) renderWbNow();
+  if (annDirty || annActive) renderAnnNow();
+  const after = performance.now();
+  if (wbAnimating(after) || annAnimating(after)) scheduleOrPaint();
+}
+
+/** The idle loop is off: rAF runs only while something is dirty or animating. */
+function ensureWbAnim(): void {
+  scheduleOrPaint();
 }
 
 /* -- local drawing -------------------------------------------------------------- */
@@ -4016,6 +4626,212 @@ const WB_PENDING_MAX = 64;
 /** Cap on each undo/redo stack, like the Rust core's 100 per page. */
 const WB_HISTORY_MAX = 100;
 
+/* -- paced reliable whiteboard outbound (mirrors the SFU bucket) ------------ */
+// The SFU allows reliable whiteboard ops (commit, erase, clear, board control)
+// at 20/s with a burst of 10 (whiteboard.rs WbPeerLimiters::rel). Sending
+// faster drops them silently until the 2 s echo rollback. Pace locally at
+// 20/s with a smaller burst of 8 so timer jitter always stays under the SFU.
+type CanvasPlane = "wb" | "ann";
+interface WbQueuedCommit {
+  plane: CanvasPlane;
+  key: string;
+  obj: wbcodec.CommittedObject;
+  recordUndo: boolean;
+  /** Annotation share session the commit belongs to (null for whiteboard). */
+  session: number | null;
+}
+interface WbQueuedWrite {
+  label: wbcodec.CanvasChannel;
+  bytes: Uint8Array;
+  type: string;
+  plane: CanvasPlane | null;
+  session: number | null;
+  commit: WbQueuedCommit | null;
+  onSent: (() => void) | null;
+  onFail: (() => void) | null;
+  failed: boolean;
+}
+
+const WB_OUTBOUND_RATE_PER_SEC = 20;
+const WB_OUTBOUND_BURST = 8;
+const WB_OUTBOUND_TOKEN_MS = 1000 / WB_OUTBOUND_RATE_PER_SEC;
+const WB_OUTBOUND_MAX = 1000;
+let wbOutbound: WbQueuedWrite[] = [];
+let wbOutboundTokens = WB_OUTBOUND_BURST;
+let wbOutboundLastRefill = 0;
+let wbOutboundTimer: number | null = null;
+
+function wbRefillOutbound(now: number): void {
+  if (wbOutboundLastRefill === 0) {
+    wbOutboundLastRefill = now;
+    return;
+  }
+  const elapsed = now - wbOutboundLastRefill;
+  if (elapsed <= 0) return;
+  wbOutboundTokens = Math.min(
+    WB_OUTBOUND_BURST,
+    wbOutboundTokens + (elapsed * WB_OUTBOUND_RATE_PER_SEC) / 1000,
+  );
+  wbOutboundLastRefill = now;
+}
+
+function wbArmOutboundTimer(minWait = 0): void {
+  if (wbOutboundTimer !== null || wbOutbound.length === 0) return;
+  const need = Math.max(0, 1 - wbOutboundTokens);
+  const wait = Math.max(1, minWait, Math.ceil(need * WB_OUTBOUND_TOKEN_MS));
+  wbOutboundTimer = window.setTimeout(() => {
+    wbOutboundTimer = null;
+    wbFlushOutbound();
+  }, wait);
+}
+
+/** Flush as many queued writes as the bucket allows, then arm one timer. */
+function wbFlushOutbound(): void {
+  if (wbOutboundTimer !== null) {
+    window.clearTimeout(wbOutboundTimer);
+    wbOutboundTimer = null;
+  }
+  if (wbOutbound.length === 0) return;
+  wbRefillOutbound(performance.now());
+  while (wbOutbound.length > 0 && wbOutboundTokens >= 1) {
+    const item = wbOutbound[0] as WbQueuedWrite;
+    const ok = wbWriteCanvasBytes(item.label, item.bytes);
+    wbOutbound.shift();
+    if (!ok) {
+      item.failed = true;
+      item.onFail?.();
+      // Back off one token interval: a transport that refused once must not
+      // cascade-drop the whole FIFO in a synchronous loop.
+      wbArmOutboundTimer(WB_OUTBOUND_TOKEN_MS);
+      return;
+    }
+    wbOutboundTokens -= 1;
+    item.onSent?.();
+    // A successful write proves the or-rel transport is usable again: retry
+    // any rollback resync that failed earlier.
+    wbTryPendingResync();
+    annTryPendingResync();
+  }
+  if (wbOutbound.length > 0) wbArmOutboundTimer();
+}
+
+/** Queue one canvas reliable write on the paced FIFO. True when accepted. */
+function wbQueueReliable(
+  msg: wbcodec.CanvasMsg,
+  opts: {
+    plane?: CanvasPlane;
+    session?: number | null;
+    commit?: WbQueuedCommit;
+    onSent?: () => void;
+    onFail?: () => void;
+  } = {},
+): boolean {
+  const bytes = wbEncodeCanvas(msg);
+  if (!bytes) {
+    opts.onFail?.();
+    return false;
+  }
+  const entry: WbQueuedWrite = {
+    label: "or-rel",
+    bytes,
+    type: msg.type,
+    plane: opts.plane ?? opts.commit?.plane ?? null,
+    session: opts.session ?? opts.commit?.session ?? null,
+    commit: opts.commit ?? null,
+    onSent: opts.onSent ?? null,
+    onFail: opts.onFail ?? null,
+    failed: false,
+  };
+  if (wbOutbound.length >= WB_OUTBOUND_MAX) {
+    const dropped = wbOutbound.shift() as WbQueuedWrite;
+    dropped.failed = true;
+    dropped.onFail?.();
+  }
+  wbOutbound.push(entry);
+  if (entry.commit) {
+    if (entry.commit.plane === "wb") wbRenumberOutstanding();
+    else annRenumberOutstanding();
+  }
+  wbFlushOutbound();
+  return !entry.failed;
+}
+
+/** Commits for one plane still sitting in the paced FIFO (not yet sent). */
+function wbQueuedCommits(plane: CanvasPlane): WbQueuedCommit[] {
+  const list: WbQueuedCommit[] = [];
+  for (const item of wbOutbound) {
+    if (item.commit && item.commit.plane === plane) list.push(item.commit);
+  }
+  return list;
+}
+
+/** Drop queued annotation-scoped writes from a stopped/old share session. */
+function wbDropStaleAnnOutbound(active: boolean, session: number): void {
+  for (let i = wbOutbound.length - 1; i >= 0; i--) {
+    const item = wbOutbound[i] as WbQueuedWrite;
+    if (item.plane !== "ann") continue;
+    if (!active || item.session !== session) {
+      item.failed = true;
+      wbOutbound.splice(i, 1);
+    }
+  }
+  if (wbOutbound.length === 0 && wbOutboundTimer !== null) {
+    window.clearTimeout(wbOutboundTimer);
+    wbOutboundTimer = null;
+  }
+}
+
+/**
+ * Drop every queued write and pending echo timer (board reset, leave,
+ * breakout transition, socket close). With `rollback`, queued and pending
+ * optimistic objects are removed and the committed scene is rebuilt once.
+ */
+function wbAbortOutbound(rollback: boolean): void {
+  wbEpoch += 1;
+  annEpoch += 1;
+  wbResyncPending = false;
+  annResyncPending = false;
+  wbClearResyncRetry();
+  annClearResyncRetry();
+  if (wbOutboundTimer !== null) {
+    window.clearTimeout(wbOutboundTimer);
+    wbOutboundTimer = null;
+  }
+  const queued = wbOutbound;
+  wbOutbound = [];
+  for (const item of queued) {
+    item.failed = true;
+    if (rollback && item.commit) {
+      if (item.commit.plane === "wb") wbObjects.delete(item.commit.key);
+      else annObjects.delete(item.commit.key);
+    }
+  }
+  for (const [key, timer] of wbPending) {
+    window.clearTimeout(timer);
+    if (rollback) wbObjects.delete(key);
+  }
+  wbPending.clear();
+  for (const [key, timer] of annPending) {
+    window.clearTimeout(timer);
+    if (rollback) annObjects.delete(key);
+  }
+  annPending.clear();
+  wbAckZ = 0n;
+  wbLocalZ = 0n;
+  annAckZ = 0n;
+  annLocalZ = 0n;
+  wbOutboundTokens = WB_OUTBOUND_BURST;
+  wbOutboundLastRefill = 0;
+  if (rollback) {
+    paintWbChrome();
+    wbInvalidateCommitted();
+    renderWb();
+    paintAnnChrome();
+    annInvalidateObjects();
+    renderAnn();
+  }
+}
+
 /** Watch one optimistic object: at the deadline it is removed and a resync
  * is requested, so a silently rejected commit cannot linger as a ghost. */
 function wbTrackPending(key: string): void {
@@ -4028,8 +4844,10 @@ function wbTrackPending(key: string): void {
     if (!wbPending.has(key)) return;
     wbPending.delete(key);
     wbObjects.delete(key);
+    wbRenumberOutstanding();
     wbRequestResync();
     paintWbChrome();
+    wbInvalidateCommitted();
     renderWb();
   }, WB_PENDING_TTL_MS);
   wbPending.set(key, timer);
@@ -4044,30 +4862,45 @@ function wbConfirmPending(key: string): void {
 }
 
 /** Send one committed object and show it at once; the broadcast reconciles z.
- * Only when the board is open, this client may draw, and the write succeeded:
- * an optimistic object the SFU will refuse must never be inserted. */
+ * The reliable write is paced on the outbound FIFO; the 2 s echo rollback
+ * timer only starts when the bytes actually reach the data channel. */
 function wbCommitObject(data: wbcodec.CanvasObjectData, seq: number, page: number, recordUndo: boolean): void {
   if (!wbBoard.open || !wbCanDraw()) return;
+  wbEpoch += 1;
   const obj: wbcodec.CommittedObject = {
     author: wbMe(),
     localSeq: seq,
-    zOrder: (wbLocalZ += 1n),
+    zOrder: wbLocalZ,
     page,
     data,
   };
-  if (!wbSend("or-rel", { type: "objectCommit", scope: wbcodec.pageScope(page), localSeq: seq, data })) {
-    return;
-  }
+  wbLocalZ += 1n;
   const key = wbcodec.objectKey(obj.author, obj.localSeq);
   wbObjects.set(key, obj);
-  wbTrackPending(key);
   if (recordUndo) {
     wbUndoStack.push({ kind: "commit", obj });
     if (wbUndoStack.length > WB_HISTORY_MAX) wbUndoStack.shift();
     wbRedoStack = [];
   }
   paintWbChrome();
+  wbOnObjectAdded(obj);
   renderWb();
+  wbQueueReliable(
+    { type: "objectCommit", scope: wbcodec.pageScope(page), localSeq: seq, data },
+    {
+      commit: { plane: "wb", key, obj, recordUndo, session: null },
+      onSent: () => wbTrackPending(key),
+      onFail: () => {
+        if (wbObjects.get(key) !== obj) return;
+        wbObjects.delete(key);
+        wbRenumberOutstanding();
+        wbRequestResyncNow();
+        paintWbChrome();
+        wbInvalidateCommitted();
+        renderWb();
+      },
+    },
+  );
 }
 
 function wbFlushDelta(drag: Extract<WbDrag, { mode: "freehand" }>): void {
@@ -4104,27 +4937,62 @@ function wbEraseAt(p: wbcodec.NormPoint): void {
   const desc = [...wbActiveObjects()].reverse();
   const hit = wbcodec.hitTestObject(desc, p, WB_ERASER_RADIUS);
   if (!hit) return;
-  const sent = wbSend("or-rel", {
-    type: "objectErase",
-    scope: wbcodec.pageScope(hit.page),
-    targetAuthor: hit.author,
-    targetSeq: hit.localSeq,
-  });
+  const key = wbcodec.objectKey(hit.author, hit.localSeq);
+  const undoEntry: WbHistory | null = hit.author === wbMe() ? { kind: "erase", obj: hit } : null;
+  const redoBefore = wbRedoStack;
+  let epochAtEnqueue = -1;
+  const sent = wbQueueReliable(
+    {
+      type: "objectErase",
+      scope: wbcodec.pageScope(hit.page),
+      targetAuthor: hit.author,
+      targetSeq: hit.localSeq,
+    },
+    {
+      onFail: () => {
+        if (epochAtEnqueue >= 0 && wbEpoch === epochAtEnqueue) {
+          if (!wbObjects.has(key)) wbObjects.set(key, hit);
+          wbRenumberOutstanding();
+          if (undoEntry) wbRemoveUndoEntry(undoEntry);
+          if (redoBefore.length > 0 && wbRedoStack.length === 0) wbRedoStack = redoBefore;
+          paintWbChrome();
+          wbInvalidateCommitted();
+          renderWb();
+        }
+        wbRequestResyncNow();
+      },
+    },
+  );
   // A local erase without a wire erase would diverge until the next snapshot.
   if (!sent) return;
-  wbObjects.delete(wbcodec.objectKey(hit.author, hit.localSeq));
-  if (hit.author === wbMe()) {
-    wbUndoStack.push({ kind: "erase", obj: hit });
+  wbEpoch += 1;
+  wbObjects.delete(key);
+  if (undoEntry) {
+    wbUndoStack.push(undoEntry);
     wbRedoStack = [];
     paintWbChrome();
   }
+  wbRenumberOutstanding();
+  wbInvalidateCommitted();
+  epochAtEnqueue = wbEpoch;
   renderWb();
+}
+
+/** Remove one specific undo entry (rollback of a failed optimistic action). */
+function wbRemoveUndoEntry(entry: WbHistory): void {
+  const idx = wbUndoStack.indexOf(entry);
+  if (idx >= 0) wbUndoStack.splice(idx, 1);
 }
 
 function wbPointerNorm(event: PointerEvent): wbcodec.NormPoint | null {
   const canvas = byId<HTMLCanvasElement>("wb-canvas");
   const box = canvas.getBoundingClientRect();
   return wbcodec.screenToNorm(wbRect, event.clientX - box.left, event.clientY - box.top);
+}
+
+/** Distance between two normalised points in surface CSS pixels. */
+function wbCssDistance(a: wbcodec.NormPoint, b: wbcodec.NormPoint): number {
+  return Math.hypot((b.x - a.x) * wbRect.w, (b.y - a.y) * wbRect.h);
 }
 
 function wbSendLaser(page: number, x: number, y: number): void {
@@ -4211,7 +5079,9 @@ function onWbPointerMove(event: PointerEvent): void {
   if (!wbDrag) return;
   if (wbDrag.mode === "freehand") {
     const last = wbDrag.points[wbDrag.points.length - 1] as wbcodec.NormPoint;
-    if (!wbcodec.sampleKept(last, p)) return;
+    // 2 CSS px distance decimation: never repaint per event, never drop the
+    // first point, and pointerup always appends the final moved point.
+    if (wbCssDistance(last, p) < 2) return;
     wbDrag.points.push(p);
     wbDrag.pending.push(p);
     if (performance.now() - wbDrag.lastFlush >= WB_SEND_INTERVAL_MS) wbFlushDelta(wbDrag);
@@ -4222,16 +5092,32 @@ function onWbPointerMove(event: PointerEvent): void {
   renderWb();
 }
 
-function onWbPointerUp(): void {
+function onWbPointerUp(event?: PointerEvent): void {
   wbErasing = false;
   if (!wbDrag) return;
   const drag = wbDrag;
   wbDrag = null;
   if (drag.mode === "freehand") {
+    // Commit the final moved sample synchronously even if down/move/up all
+    // landed inside one frame.
+    if (event) {
+      const p = wbPointerNorm(event);
+      if (p) {
+        const last = drag.points[drag.points.length - 1] as wbcodec.NormPoint;
+        if (wbCssDistance(last, p) > 0.01) {
+          drag.points.push(p);
+          drag.pending.push(p);
+        }
+      }
+    }
     wbFinishFreehand(drag);
+    flushWbNow();
     return;
   }
-  if (drag.start.x === drag.end.x && drag.start.y === drag.end.y) return;
+  if (drag.start.x === drag.end.x && drag.start.y === drag.end.y) {
+    flushWbNow();
+    return;
+  }
   const style = wbCurrentStyle();
   const seq = ++wbMySeq;
   if (drag.shape === "arrow") {
@@ -4249,6 +5135,7 @@ function onWbPointerUp(): void {
       true,
     );
   }
+  flushWbNow();
 }
 
 /* -- text tool ------------------------------------------------------------------- */
@@ -4320,34 +5207,72 @@ function closeWbTextEditor(commit: boolean): void {
  * erase). Returns the object as re-inserted, so the history entry can point
  * at the new id instead of a dead one. */
 function wbRecommit(obj: wbcodec.CommittedObject): wbcodec.CommittedObject {
+  wbEpoch += 1;
   const fresh: wbcodec.CommittedObject = {
     ...obj,
     localSeq: ++wbMySeq,
-    zOrder: (wbLocalZ += 1n),
+    zOrder: wbLocalZ,
   };
-  wbSend("or-rel", {
-    type: "objectCommit",
-    scope: wbcodec.pageScope(obj.page),
-    localSeq: fresh.localSeq,
-    data: fresh.data,
-  });
+  wbLocalZ += 1n;
   const key = wbcodec.objectKey(fresh.author, fresh.localSeq);
   wbObjects.set(key, fresh);
-  wbTrackPending(key);
+  wbOnObjectAdded(fresh);
+  renderWb();
+  wbQueueReliable(
+    {
+      type: "objectCommit",
+      scope: wbcodec.pageScope(fresh.page),
+      localSeq: fresh.localSeq,
+      data: fresh.data,
+    },
+    {
+      commit: { plane: "wb", key, obj: fresh, recordUndo: false, session: null },
+      onSent: () => wbTrackPending(key),
+      onFail: () => {
+        if (wbObjects.get(key) !== fresh) return;
+        wbObjects.delete(key);
+        wbRenumberOutstanding();
+        wbRequestResyncNow();
+        paintWbChrome();
+        wbInvalidateCommitted();
+        renderWb();
+      },
+    },
+  );
   return fresh;
 }
 
 /** Erase one of my objects by identity (the inverse of a commit). */
 function wbEraseObject(obj: wbcodec.CommittedObject): void {
   if (!wbBoard.open || !wbCanDraw()) return;
-  const sent = wbSend("or-rel", {
-    type: "objectErase",
-    scope: wbcodec.pageScope(obj.page),
-    targetAuthor: obj.author,
-    targetSeq: obj.localSeq,
-  });
+  const key = wbcodec.objectKey(obj.author, obj.localSeq);
+  let epochAtEnqueue = -1;
+  const sent = wbQueueReliable(
+    {
+      type: "objectErase",
+      scope: wbcodec.pageScope(obj.page),
+      targetAuthor: obj.author,
+      targetSeq: obj.localSeq,
+    },
+    {
+      onFail: () => {
+        if (epochAtEnqueue >= 0 && wbEpoch === epochAtEnqueue) {
+          if (!wbObjects.has(key)) wbObjects.set(key, obj);
+          wbRenumberOutstanding();
+          paintWbChrome();
+          wbInvalidateCommitted();
+          renderWb();
+        }
+        wbRequestResyncNow();
+      },
+    },
+  );
   if (!sent) return;
-  wbObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
+  wbEpoch += 1;
+  wbObjects.delete(key);
+  wbRenumberOutstanding();
+  wbInvalidateCommitted();
+  epochAtEnqueue = wbEpoch;
 }
 
 /** Whether one of my objects is still on the board. */
@@ -4357,6 +5282,7 @@ function wbObjectLive(obj: wbcodec.CommittedObject): boolean {
 
 function wbUndo(): void {
   if (!wbPanelOpen || !wbCanDraw()) return;
+  wbEpoch += 1;
   while (wbUndoStack.length > 0) {
     const entry = wbUndoStack.pop() as WbHistory;
     if (entry.kind === "commit") {
@@ -4366,7 +5292,7 @@ function wbUndo(): void {
       if (!wbObjectLive(entry.obj)) continue;
       wbEraseObject(entry.obj);
     } else if (entry.kind === "erase") {
-      entry.obj = wbRecommit(entry.obj);
+      if (!wbObjectLive(entry.obj)) entry.obj = wbRecommit(entry.obj);
     } else {
       entry.objs = entry.objs.map((obj) => (wbObjectLive(obj) ? obj : wbRecommit(obj)));
   }
@@ -4380,6 +5306,7 @@ function wbUndo(): void {
 
 function wbRedo(): void {
   if (!wbPanelOpen || !wbCanDraw()) return;
+  wbEpoch += 1;
   while (wbRedoStack.length > 0) {
     const entry = wbRedoStack.pop() as WbHistory;
     if (entry.kind === "commit") {
@@ -4406,14 +5333,42 @@ function wbClearMine(): void {
   }
   const page = wbBoard.activePage;
   const mine = [...wbObjects.values()].filter((obj) => obj.page === page && obj.author === wbMe());
-  if (!wbSend("or-rel", { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_MINE })) {
+  const undoEntry: WbHistory | null = mine.length > 0 ? { kind: "clearMine", page, objs: mine } : null;
+  const redoBefore = wbRedoStack;
+  let epochAtEnqueue = -1;
+  if (
+    !wbQueueReliable(
+      { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_MINE },
+      {
+        onFail: () => {
+          if (epochAtEnqueue >= 0 && wbEpoch === epochAtEnqueue) {
+            for (const obj of mine) {
+              const key = wbcodec.objectKey(obj.author, obj.localSeq);
+              if (!wbObjects.has(key)) wbObjects.set(key, obj);
+            }
+            wbRenumberOutstanding();
+            if (undoEntry) wbRemoveUndoEntry(undoEntry);
+            if (redoBefore.length > 0 && wbRedoStack.length === 0) wbRedoStack = redoBefore;
+            paintWbChrome();
+            wbInvalidateCommitted();
+            renderWb();
+          }
+          wbRequestResyncNow();
+        },
+      },
+    )
+  ) {
     return;
   }
+  wbEpoch += 1;
   for (const obj of mine) wbObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
-  if (mine.length > 0) {
-    wbUndoStack.push({ kind: "clearMine", page, objs: mine });
+  if (undoEntry) {
+    wbUndoStack.push(undoEntry);
     wbRedoStack = [];
   }
+  wbRenumberOutstanding();
+  wbInvalidateCommitted();
+  epochAtEnqueue = wbEpoch;
   paintWbChrome();
   renderWb();
 }
@@ -4424,9 +5379,36 @@ function wbClearPage(): void {
     return;
   }
   const page = wbBoard.activePage;
-  if (!wbSend("or-rel", { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_PAGE })) {
+  const removed: wbcodec.CommittedObject[] = [];
+  for (const obj of wbObjects.values()) {
+    if (obj.page === page) removed.push(obj);
+  }
+  const redoBefore = wbRedoStack;
+  let epochAtEnqueue = -1;
+  if (
+    !wbQueueReliable(
+      { type: "boardClear", scope: wbcodec.pageScope(page), clearMode: wbcodec.CLEAR_PAGE },
+      {
+        onFail: () => {
+          if (epochAtEnqueue >= 0 && wbEpoch === epochAtEnqueue) {
+            for (const obj of removed) {
+              const key = wbcodec.objectKey(obj.author, obj.localSeq);
+              if (!wbObjects.has(key)) wbObjects.set(key, obj);
+            }
+            wbRenumberOutstanding();
+            if (redoBefore.length > 0 && wbRedoStack.length === 0) wbRedoStack = redoBefore;
+            paintWbChrome();
+            wbInvalidateCommitted();
+            renderWb();
+          }
+          wbRequestResyncNow();
+        },
+      },
+    )
+  ) {
     return;
   }
+  wbEpoch += 1;
   for (const [key, obj] of wbObjects) {
     if (obj.page === page) wbObjects.delete(key);
   }
@@ -4434,6 +5416,9 @@ function wbClearPage(): void {
   // is per-author own-objects only - there is nothing of mine to restore
   // under their identities.
   wbRedoStack = [];
+  wbRenumberOutstanding();
+  wbInvalidateCommitted();
+  epochAtEnqueue = wbEpoch;
   paintWbChrome();
   renderWb();
 }
@@ -4712,6 +5697,8 @@ const ANN_TAG_MS = 1500;
 const ANN_PENDING_TTL_MS = 2000;
 const ANN_PENDING_MAX = 64;
 const ANN_HISTORY_MAX = 100;
+/** Annotation eraser pointermove rate limit (well inside the 20/s bucket). */
+const ANN_ERASE_POINTER_MS = 50;
 
 let annState: AnnLayerState = {
   active: false,
@@ -4730,10 +5717,15 @@ let annLastAuthor: bigint | null = null;
 let annPending = new Map<string, number>();
 let annMySeq = 0;
 let annLocalZ = 0n;
+/// Next server zOrder for the annotation layer (max observed server z + 1).
+let annAckZ = 0n;
+/// Local object/history mutation counter guarding rollback restoration.
+let annEpoch = 0;
 let annUndoStack: AnnHistory[] = [];
 let annRedoStack: AnnHistory[] = [];
 let annDrag: AnnDrag | null = null;
 let annErasing = false;
+let annErasePointerAt = 0;
 let annTextAt: wbcodec.NormPoint | null = null;
 let annCanvas: HTMLCanvasElement | null = null;
 let annBar: HTMLElement | null = null;
@@ -4750,6 +5742,9 @@ let annCssW = 0;
 let annCssH = 0;
 let annLayerVisible = true;
 let annLastResyncAt = 0;
+/// A rollback requested an annotation snapshot but the send failed.
+let annResyncPending = false;
+let annResyncRetryTimer: number | null = null;
 let annResyncPresenter: string | null = null;
 
 function annMe(): bigint {
@@ -4782,12 +5777,51 @@ function annInputEnabled(): boolean {
   return annState.active && annState.allow && !annIsPresenter();
 }
 
+function annClearResyncRetry(): void {
+  if (annResyncRetryTimer !== null) {
+    window.clearTimeout(annResyncRetryTimer);
+    annResyncRetryTimer = null;
+  }
+}
+
+function annSchedulePendingResync(): void {
+  if (!annResyncPending || annResyncRetryTimer !== null) return;
+  annResyncRetryTimer = window.setTimeout(() => {
+    annResyncRetryTimer = null;
+    if (!annResyncPending || !room) return;
+    annTryPendingResync();
+    if (annResyncPending) annSchedulePendingResync();
+  }, RESYNC_RETRY_MS);
+}
+
+function annSendResync(): boolean {
+  if (wbSend("or-rel", { type: "resyncRequest", domain: wbcodec.RESYNC_DOMAIN_SCREEN_ANNOTATION })) {
+    annLastResyncAt = Date.now();
+    annResyncPending = false;
+    annClearResyncRetry();
+    return true;
+  }
+  if (annResyncPending) annSchedulePendingResync();
+  return false;
+}
+
+function annRequestResyncNow(): void {
+  annResyncPending = true;
+  annSendResync();
+}
+
+/** Retry a failed rollback annotation resync once the transport is usable. */
+function annTryPendingResync(): void {
+  if (!annResyncPending) return;
+  annSendResync();
+}
+
 /** Ask for the annotation snapshot, at most once per 2 s (the SFU budget). */
 function annRequestResync(): void {
   const now = Date.now();
   if (now - annLastResyncAt < 2000) return;
-  annLastResyncAt = now;
-  wbSend("or-rel", { type: "resyncRequest", domain: wbcodec.RESYNC_DOMAIN_SCREEN_ANNOTATION });
+  if (!annSendResync()) annResyncPending = true;
+  if (annResyncPending) annSchedulePendingResync();
 }
 
 /** One resync per presenter slot: a share that never answers is not polled. */
@@ -4803,10 +5837,17 @@ function maybeRequestAnnState(): void {
 
 function initAnnotation(): void {
   document.addEventListener("fullscreenchange", () => syncAnnLayer());
-  window.addEventListener("resize", () => {
-    sizeAnnCanvas();
-    // The bar is clamped to the window: a resize can leave it outside.
-    if (annBar && !annBar.hidden) applyAnnBarPos(annBar);
+  window.addEventListener("resize", () => scheduleSurfaceResize());
+  // Theme switch recolours symbolic ink and is a static-cache invalidation
+  // for both wire-backed layers (the pen handles its own listener).
+  document.addEventListener("or:theme", () => {
+    wbStaticDirty = true;
+    wbStaticMaxZ = null;
+    annStaticDirty = true;
+    annStaticMaxZ = null;
+    wbDirty = true;
+    annDirty = true;
+    scheduleOrPaint();
   });
 }
 
@@ -4822,10 +5863,13 @@ function resetAnnotation(): void {
   annPending = new Map();
   annMySeq = 0;
   annLocalZ = 0n;
+  annAckZ = 0n;
+  annEpoch += 1;
   annUndoStack = [];
   annRedoStack = [];
   annDrag = null;
   annErasing = false;
+  annErasePointerAt = 0;
   annTextAt = null;
   annCanvas?.remove();
   annCanvas = null;
@@ -4837,8 +5881,8 @@ function resetAnnotation(): void {
   annObserver = null;
   annObservedTile = null;
   if (annVideoEl) {
-    annVideoEl.removeEventListener("loadedmetadata", sizeAnnCanvas);
-    annVideoEl.removeEventListener("resize", sizeAnnCanvas);
+    annVideoEl.removeEventListener("loadedmetadata", scheduleSurfaceResize);
+    annVideoEl.removeEventListener("resize", scheduleSurfaceResize);
     annVideoEl = null;
   }
   annRect = { x: 0, y: 0, w: 0, h: 0 };
@@ -4846,7 +5890,10 @@ function resetAnnotation(): void {
   annCssH = 0;
   annLayerVisible = true;
   annLastResyncAt = 0;
+  annResyncPending = false;
+  annClearResyncRetry();
   annResyncPresenter = null;
+  annInvalidateObjects();
 }
 
 /* -- mount + geometry --------------------------------------------------------- */
@@ -4857,17 +5904,35 @@ function annTile(): HTMLElement | null {
   return all.length > 0 ? (all[all.length - 1] as HTMLElement) : null;
 }
 
-/**
- * Clamp the bar's spot so the bar stays inside the screen tile AND the window,
- * in the tile's padding-box coordinates (what `left`/`top` mean here).
- */
-function annClampBar(bar: HTMLElement, x: number, y: number): { x: number; y: number } {
+interface AnnClampParams {
+  originX: number;
+  originY: number;
+  tileW: number;
+  tileH: number;
+  viewW: number;
+  viewH: number;
+  barW: number;
+  barH: number;
+}
+
+/** Snapshot once what the clamp needs, so a drag reads no layout per move. */
+function annClampSnapshot(bar: HTMLElement): AnnClampParams {
   const tile = bar.parentElement instanceof HTMLElement ? bar.parentElement : null;
   const box = tile?.getBoundingClientRect();
-  // The padding box starts at the tile's border edge plus its border, and does
-  // not move when the tile scrolls (1:1 mode).
-  const originX = (box?.left ?? 0) + (tile?.clientLeft ?? 0);
-  const originY = (box?.top ?? 0) + (tile?.clientTop ?? 0);
+  return {
+    originX: (box?.left ?? 0) + (tile?.clientLeft ?? 0),
+    originY: (box?.top ?? 0) + (tile?.clientTop ?? 0),
+    tileW: tile?.clientWidth ?? window.innerWidth,
+    tileH: tile?.clientHeight ?? window.innerHeight,
+    viewW: window.innerWidth,
+    viewH: window.innerHeight,
+    barW: bar.offsetWidth,
+    barH: bar.offsetHeight,
+  };
+}
+
+/** Pure clamp against a previously snapshotted geometry. */
+function annClampPoint(p: AnnClampParams, x: number, y: number): { x: number; y: number } {
   const axis = (v: number, origin: number, tileSize: number, viewSize: number, size: number): number => {
     // If the tile hangs off-screen, the window edge (not the tile edge) is the
     // floor; the ceiling is whichever of the two is nearer.
@@ -4876,9 +5941,17 @@ function annClampBar(bar: HTMLElement, x: number, y: number): { x: number; y: nu
     return Math.round(Math.max(min, Math.min(v, max)));
   };
   return {
-    x: axis(x, originX, tile?.clientWidth ?? window.innerWidth, window.innerWidth, bar.offsetWidth),
-    y: axis(y, originY, tile?.clientHeight ?? window.innerHeight, window.innerHeight, bar.offsetHeight),
+    x: axis(x, p.originX, p.tileW, p.viewW, p.barW),
+    y: axis(y, p.originY, p.tileH, p.viewH, p.barH),
   };
+}
+
+/**
+ * Clamp the bar's spot so the bar stays inside the screen tile AND the window,
+ * in the tile's padding-box coordinates (what `left`/`top` mean here).
+ */
+function annClampBar(bar: HTMLElement, x: number, y: number): { x: number; y: number } {
+  return annClampPoint(annClampSnapshot(bar), x, y);
 }
 
 /**
@@ -4937,17 +6010,17 @@ function syncAnnLayer(): void {
 
   const video = tile.querySelector("video");
   if (video !== annVideoEl) {
-    annVideoEl?.removeEventListener("loadedmetadata", sizeAnnCanvas);
-    annVideoEl?.removeEventListener("resize", sizeAnnCanvas);
+    annVideoEl?.removeEventListener("loadedmetadata", scheduleSurfaceResize);
+    annVideoEl?.removeEventListener("resize", scheduleSurfaceResize);
     annVideoEl = video;
-    video?.addEventListener("loadedmetadata", sizeAnnCanvas);
+    video?.addEventListener("loadedmetadata", scheduleSurfaceResize);
     // The intrinsic size can change after metadata (the SFU switches nothing
     // here, but a track replace can); the element's own resize says so.
-    video?.addEventListener("resize", sizeAnnCanvas);
+    video?.addEventListener("resize", scheduleSurfaceResize);
   }
   if (typeof ResizeObserver !== "undefined" && annObservedTile !== tile) {
     annObserver?.disconnect();
-    annObserver = new ResizeObserver(() => sizeAnnCanvas());
+    annObserver = new ResizeObserver(() => scheduleSurfaceResize());
     annObserver.observe(tile);
     annObservedTile = tile;
   }
@@ -4972,7 +6045,7 @@ function sizeAnnCanvas(): void {
   if (!canvas || !(tile instanceof HTMLElement)) return;
   if (tile.clientWidth <= 0 || tile.clientHeight <= 0) return;
   const video = tile.querySelector("video");
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = canvasDpr();
   let cssW = tile.clientWidth;
   let cssH = tile.clientHeight;
   let rect: wbcodec.ContentRect;
@@ -5001,14 +6074,37 @@ function sizeAnnCanvas(): void {
   } else {
     rect = wbcodec.fitContain(cssW, cssH);
   }
+  const geomChanged =
+    annCssW !== cssW ||
+    annCssH !== cssH ||
+    annRect.x !== rect.x ||
+    annRect.y !== rect.y ||
+    annRect.w !== rect.w ||
+    annRect.h !== rect.h;
   annCssW = cssW;
   annCssH = cssH;
   annRect = rect;
-  canvas.width = Math.max(1, Math.round(cssW * dpr));
-  canvas.height = Math.max(1, Math.round(cssH * dpr));
-  canvas.style.width = `${cssW}px`;
-  canvas.style.height = `${cssH}px`;
-  renderAnn();
+  const pw = Math.max(1, Math.round(cssW * dpr));
+  const ph = Math.max(1, Math.round(cssH * dpr));
+  let sizeChanged = false;
+  if (canvas.width !== pw) {
+    canvas.width = pw;
+    sizeChanged = true;
+  }
+  if (canvas.height !== ph) {
+    canvas.height = ph;
+    sizeChanged = true;
+  }
+  const cssWAttr = `${cssW}px`;
+  const cssHAttr = `${cssH}px`;
+  if (canvas.style.width !== cssWAttr) canvas.style.width = cssWAttr;
+  if (canvas.style.height !== cssHAttr) canvas.style.height = cssHAttr;
+  if (geomChanged || sizeChanged) {
+    annStaticDirty = true;
+    annStaticMaxZ = null;
+    annDirty = true;
+    scheduleOrPaint();
+  }
   // The pen normalises its ink to this same rect; tell it the picture moved.
   document.dispatchEvent(new CustomEvent("or:stagerect"));
 }
@@ -5039,9 +6135,12 @@ function penContentRect(stage: HTMLElement): { x: number; y: number; w: number; 
 /* -- rendering ---------------------------------------------------------------- */
 
 function annActiveObjects(): wbcodec.CommittedObject[] {
-  return [...annObjects.values()].sort((a, b) =>
+  if (annSorted && annSorted.gen === annGeneration) return annSorted.list;
+  const list = [...annObjects.values()].sort((a, b) =>
     a.zOrder < b.zOrder ? -1 : a.zOrder > b.zOrder ? 1 : 0,
   );
+  annSorted = { gen: annGeneration, list };
+  return list;
 }
 
 function pruneAnnLasers(now: number): void {
@@ -5113,16 +6212,47 @@ function drawAnnTags(ctx: CanvasRenderingContext2D): void {
   }
 }
 
+/** Mark the annotation layer dirty; the shared rAF loop paints it. */
 function renderAnn(): void {
+  annDirty = true;
+  scheduleOrPaint();
+}
+
+/** Draw the annotation layer now (commit flush or rAF tick). */
+function renderAnnNow(): void {
+  annDirty = false;
   const canvas = annCanvas;
   if (!canvas || canvas.width === 0 || annCssW === 0) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
-  const dpr = window.devicePixelRatio || 1;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, annCssW, annCssH);
+  const dpr = canvasDpr();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (!annState.active) return;
-  for (const obj of annActiveObjects()) drawWbObject(ctx, annRect, obj.data);
+  if (!annStatic) annStatic = document.createElement("canvas");
+  if (annStatic.width !== canvas.width || annStatic.height !== canvas.height) {
+    annStatic.width = canvas.width;
+    annStatic.height = canvas.height;
+    annStaticDirty = true;
+    annStaticMaxZ = null;
+  }
+  if (annStaticDirty) {
+    const sctx = annStatic.getContext("2d");
+    if (!sctx) return;
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.clearRect(0, 0, annStatic.width, annStatic.height);
+    sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const drawn = annActiveObjects();
+    for (const obj of drawn) drawWbObject(sctx, annRect, obj.data);
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    annStaticMaxZ =
+      drawn.length > 0 ? (drawn[drawn.length - 1] as wbcodec.CommittedObject).zOrder : null;
+    annStaticDirty = false;
+  }
+  // Committed layer: blit cached static 1:1 in device pixels.
+  ctx.drawImage(annStatic, 0, 0);
+  // Live layer: in-flight strokes, the local drag, lasers and author tags.
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   for (const live of annLive.values()) drawWbFreehand(ctx, annRect, live.tool, live.style, live.points);
   if (annDrag?.mode === "freehand") {
     drawWbFreehand(ctx, annRect, annDrag.tool, annDrag.style, annDrag.points);
@@ -5140,6 +6270,12 @@ function renderAnn(): void {
   }
   drawAnnLasers(ctx);
   drawAnnTags(ctx);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+/** Synchronous flush for annotation commits (pointerup/cancel). */
+function flushAnnNow(): void {
+  renderAnnNow();
 }
 
 /* -- inbound ------------------------------------------------------------------ */
@@ -5160,19 +6296,26 @@ function applyAnnMsg(msg: wbcodec.CanvasMsg): void {
       if (sessionChanged) {
         // A new share (or a stopped one) starts empty: the previous session's
         // objects and history can never name the new one.
+        annEpoch += 1;
         annObjects.clear();
         annLive.clear();
         annLasers.clear();
         annTags.clear();
+        for (const timer of annPending.values()) window.clearTimeout(timer);
+        annPending.clear();
         annUndoStack = [];
         annRedoStack = [];
         annLocalZ = 0n;
+        annAckZ = 0n;
         annDrag = null;
         annErasing = false;
+        // Stale-session queued writes must not outlive their share session.
+        wbDropStaleAnnOutbound(annState.active, annState.shareSession);
       }
       // An active state is the answer the one-shot resync was waiting for; an
       // inactive one must not re-arm it (there is nothing to ask for).
       if (msg.active) annResyncPresenter = null;
+      annInvalidateObjects();
       paintAnnChrome();
       renderAnn();
       return;
@@ -5244,12 +6387,46 @@ function applyAnnMsg(msg: wbcodec.CanvasMsg): void {
         data: msg.data,
       };
       const key = wbcodec.objectKey(obj.author, obj.localSeq);
+      const prev = annObjects.get(key);
+      const prevZ = prev?.zOrder ?? null;
       annConfirmPending(key);
       annObjects.set(key, obj);
       annLive.delete(key);
-      if (msg.zOrder > annLocalZ) annLocalZ = msg.zOrder;
+      if (msg.zOrder >= annAckZ) annAckZ = msg.zOrder + 1n;
       annTags.set(obj.author.toString(), { anchor: annAnchorOf(msg.data), expiresAt: now + ANN_TAG_MS });
       annLastAuthor = obj.author;
+      if (prev && prevZ !== null) {
+        let rankBefore = 0;
+        for (const [otherKey, other] of annObjects) {
+          if (otherKey !== key && other.zOrder < prevZ) rankBefore++;
+        }
+        annRenumberOutstanding();
+        let rankAfter = 0;
+        let tie = false;
+        for (const [otherKey, other] of annObjects) {
+          if (otherKey === key) continue;
+          if (other.zOrder < obj.zOrder) rankAfter++;
+          else if (other.zOrder === obj.zOrder) tie = true;
+        }
+        const dataChanged = !wbSameObjectData(prev.data, obj.data);
+        const orderChanged = prevZ !== obj.zOrder && (rankBefore !== rankAfter || tie);
+        if (dataChanged || orderChanged) {
+          annInvalidateObjects();
+          renderAnn();
+        } else {
+          annGeneration += 1;
+          annSorted = null;
+          annRefreshStaticMaxZ();
+          if (annStaticDirty) {
+            annDirty = true;
+            scheduleOrPaint();
+          }
+        }
+        ensureWbAnim();
+        return;
+      }
+      annRenumberOutstanding();
+      annOnObjectAdded(obj);
       ensureWbAnim();
       return;
     }
@@ -5259,6 +6436,7 @@ function applyAnnMsg(msg: wbcodec.CanvasMsg): void {
       annConfirmPending(key);
       annObjects.delete(key);
       annLive.delete(key);
+      annInvalidateObjects();
       renderAnn();
       return;
     }
@@ -5275,6 +6453,7 @@ function applyAnnMsg(msg: wbcodec.CanvasMsg): void {
       for (const [key, live] of annLive) {
         if (!keeps(live.author)) annLive.delete(key);
       }
+      annInvalidateObjects();
       renderAnn();
       return;
     }
@@ -5312,8 +6491,10 @@ function annTrackPending(key: string): void {
     if (!annPending.has(key)) return;
     annPending.delete(key);
     annObjects.delete(key);
+    annRenumberOutstanding();
     annRequestResync();
     paintAnnChrome();
+    annInvalidateObjects();
     renderAnn();
   }, ANN_PENDING_TTL_MS);
   annPending.set(key, timer);
@@ -5326,27 +6507,56 @@ function annConfirmPending(key: string): void {
   annPending.delete(key);
 }
 
-/** Send one committed object and show it at once; the broadcast reconciles z. */
+/** Drop commit undo entries pointing at a rolled-back optimistic object. */
+function annForgetCommitUndo(obj: wbcodec.CommittedObject): void {
+  for (let i = annUndoStack.length - 1; i >= 0; i--) {
+    const entry = annUndoStack[i];
+    if (entry && entry.kind === "commit" && entry.obj === obj) annUndoStack.splice(i, 1);
+  }
+}
+
+/** Send one committed object and show it at once; the broadcast reconciles z.
+ * The reliable write shares the paced or-rel FIFO with the whiteboard; the
+ * pending echo timer starts only when the bytes reach the channel. */
 function annCommitObject(data: wbcodec.CanvasObjectData, seq: number, recordUndo: boolean): void {
   if (!annCanDraw()) return;
+  annEpoch += 1;
   const obj: wbcodec.CommittedObject = {
     author: annMe(),
     localSeq: seq,
-    zOrder: (annLocalZ += 1n),
+    zOrder: annLocalZ,
     page: 0,
     data,
   };
-  if (!wbSend("or-rel", { type: "objectCommit", scope: annScope(), localSeq: seq, data })) return;
+  annLocalZ += 1n;
   const key = wbcodec.objectKey(obj.author, obj.localSeq);
   annObjects.set(key, obj);
-  annTrackPending(key);
-  if (recordUndo) {
-    annUndoStack.push({ kind: "commit", obj });
+  const undoEntry: AnnHistory | null = recordUndo ? { kind: "commit", obj } : null;
+  if (undoEntry) {
+    annUndoStack.push(undoEntry);
     if (annUndoStack.length > ANN_HISTORY_MAX) annUndoStack.shift();
     annRedoStack = [];
   }
   paintAnnChrome();
+  annOnObjectAdded(obj);
   renderAnn();
+  wbQueueReliable(
+    { type: "objectCommit", scope: annScope(), localSeq: seq, data },
+    {
+      commit: { plane: "ann", key, obj, recordUndo, session: annState.shareSession },
+      onSent: () => annTrackPending(key),
+      onFail: () => {
+        if (annObjects.get(key) !== obj) return;
+        annObjects.delete(key);
+        annRenumberOutstanding();
+        annForgetCommitUndo(obj);
+        annRequestResyncNow();
+        paintAnnChrome();
+        annInvalidateObjects();
+        renderAnn();
+      },
+    },
+  );
 }
 
 function annFlushDelta(drag: Extract<AnnDrag, { mode: "freehand" }>): void {
@@ -5381,20 +6591,49 @@ function annEraseAt(p: wbcodec.NormPoint): void {
   const candidates = annIsPresenter() ? desc : desc.filter((obj) => obj.author === annMe());
   const hit = wbcodec.hitTestObject(candidates, p, WB_ERASER_RADIUS);
   if (!hit) return;
-  const sent = wbSend("or-rel", {
-    type: "objectErase",
-    scope: annScope(),
-    targetAuthor: hit.author,
-    targetSeq: hit.localSeq,
-  });
+  const key = wbcodec.objectKey(hit.author, hit.localSeq);
+  const undoEntry: AnnHistory | null = hit.author === annMe() ? { kind: "erase", obj: hit } : null;
+  const redoBefore = annRedoStack;
+  let epochAtEnqueue = -1;
+  const sent = wbQueueReliable(
+    {
+      type: "objectErase",
+      scope: annScope(),
+      targetAuthor: hit.author,
+      targetSeq: hit.localSeq,
+    },
+    {
+      plane: "ann",
+      session: annState.shareSession,
+      onFail: () => {
+        if (epochAtEnqueue >= 0 && annEpoch === epochAtEnqueue) {
+          if (!annObjects.has(key)) annObjects.set(key, hit);
+          annRenumberOutstanding();
+          if (undoEntry) {
+            const idx = annUndoStack.indexOf(undoEntry);
+            if (idx >= 0) annUndoStack.splice(idx, 1);
+          }
+          if (redoBefore.length > 0 && annRedoStack.length === 0) annRedoStack = redoBefore;
+          paintAnnChrome();
+          annInvalidateObjects();
+          renderAnn();
+        }
+        annRequestResyncNow();
+      },
+    },
+  );
   // A local erase without a wire erase would diverge until the next snapshot.
   if (!sent) return;
-  annObjects.delete(wbcodec.objectKey(hit.author, hit.localSeq));
-  if (hit.author === annMe()) {
-    annUndoStack.push({ kind: "erase", obj: hit });
+  annEpoch += 1;
+  annObjects.delete(key);
+  if (undoEntry) {
+    annUndoStack.push(undoEntry);
     annRedoStack = [];
     paintAnnChrome();
   }
+  annRenumberOutstanding();
+  annInvalidateObjects();
+  epochAtEnqueue = annEpoch;
   renderAnn();
 }
 
@@ -5421,24 +6660,64 @@ function annSendLaser(x: number, y: number): void {
 /* -- undo / redo / clear mine --------------------------------------------------- */
 
 function annRecommit(obj: wbcodec.CommittedObject): wbcodec.CommittedObject {
-  const fresh: wbcodec.CommittedObject = { ...obj, localSeq: ++annMySeq, zOrder: (annLocalZ += 1n) };
-  wbSend("or-rel", { type: "objectCommit", scope: annScope(), localSeq: fresh.localSeq, data: fresh.data });
+  annEpoch += 1;
+  const fresh: wbcodec.CommittedObject = { ...obj, localSeq: ++annMySeq, zOrder: annLocalZ };
+  annLocalZ += 1n;
   const key = wbcodec.objectKey(fresh.author, fresh.localSeq);
   annObjects.set(key, fresh);
-  annTrackPending(key);
+  annOnObjectAdded(fresh);
+  renderAnn();
+  wbQueueReliable(
+    { type: "objectCommit", scope: annScope(), localSeq: fresh.localSeq, data: fresh.data },
+    {
+      commit: { plane: "ann", key, obj: fresh, recordUndo: false, session: annState.shareSession },
+      onSent: () => annTrackPending(key),
+      onFail: () => {
+        if (annObjects.get(key) !== fresh) return;
+        annObjects.delete(key);
+        annRenumberOutstanding();
+        annRequestResyncNow();
+        paintAnnChrome();
+        annInvalidateObjects();
+        renderAnn();
+      },
+    },
+  );
   return fresh;
 }
 
 function annEraseObject(obj: wbcodec.CommittedObject): void {
   if (!annCanDraw()) return;
-  const sent = wbSend("or-rel", {
-    type: "objectErase",
-    scope: annScope(),
-    targetAuthor: obj.author,
-    targetSeq: obj.localSeq,
-  });
+  const key = wbcodec.objectKey(obj.author, obj.localSeq);
+  let epochAtEnqueue = -1;
+  const sent = wbQueueReliable(
+    {
+      type: "objectErase",
+      scope: annScope(),
+      targetAuthor: obj.author,
+      targetSeq: obj.localSeq,
+    },
+    {
+      plane: "ann",
+      session: annState.shareSession,
+      onFail: () => {
+        if (epochAtEnqueue >= 0 && annEpoch === epochAtEnqueue) {
+          if (!annObjects.has(key)) annObjects.set(key, obj);
+          annRenumberOutstanding();
+          paintAnnChrome();
+          annInvalidateObjects();
+          renderAnn();
+        }
+        annRequestResyncNow();
+      },
+    },
+  );
   if (!sent) return;
-  annObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
+  annEpoch += 1;
+  annObjects.delete(key);
+  annRenumberOutstanding();
+  annInvalidateObjects();
+  epochAtEnqueue = annEpoch;
 }
 
 function annObjectLive(obj: wbcodec.CommittedObject): boolean {
@@ -5447,13 +6726,14 @@ function annObjectLive(obj: wbcodec.CommittedObject): boolean {
 
 function annUndo(): void {
   if (!annCanDraw()) return;
+  annEpoch += 1;
   while (annUndoStack.length > 0) {
     const entry = annUndoStack.pop() as AnnHistory;
     if (entry.kind === "commit") {
       if (!annObjectLive(entry.obj)) continue;
       annEraseObject(entry.obj);
     } else if (entry.kind === "erase") {
-      entry.obj = annRecommit(entry.obj);
+      if (!annObjectLive(entry.obj)) entry.obj = annRecommit(entry.obj);
     } else {
       entry.objs = entry.objs.map((obj) => (annObjectLive(obj) ? obj : annRecommit(obj)));
     }
@@ -5467,6 +6747,7 @@ function annUndo(): void {
 
 function annRedo(): void {
   if (!annCanDraw()) return;
+  annEpoch += 1;
   while (annRedoStack.length > 0) {
     const entry = annRedoStack.pop() as AnnHistory;
     if (entry.kind === "commit") {
@@ -5492,12 +6773,47 @@ function annClearMine(): void {
     return;
   }
   const mine = [...annObjects.values()].filter((obj) => obj.author === annMe());
-  if (!wbSend("or-rel", { type: "boardClear", scope: annScope(), clearMode: wbcodec.CLEAR_MINE })) return;
+  const undoEntry: AnnHistory | null = mine.length > 0 ? { kind: "clearMine", objs: mine } : null;
+  const redoBefore = annRedoStack;
+  let epochAtEnqueue = -1;
+  if (
+    !wbQueueReliable(
+      { type: "boardClear", scope: annScope(), clearMode: wbcodec.CLEAR_MINE },
+      {
+        plane: "ann",
+        session: annState.shareSession,
+        onFail: () => {
+          if (epochAtEnqueue >= 0 && annEpoch === epochAtEnqueue) {
+            for (const obj of mine) {
+              const key = wbcodec.objectKey(obj.author, obj.localSeq);
+              if (!annObjects.has(key)) annObjects.set(key, obj);
+            }
+            annRenumberOutstanding();
+            if (undoEntry) {
+              const idx = annUndoStack.indexOf(undoEntry);
+              if (idx >= 0) annUndoStack.splice(idx, 1);
+            }
+            if (redoBefore.length > 0 && annRedoStack.length === 0) annRedoStack = redoBefore;
+            paintAnnChrome();
+            annInvalidateObjects();
+            renderAnn();
+          }
+          annRequestResyncNow();
+        },
+      },
+    )
+  ) {
+    return;
+  }
+  annEpoch += 1;
   for (const obj of mine) annObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
-  if (mine.length > 0) {
-    annUndoStack.push({ kind: "clearMine", objs: mine });
+  if (undoEntry) {
+    annUndoStack.push(undoEntry);
     annRedoStack = [];
   }
+  annRenumberOutstanding();
+  annInvalidateObjects();
+  epochAtEnqueue = annEpoch;
   paintAnnChrome();
   renderAnn();
 }
@@ -5506,7 +6822,23 @@ function annClearMine(): void {
 
 function annSetAllow(next: boolean): void {
   if (!annIsPresenter() || !annState.active) return;
-  if (!wbSend("or-rel", { type: "annotationControl", allowViewersAnnotate: next })) return;
+  const prev = annState.allow;
+  if (
+    !wbQueueReliable(
+      { type: "annotationControl", allowViewersAnnotate: next },
+      {
+        plane: "ann",
+        session: annState.shareSession,
+        onFail: () => {
+          if (annState.allow === next) annState = { ...annState, allow: prev };
+          paintAnnChrome();
+          annRequestResyncNow();
+        },
+      },
+    )
+  ) {
+    return;
+  }
   // Optimistic; the SFU's control broadcast is the truth that follows.
   annState = { ...annState, allow: next };
   paintAnnChrome();
@@ -5514,10 +6846,37 @@ function annSetAllow(next: boolean): void {
 
 function annClearViewers(): void {
   if (!annIsPresenter() || !annState.active) return;
-  if (!wbSend("or-rel", { type: "boardClear", scope: annScope(), clearMode: wbcodec.CLEAR_VIEWERS })) return;
-  for (const [key, obj] of annObjects) {
-    if (obj.author !== annState.presenterId) annObjects.delete(key);
+  const removed = [...annObjects.values()].filter((obj) => obj.author !== annState.presenterId);
+  let epochAtEnqueue = -1;
+  if (
+    !wbQueueReliable(
+      { type: "boardClear", scope: annScope(), clearMode: wbcodec.CLEAR_VIEWERS },
+      {
+        plane: "ann",
+        session: annState.shareSession,
+        onFail: () => {
+          if (epochAtEnqueue >= 0 && annEpoch === epochAtEnqueue) {
+            for (const obj of removed) {
+              const key = wbcodec.objectKey(obj.author, obj.localSeq);
+              if (!annObjects.has(key)) annObjects.set(key, obj);
+            }
+            annRenumberOutstanding();
+            paintAnnChrome();
+            annInvalidateObjects();
+            renderAnn();
+          }
+          annRequestResyncNow();
+        },
+      },
+    )
+  ) {
+    return;
   }
+  annEpoch += 1;
+  for (const obj of removed) annObjects.delete(wbcodec.objectKey(obj.author, obj.localSeq));
+  annRenumberOutstanding();
+  annInvalidateObjects();
+  epochAtEnqueue = annEpoch;
   paintAnnChrome();
   renderAnn();
 }
@@ -5567,6 +6926,9 @@ function buildAnnBar(): HTMLElement {
   });
   grip.append(icon("grip", { size: 14 }));
   let from: { px: number; py: number; x: number; y: number } | null = null;
+  let dragClamp: AnnClampParams | null = null;
+  let dragBase: { x: number; y: number } | null = null;
+  let dragLive: { x: number; y: number } | null = null;
   const moveTo = (x: number, y: number): void => {
     annBarPos = annClampBar(bar, x, y);
     applyAnnBarPos(bar);
@@ -5575,22 +6937,40 @@ function buildAnnBar(): HTMLElement {
     if (event.button !== 0) return;
     event.preventDefault();
     grip.setPointerCapture(event.pointerId);
+    const base = annBarPos ?? { x: bar.offsetLeft, y: bar.offsetTop };
     from = {
       px: event.clientX,
       py: event.clientY,
-      x: annBarPos?.x ?? bar.offsetLeft,
-      y: annBarPos?.y ?? bar.offsetTop,
+      x: base.x,
+      y: base.y,
     };
+    dragBase = { x: bar.offsetLeft, y: bar.offsetTop };
+    // Snapshot the clamp geometry once: pointermove is pure arithmetic plus
+    // a composited transform, never a layout read.
+    dragClamp = annClampSnapshot(bar);
+    dragLive = null;
     bar.classList.add("dragging");
   });
   grip.addEventListener("pointermove", (event) => {
-    if (!from) return;
-    moveTo(from.x + event.clientX - from.px, from.y + event.clientY - from.py);
+    if (!from || !dragClamp || !dragBase) return;
+    const clamped = annClampPoint(dragClamp, from.x + event.clientX - from.px, from.y + event.clientY - from.py);
+    dragLive = clamped;
+    const dx = clamped.x - dragBase.x;
+    const dy = clamped.y - dragBase.y;
+    bar.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
   });
   const endDrag = (): void => {
     if (!from) return;
     from = null;
     bar.classList.remove("dragging");
+    if (dragLive !== null) {
+      annBarPos = dragLive;
+      dragLive = null;
+      bar.style.transform = "";
+      applyAnnBarPos(bar);
+    }
+    dragClamp = null;
+    dragBase = null;
   };
   grip.addEventListener("pointerup", endDrag);
   grip.addEventListener("pointercancel", endDrag);
@@ -5610,20 +6990,27 @@ function buildAnnBar(): HTMLElement {
   });
 
   const viewer = h("div", { class: "ann-viewer" });
-  const tools = h("div", { class: "ann-group" });
-  for (const name of ["pen", "highlighter", "arrow", "rect", "text", "laser", "eraser"] as const) {
+  const tools = h("div", { class: "ann-group ann-tools" });
+  for (const [name, iconName] of [
+    ["pen", "pen"],
+    ["highlighter", "highlighter"],
+    ["arrow", "arrowTool"],
+    ["rect", "rectTool"],
+    ["text", "textTool"],
+    ["laser", "laser"],
+    ["eraser", "eraser"],
+  ] as const) {
     const label = t(`wb.${name}`);
-    tools.append(
-      h("button", {
-        type: "button",
-        class: "btn btn-ghost ann-tool",
-        dataset: { wbTool: name },
-        "aria-pressed": "false",
-        "aria-label": label,
-        title: label,
-        text: label,
-      }),
-    );
+    const btn = h("button", {
+      type: "button",
+      class: "btn btn-ghost ann-tool ann-icon-btn",
+      dataset: { wbTool: name },
+      "aria-pressed": "false",
+      "aria-label": label,
+      title: label,
+    });
+    btn.append(icon(iconName, { size: 16 }));
+    tools.append(btn);
   }
   const colors = h("div", { class: "ann-group ann-swatches" });
   WB_COLORS.forEach((rgba, i) => {
@@ -5637,38 +7024,46 @@ function buildAnnBar(): HTMLElement {
       title: t(key),
     });
     swatch.style.setProperty("--wb-swatch", wbColorCss(rgba));
+    const dot = h("span", { class: "ann-swatch-dot", "aria-hidden": "true" });
+    swatch.append(dot);
     colors.append(swatch);
   });
-  const widths = h("div", { class: "ann-group" });
-  for (const [width, key] of [
-    [50, "wb.thin"],
-    [130, "wb.medium"],
-    [280, "wb.thick"],
+  const widths = h("div", { class: "ann-group ann-widths" });
+  for (const [width, key, px] of [
+    [50, "wb.thin", 4],
+    [130, "wb.medium", 7],
+    [280, "wb.thick", 10],
   ] as const) {
-    widths.append(
-      h("button", {
-        type: "button",
-        class: "btn btn-ghost ann-width",
-        dataset: { wbWidth: String(width) },
-        "aria-pressed": "false",
-        text: t(key),
-      }),
-    );
+    const label = t(key);
+    const btn = h("button", {
+      type: "button",
+      class: "btn btn-ghost ann-width ann-icon-btn",
+      dataset: { wbWidth: String(width) },
+      "aria-pressed": "false",
+      "aria-label": label,
+      title: label,
+    });
+    const dot = h("span", { class: "ann-width-dot", "aria-hidden": "true" });
+    dot.style.setProperty("--ann-width", `${px}px`);
+    btn.append(dot);
+    widths.append(btn);
   }
-  const actions = h("div", { class: "ann-group" });
-  for (const [action, key] of [
-    ["undo", "wb.undo"],
-    ["redo", "wb.redo"],
-    ["clearMine", "wb.clearMine"],
+  const actions = h("div", { class: "ann-group ann-actions" });
+  for (const [action, key, iconName] of [
+    ["undo", "wb.undo", "undo"],
+    ["redo", "wb.redo", "redo"],
+    ["clearMine", "wb.clearMine", "trash"],
   ] as const) {
-    actions.append(
-      h("button", {
-        type: "button",
-        class: "btn btn-ghost",
-        dataset: { annAction: action },
-        text: t(key),
-      }),
-    );
+    const label = t(key);
+    const btn = h("button", {
+      type: "button",
+      class: "btn btn-ghost ann-action ann-icon-btn",
+      dataset: { annAction: action },
+      "aria-label": label,
+      title: label,
+    });
+    btn.append(icon(iconName, { size: 16 }));
+    actions.append(btn);
   }
   viewer.append(tools, colors, widths, actions);
 
@@ -5677,6 +7072,10 @@ function buildAnnBar(): HTMLElement {
 
   bar.append(grip, viewer, viewOnly);
   bar.addEventListener("click", onAnnBarClick);
+  // The bar floats over the stage/canvas: its own interactions must never
+  // reach the drawing surface beneath it.
+  bar.addEventListener("pointerdown", (event) => event.stopPropagation());
+  bar.addEventListener("click", (event) => event.stopPropagation());
   return bar;
 }
 
@@ -5701,7 +7100,8 @@ function paintAnnChrome(): void {
   const bar = annBar;
   if (!bar) return;
   const presenter = annIsPresenter();
-  bar.hidden = !annState.active;
+  // The presenter draws from the desktop overlay and never gets a toolbar.
+  bar.hidden = !annState.active || presenter;
   // The bar's size changes with what it shows: re-clamp once it is visible.
   if (!bar.hidden) applyAnnBarPos(bar);
   const viewer = bar.querySelector<HTMLElement>(".ann-viewer");
@@ -5726,6 +7126,11 @@ function annPointerNorm(event: PointerEvent): wbcodec.NormPoint | null {
   return wbcodec.screenToNorm(annRect, event.offsetX, event.offsetY);
 }
 
+/** Distance between two annotation points in CSS pixels. */
+function annCssDistance(a: wbcodec.NormPoint, b: wbcodec.NormPoint): number {
+  return Math.hypot((b.x - a.x) * annRect.w, (b.y - a.y) * annRect.h);
+}
+
 function onAnnPointerDown(event: PointerEvent): void {
   if (!annInputEnabled()) return;
   try {
@@ -5745,6 +7150,7 @@ function onAnnPointerDown(event: PointerEvent): void {
   }
   if (wbTool === "eraser") {
     annErasing = true;
+    annErasePointerAt = performance.now();
     annEraseAt(p);
     return;
   }
@@ -5782,13 +7188,16 @@ function onAnnPointerMove(event: PointerEvent): void {
   const p = annPointerNorm(event);
   if (!p) return;
   if (annErasing && wbTool === "eraser") {
+    const now = performance.now();
+    if (now - annErasePointerAt < ANN_ERASE_POINTER_MS) return;
+    annErasePointerAt = now;
     annEraseAt(p);
     return;
   }
   if (!annDrag) return;
   if (annDrag.mode === "freehand") {
     const last = annDrag.points[annDrag.points.length - 1] as wbcodec.NormPoint;
-    if (!wbcodec.sampleKept(last, p)) return;
+    if (annCssDistance(last, p) < 2) return;
     annDrag.points.push(p);
     annDrag.pending.push(p);
     if (performance.now() - annDrag.lastFlush >= WB_SEND_INTERVAL_MS) annFlushDelta(annDrag);
@@ -5799,16 +7208,30 @@ function onAnnPointerMove(event: PointerEvent): void {
   renderAnn();
 }
 
-function onAnnPointerUp(): void {
+function onAnnPointerUp(event?: PointerEvent): void {
   annErasing = false;
   if (!annDrag) return;
   const drag = annDrag;
   annDrag = null;
   if (drag.mode === "freehand") {
+    if (event) {
+      const p = annPointerNorm(event);
+      if (p) {
+        const last = drag.points[drag.points.length - 1] as wbcodec.NormPoint;
+        if (annCssDistance(last, p) > 0.01) {
+          drag.points.push(p);
+          drag.pending.push(p);
+        }
+      }
+    }
     annFinishFreehand(drag);
+    flushAnnNow();
     return;
   }
-  if (drag.start.x === drag.end.x && drag.start.y === drag.end.y) return;
+  if (drag.start.x === drag.end.x && drag.start.y === drag.end.y) {
+    flushAnnNow();
+    return;
+  }
   const style = wbCurrentStyle();
   const seq = ++annMySeq;
   if (drag.shape === "arrow") {
@@ -5825,6 +7248,7 @@ function onAnnPointerUp(): void {
       true,
     );
   }
+  flushAnnNow();
 }
 
 /* -- text tool ------------------------------------------------------------------- */
@@ -6313,6 +7737,8 @@ function fileMaybeResync(): void {
  *  `or-rel`, so only that channel's open edge is the trigger. */
 function onFilesChannelOpen(label: string): void {
   if (label !== "or-rel") return;
+  wbTryPendingResync();
+  annTryPendingResync();
   fileMaybeResync();
 }
 

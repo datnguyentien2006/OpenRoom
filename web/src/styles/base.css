@@ -14,14 +14,16 @@
  * document sets #88888e, which clears it.
  */
 
-/* Inter, the product's typeface. The TTFs are copied into the build by
-   `web/scripts/build.mjs` from `assets/fonts` (OFL, license beside them). */
+/* Inter, the product's typeface. The web build ships the WOFF2 subsets
+   (420 glyphs incl. Vietnamese precomposed chars) copied by
+   `web/scripts/build.mjs` from `assets/fonts` (OFL license beside them).
+   The source TTFs stay in `assets/fonts` for the desktop client's embedding. */
 @font-face {
   font-family: "Inter";
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url("/fonts/Inter-Regular.ttf") format("truetype");
+  src: url("/fonts/Inter-Regular.woff2") format("woff2");
 }
 
 @font-face {
@@ -29,7 +31,7 @@
   font-style: normal;
   font-weight: 600;
   font-display: swap;
-  src: url("/fonts/Inter-SemiBold.ttf") format("truetype");
+  src: url("/fonts/Inter-SemiBold.woff2") format("woff2");
 }
 
 @font-face {
@@ -37,7 +39,7 @@
   font-style: normal;
   font-weight: 700;
   font-display: swap;
-  src: url("/fonts/Inter-Bold.ttf") format("truetype");
+  src: url("/fonts/Inter-Bold.woff2") format("woff2");
 }
 
 :root {

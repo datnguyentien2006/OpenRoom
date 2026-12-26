@@ -243,7 +243,9 @@
   font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.02em;
-  color: #ffffff;
+  /* Theme ink: black on the light header, white on the dark one. The room code
+     is plain text, so it has no hover/active/copy state to recolour. */
+  color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -392,8 +394,7 @@
   padding: 6px var(--sp-3);
   border: 1px solid rgba(255, 255, 255, 0.15);
   border-radius: var(--radius-sm);
-  background: rgba(0, 0, 0, 0.75);
-  backdrop-filter: blur(8px);
+  background: rgba(15, 23, 42, 0.72);
   color: #ffffff;
   font-size: 0.82rem;
   font-weight: 600;
@@ -547,7 +548,8 @@
 #tiles[data-layout="stage"]:not(:fullscreen) > .tile.screen {
   position: absolute;
   inset: 0;
-  z-index: 0;
+  /* No z-index here: a stacking context on the tile would trap the annotation
+     canvas (2) and bar (3) beneath the stage's pen layer (1). */
   width: auto;
   height: auto;
   aspect-ratio: auto;
@@ -568,7 +570,9 @@
    bright share without a scrim that would dim the ink layer beneath it. */
 #tiles[data-layout="stage"]:not(:fullscreen) > .tile:not(.screen) {
   position: relative;
-  z-index: 2;
+  /* Order over the share: pen (1) < annotation canvas (2) < ann bar (3) <
+     camera strip (4) < share head/dock. */
+  z-index: 4;
   flex: 0 1 156px;
   width: 156px;
   min-width: 72px;
@@ -939,19 +943,21 @@
   gap: var(--sp-2);
   justify-items: center;
   padding: var(--sp-6);
-  /* The stage is dark in both themes, so this ink is fixed rather than themed. */
-  color: #a1a1aa;
+  /* The stage metal is light in light mode and near-black in dark mode, so the
+     empty-state ink follows the theme's muted/text tokens instead of pinning a
+     dark-stage grey that fails on the light gallery. */
+  color: var(--text-muted);
   border: 1px dashed rgba(255, 255, 255, 0.25);
   border-radius: var(--radius);
   text-align: center;
 }
 
 .stage-empty strong {
-  color: #f4f4f5;
+  color: var(--text);
 }
 
 .stage-empty .muted {
-  color: #a1a1aa;
+  color: var(--text-muted);
 }
 
 /* With no tiles at all (capture failed, so not even a local one) the empty
@@ -1188,15 +1194,26 @@
 }
 
 /* The product mark over the hero, at the desktop welcome's 64 px. The share
-   hero repeats it a step smaller. */
+   hero repeats it a step smaller. The slot reserves its final box before
+   hydrateIcons() injects the SVG, so the hero does not jump on cold boot. */
 .welcome-hero .hero-mark {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 64px;
+  height: 64px;
   margin-bottom: var(--sp-4);
 }
 
 .welcome-hero .hero-mark svg {
   width: 64px;
   height: 64px;
+}
+
+#view-share .welcome-hero .hero-mark {
+  width: 48px;
+  height: 48px;
 }
 
 #view-share .welcome-hero .hero-mark svg {
@@ -1832,23 +1849,25 @@
 }
 
 /* The annotation toolbar: solid #4655D5 with white ink and no chrome edge or
-   heavy shadow - the operator's page comment. It floats over the share and is
-   dragged by its grip; room.ts keeps the spot for the session. */
+   heavy shadow - the operator's page comment. Compact icon-only row: it floats
+   over the share, is dragged by its grip, and stays one row (<=580x44 at
+   1280x800) in EN and VI including the open 344px people drawer. */
 .ann-bar {
   position: absolute;
   top: 56px;
   left: 10px;
   z-index: 3;
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: var(--sp-2) var(--sp-3);
+  gap: 2px;
   max-width: calc(100% - 20px);
-  padding: 4px 8px 4px 4px;
+  padding: 4px 6px 4px 4px;
   border: 0;
-  border-radius: 12px;
+  border-radius: 10px;
   background: #4655d5;
   color: #ffffff;
-  flex-wrap: wrap;
+  white-space: nowrap;
   box-shadow: none;
 }
 
@@ -1859,11 +1878,13 @@
 /* The drag handle: pointer-dragged, clamped to the window, keyboard-movable. */
 .ann-drag {
   display: inline-flex;
+  flex: 0 0 20px;
   align-items: center;
   justify-content: center;
-  width: 22px;
+  width: 20px;
   height: 28px;
-  border-radius: 6px;
+  padding: 0;
+  border-radius: 5px;
   color: #ffffff;
   cursor: grab;
   touch-action: none;
@@ -1888,9 +1909,20 @@
 
 .ann-viewer {
   display: flex;
-  flex-wrap: wrap;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: var(--sp-2) var(--sp-3);
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+}
+
+.ann-viewer::-webkit-scrollbar {
+  display: none;
 }
 
 .ann-viewer[hidden],
@@ -1900,51 +1932,144 @@
 
 .ann-group {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
   align-items: center;
-  gap: var(--sp-1);
+  gap: 1px;
+}
+
+/* Thin translucent dividers between compact groups. */
+.ann-viewer .ann-group + .ann-group {
+  padding-left: 4px;
+  border-left: 1px solid rgba(255, 255, 255, 0.22);
 }
 
 .ann-bar .btn {
-  min-height: 28px;
-  height: 28px;
-  padding: 0 var(--sp-2);
+  min-height: 26px;
+  height: 26px;
+  padding: 0 8px;
   border: 0;
   background: transparent;
   color: #ffffff;
-  font-size: 0.78rem;
+  font-size: 0.75rem;
+  line-height: 1;
+}
+
+.ann-bar .ann-icon-btn {
+  display: grid;
+  place-items: center;
+  flex: 0 0 25px;
+  min-width: 25px;
+  width: 25px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 7px;
+}
+
+.ann-bar .ann-icon-btn svg {
+  display: block;
+  width: 15px;
+  height: 15px;
+  flex: none;
 }
 
 .ann-bar .btn:hover:not(:disabled) {
   background: rgba(0, 0, 0, 0.18);
+  color: #ffffff;
 }
 
-/* A dark tint, not a lighter blue: white ink on it stays above AA. */
+.ann-bar .btn:active:not(:disabled) {
+  background: rgba(0, 0, 0, 0.3);
+}
+
+/* A dark tint, not a lighter blue: white ink on it stays above AA. The inset
+   white ring keeps the active tool/width visible on the flat blue bar. */
 .ann-bar .ann-tool[aria-pressed="true"],
 .ann-bar .ann-width[aria-pressed="true"] {
   background: rgba(0, 0, 0, 0.28);
   color: #ffffff;
-  box-shadow: none;
+  border-color: transparent;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.85);
+}
+
+.ann-bar .btn:disabled {
+  opacity: 0.4;
+}
+
+.ann-width-dot {
+  display: block;
+  flex: none;
+  width: var(--ann-width, 7px);
+  height: var(--ann-width, 7px);
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .ann-swatches {
-  gap: var(--sp-1);
+  gap: 4px;
 }
 
-.ann-swatch {
+/* The swatch button is a 20x28 hit target; the 14px dot inside paints the
+   colour. Scoped to .ann-bar so the whiteboard toolbar's .wb-swatch is
+   untouched. */
+.ann-bar .ann-swatch {
+  display: grid;
+  place-items: center;
+  flex: 0 0 20px;
   width: 20px;
-  height: 20px;
-  border-width: 2px;
+  height: 28px;
+  min-width: 20px;
+  min-height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.ann-bar .ann-swatch[aria-pressed="true"] {
+  box-shadow: none;
+}
+
+.ann-bar .ann-swatch-dot {
+  display: block;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--wb-swatch);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+
+.ann-bar .ann-swatch:hover .ann-swatch-dot {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85);
+}
+
+.ann-bar .ann-swatch[aria-pressed="true"] .ann-swatch-dot {
+  box-shadow: 0 0 0 2px #ffffff;
+}
+
+.ann-bar .ann-icon-btn:focus-visible,
+.ann-bar .ann-swatch:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+  border-radius: 7px;
 }
 
 .ann-viewonly {
-  padding: 3px 10px;
+  flex: 0 1 auto;
+  padding: 3px 8px;
   border: 0;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.22);
+  /* White-glass pill on the flat blue bar; 12% keeps white 11px ink >= 4.5:1. */
+  background: rgba(255, 255, 255, 0.12);
   color: #ffffff;
-  font-size: 0.76rem;
-  max-width: 340px;
+  font-size: 11px;
+  line-height: 1.2;
+  max-width: 150px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2572,23 +2697,38 @@
 
 #tiles > .tile.speaking {
   border-color: var(--red-hi);
+  box-shadow: 0 0 0 1.5px var(--red-hi), var(--shadow-1);
+}
+
+/* The ring keeps its static outer glow and breathes with a compositor-only
+   opacity/scale pulse on an inset pseudo-element instead of animating
+   box-shadow every frame. */
+#tiles > .tile.speaking::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border: 2px solid var(--red-hi);
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0.95;
+  transform: scale(1);
   animation: speakBreathRed 3.2s var(--ease-slow) infinite;
 }
 
 @keyframes speakBreathRed {
-  0%, 100% { box-shadow: 0 0 0 1.5px var(--red-hi), var(--shadow-1); }
-  50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--red-hi) 40%, transparent), var(--shadow-1); }
+  0%, 100% { opacity: 0.95; transform: scale(1); }
+  50% { opacity: 0.2; transform: scale(0.985); }
 }
 
 #tiles > .tile .tile-name {
   padding: 5px 11px;
   border-radius: 999px;
   border-color: var(--tile-name-border);
-  background: var(--tile-name-surface);
-  color: var(--tile-name-ink);
+  background: rgba(15, 23, 42, 0.72);
+  color: #ffffff;
   font-size: 12px;
   font-weight: 600;
-  backdrop-filter: blur(12px);
 }
 
 #tiles > .tile .tile-flags svg,
@@ -3023,9 +3163,9 @@
 }
 
 @keyframes mercuryDrift {
-  0% { transform: translate(-6%, 2%) rotate(0deg) scale(1); border-radius: 42% 58% 55% 45% / 48% 42% 58% 52%; }
-  50% { transform: translate(4%, -4%) rotate(12deg) scale(1.08); border-radius: 55% 45% 40% 60% / 55% 60% 40% 45%; }
-  100% { transform: translate(6%, 4%) rotate(4deg) scale(1.12); border-radius: 48% 52% 60% 40% / 42% 55% 45% 58%; }
+  0% { transform: translate(-6%, 2%) rotate(0deg) scale(1); }
+  50% { transform: translate(4%, -4%) rotate(12deg) scale(1.08); }
+  100% { transform: translate(6%, 4%) rotate(4deg) scale(1.12); }
 }
 
 /* -- 9. QR frame ------------------------------------------------------------ */

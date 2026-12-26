@@ -6,12 +6,12 @@
 //   1. src/identity.gen.ts   — the product name, read from IDENTITY.toml
 //   2. dist/main.js          — the TS bundle (esbuild, minified)
 //   3. dist/main.css         — the stylesheet bundle (esbuild inlines @import)
-//   4. dist/fonts/           — Inter, copied from the shared assets/fonts
-//   5. dist/index.html       — the shell, with the real product name substituted
+//   4. dist/fonts/           — Inter WOFF2 subsets + OFL, copied from assets/fonts
+//   5. dist/index.html       — the shell, minified, with the real product name
 //
 // dist/ is gitignored; it is an artefact, never a source of truth.
 
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
 import { readIdentity, webDir } from "./identity.mjs";
@@ -20,6 +20,68 @@ const { displayName, codename } = readIdentity();
 const src = join(webDir, "src");
 const dist = join(webDir, "dist");
 mkdirSync(dist, { recursive: true });
+
+const RAW_ELEMENTS = new Set(["pre", "textarea", "script", "style", "svg"]);
+
+/**
+ * Conservative HTML minifier: strip comments, collapse whitespace runs in text
+ * nodes, and leave tags plus raw-text element contents untouched. A tokenizer
+ * (not regexes over the whole document) keeps quoted attributes and inline
+ * scripts/styles/SVGs/pre/textarea exact.
+ */
+function minifyHtml(html) {
+  let out = "";
+  let i = 0;
+  while (i < html.length) {
+    if (html.startsWith("<!--", i)) {
+      const end = html.indexOf("-->", i + 4);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    if (html[i] === "<") {
+      // Scan one tag, respecting quoted attribute values so a ">" inside an
+      // attribute cannot terminate it early. Tag content is copied verbatim.
+      let j = i + 1;
+      let quote = "";
+      while (j < html.length) {
+        const ch = html[j];
+        if (quote) {
+          if (ch === quote) quote = "";
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === ">") {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      const tag = html.slice(i, j);
+      out += tag;
+      i = j;
+      const name = /^<\s*([a-zA-Z][\w:-]*)/.exec(tag)?.[1]?.toLowerCase();
+      const closing = /^<\s*\//.test(tag);
+      const selfClosing = /\/\s*>$/.test(tag);
+      if (name && !closing && !selfClosing && RAW_ELEMENTS.has(name)) {
+        const close = new RegExp(`</${name}\\s*>`, "i");
+        const rest = html.slice(i);
+        const match = close.exec(rest);
+        if (!match) {
+          out += rest;
+          break;
+        }
+        const end = i + match.index + match[0].length;
+        out += html.slice(i, end);
+        i = end;
+      }
+      continue;
+    }
+    const next = html.indexOf("<", i);
+    const end = next === -1 ? html.length : next;
+    out += html.slice(i, end).replace(/\s+/g, " ");
+    i = end;
+  }
+  return out;
+}
 
 // 1. the identity module (generated — do not edit by hand)
 writeFileSync(
@@ -49,17 +111,18 @@ await build({
   external: ["/fonts/*"],
 });
 
-// 3. the fonts: the same files the desktop client embeds
+// 3. the fonts: web ships WOFF2 subsets + OFL only (TTFs stay for desktop)
 const fontsSrc = join(webDir, "..", "assets", "fonts");
 const fontsOut = join(dist, "fonts");
+rmSync(fontsOut, { recursive: true, force: true });
 mkdirSync(fontsOut, { recursive: true });
-for (const file of ["Inter-Regular.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf", "OFL.txt"]) {
+for (const file of ["Inter-Regular.woff2", "Inter-SemiBold.woff2", "Inter-Bold.woff2", "OFL.txt"]) {
   copyFileSync(join(fontsSrc, file), join(fontsOut, file));
 }
 
-// 4. the HTML shell
+// 4. the HTML shell: minify the template, then substitute the identity tokens
 const template = readFileSync(join(webDir, "index.html"), "utf8");
-const html = template
+const html = minifyHtml(template)
   .replaceAll("{{PRODUCT_NAME}}", displayName)
   .replaceAll("{{PRODUCT_CODENAME}}", codename);
 writeFileSync(join(dist, "index.html"), html);
