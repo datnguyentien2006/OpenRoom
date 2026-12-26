@@ -27,16 +27,18 @@
 //! the measured CPU and the decoders, both of which live here. The screen sets a
 //! tile's priority and reads the policy's decision back out of the snapshot.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use iced::futures::Stream;
-use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
+use iced::futures::channel::mpsc as fmpsc;
 
 use openroom_client_core::http::{Api, ApiError, OfferKind, TcpTransport};
 use openroom_client_core::join::JoinFailure;
@@ -110,7 +112,7 @@ fn note_channel_ready(
 /// Forward drained channel happenings to the UI: reactions as themselves,
 /// opens/closes as one merged [`Event::DataChannelsReady`] per change.
 fn forward_channel_events(
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     ready: &ChannelReadyState,
     happenings: Vec<ChannelEvent>,
 ) {
@@ -121,26 +123,26 @@ fn forward_channel_events(
                 kind,
                 seq,
             } => {
-                let _ = events.unbounded_send(Event::ReactionReceived {
+                events.send(Event::ReactionReceived {
                     sender_id,
                     kind,
                     seq,
                 });
             }
             ChannelEvent::Canvas(msg) => {
-                let _ = events.unbounded_send(Event::Canvas(msg));
+                events.send(Event::Canvas(msg));
             }
             ChannelEvent::Files(msg) => {
-                let _ = events.unbounded_send(Event::Files(msg));
+                events.send(Event::Files(msg));
             }
             ChannelEvent::Open { kind } => {
                 if let Some((rt, rel, files)) = note_channel_ready(ready, kind, true) {
-                    let _ = events.unbounded_send(Event::DataChannelsReady { rt, rel, files });
+                    events.send(Event::DataChannelsReady { rt, rel, files });
                 }
             }
             ChannelEvent::Close { kind } => {
                 if let Some((rt, rel, files)) = note_channel_ready(ready, kind, false) {
-                    let _ = events.unbounded_send(Event::DataChannelsReady { rt, rel, files });
+                    events.send(Event::DataChannelsReady { rt, rel, files });
                 }
             }
         }
@@ -367,12 +369,12 @@ fn read_screen_control(path: &std::path::Path) -> Option<bool> {
 fn set_self_mic<T: FnMut(bool)>(
     path: &mut SendPath,
     tell: &mut T,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     muted: bool,
 ) {
     path.mic_mut().set_self_muted(muted);
     tell(path.mic().self_muted());
-    let _ = events.unbounded_send(Event::Mic(mic_reply(path)));
+    events.send(Event::Mic(mic_reply(path)));
 }
 
 /// Why a switch fell back off the device that was asked for. A reopen driven by
@@ -484,7 +486,7 @@ fn switch_mic(
     output_delay: &AtomicU64,
     mic_level: &MicLevel,
     aec_enabled: &Arc<AtomicBool>,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     on_loss: bool,
 ) -> Option<DeviceSelection> {
     let switched = build_switched_capture(sel, on_loss);
@@ -528,7 +530,7 @@ fn switch_mic(
                 );
             }
             if let Some(reason) = switched.fallback {
-                let _ = events.unbounded_send(Event::DeviceNotice {
+                events.send(Event::DeviceNotice {
                     kind: DeviceKind::Mic,
                     reason,
                     selection: Some(switched.effective.clone()),
@@ -538,7 +540,7 @@ fn switch_mic(
         }
         Err(e) => {
             tracing::warn!(error = %e, "microphone switch rejected; keeping the current device");
-            let _ = events.unbounded_send(Event::DeviceNotice {
+            events.send(Event::DeviceNotice {
                 kind: DeviceKind::Mic,
                 reason: FallbackReason::OpenFailed,
                 selection: Some(current.clone()),
@@ -599,6 +601,16 @@ const SNAPSHOT_EVERY: Duration = Duration::from_millis(500);
 /// half-second cadence as the stats snapshot: a Stage that changes hands this
 /// late is still immediate to a person watching.
 const SHARE_POLL: Duration = Duration::from_millis(500);
+
+/// How long a roster change waits before the subscriber is re-offered. The
+/// SFU pins a subscriber's routes at accept, so a changed publisher list (a
+/// late Web join, a reload/rejoin with a new participant id) needs a fresh
+/// subscriber offer; the debounce coalesces a burst of roster frames into one
+/// offer and the latest roster always wins.
+const ROSTER_REBUILD_DEBOUNCE: Duration = Duration::from_millis(400);
+/// How long a failed subscriber roster rebuild waits before retrying. The
+/// current pipeline keeps running meanwhile.
+const ROSTER_REBUILD_RETRY: Duration = Duration::from_secs(1);
 
 /// How often a promoted presenter screen with no decoded picture yet is
 /// re-asked for a keyframe: the promotion ask is once, so a screen held
@@ -1504,7 +1516,7 @@ struct SendSetup {
     /// output callbacks have run — not at open.
     output_delay: Arc<AtomicU64>,
     recorder: Option<openroom_client_media::record::Recorder>,
-    events: UnboundedSender<Event>,
+    events: EventSink,
     mic_signals: Arc<openroom_client_media::seat::MicSignals>,
     outbox: openroom_client_media::seat::Outbox,
     /// The keyframe mask shared with the video encoder thread. `Some` offers the
@@ -2015,7 +2027,7 @@ fn send_pass<Se, T>(
     mic_signals: &openroom_client_media::seat::MicSignals,
     report_mic: bool,
     mic_level: &MicLevel,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     tell: &mut T,
     state: &mut SendState,
 ) -> SendStep
@@ -2145,7 +2157,7 @@ where
         // follows the policy; only a publisher that carries a microphone reports
         // one (the data-only publisher has no audio m-line).
         if report_mic {
-            let _ = events.unbounded_send(Event::Mic(mic_reply(path)));
+            events.send(Event::Mic(mic_reply(path)));
         }
     }
 
@@ -2322,7 +2334,7 @@ fn send_worker(
     // that carries no microphone reports none; the data-only publisher is the
     // one such leg.
     if reports_mic(&mode, mic_signals.mode().is_some()) {
-        let _ = events.unbounded_send(Event::Mic(mic_reply(&path)));
+        events.send(Event::Mic(mic_reply(&path)));
     }
     if ready.send(Ok(())).is_err() {
         return;
@@ -2482,7 +2494,7 @@ fn data_only_worker(
 /// Turn a share notice into the dock's state. One place, so the started,
 /// stopped, closed-window and failed arms cannot disagree about what `control`
 /// means, and only the closed-window arm sets `target_closed`.
-fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
+fn report_screen(notice: &ShareNotice, events: &EventSink) {
     let reply = match notice {
         ShareNotice::Started => ScreenReply {
             sharing: true,
@@ -2552,7 +2564,7 @@ fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
             tab_closed: false,
         },
     };
-    let _ = events.unbounded_send(Event::Screen(reply));
+    events.send(Event::Screen(reply));
 }
 
 /// How long a stopped system-audio capture is given to fade out before it is
@@ -2598,7 +2610,7 @@ fn service_loopback(
     want: bool,
     want_prev: &mut bool,
     error: &mut Option<String>,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     reported: &mut Option<ShareAudioReply>,
     stop_since: &mut Option<Instant>,
 ) {
@@ -2667,7 +2679,7 @@ fn service_loopback(
     };
     if reported.as_ref() != Some(&reply) {
         *reported = Some(reply.clone());
-        let _ = events.unbounded_send(Event::ShareAudio(reply));
+        events.send(Event::ShareAudio(reply));
     }
 }
 
@@ -2751,7 +2763,7 @@ fn apply_share<F: Floor + Send + Sync + 'static>(
     screen: Option<&mut ScreenRuntime<F>>,
     on: bool,
     target: CaptureTarget,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
 ) {
     let mut notify = |notice: ShareNotice| report_screen(&notice, events);
     match (screen, on) {
@@ -2759,7 +2771,7 @@ fn apply_share<F: Floor + Send + Sync + 'static>(
             // The claim is an HTTP round trip on the floor thread; until its
             // answer lands the dock reports the in-flight state and refuses
             // another press, so a double click cannot queue two claims.
-            let _ = events.unbounded_send(Event::Screen(share_claiming()));
+            events.send(Event::Screen(share_claiming()));
             runtime.start(target, &mut notify);
         }
         (Some(runtime), false) => runtime.stop(&mut notify),
@@ -2767,7 +2779,7 @@ fn apply_share<F: Floor + Send + Sync + 'static>(
         // saying so is what keeps the control honest if a command ever
         // arrives anyway.
         (None, _) => {
-            let _ = events.unbounded_send(Event::Screen(ScreenReply {
+            events.send(Event::Screen(ScreenReply {
                 sharing: false,
                 claiming: false,
                 control: false,
@@ -3011,7 +3023,7 @@ fn build_publisher(
     aec_enabled: &Arc<AtomicBool>,
     ns_enabled: &Arc<AtomicBool>,
     hw_policy: &HwPolicyAtomic,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     transport_stats: &Arc<Mutex<TransportStats>>,
 ) -> Result<BuiltPublisher, String> {
     let (capture, mic_effective): (Box<dyn AudioCapture>, DeviceSelection) = match mode {
@@ -3036,7 +3048,7 @@ fn build_publisher(
         Publish::Product => {
             let switched = build_switched_capture(mic_sel, false);
             if let Some(reason) = switched.fallback {
-                let _ = events.unbounded_send(Event::DeviceNotice {
+                events.send(Event::DeviceNotice {
                     kind: DeviceKind::Mic,
                     reason,
                     selection: Some(switched.effective.clone()),
@@ -3387,6 +3399,15 @@ pub enum Event {
         rtt_ms: Option<f32>,
         loss_pct: Option<f32>,
     },
+    /// A new picture (or a cleared frame buffer / local preview) was
+    /// published into the shared frame buffer. Carries the shared frame
+    /// generation only: what the UI draws is read from the buffer itself.
+    /// Periodic and latest-wins, like `Snapshot`/`NetQuality`: coalesced so a
+    /// stalled UI wakes once with the newest generation rather than building
+    /// a backlog of stale nudges. This is the live meeting's presentation
+    /// wake — one message (and therefore one redraw) per new picture — instead
+    /// of a continuous per-vsync redraw pump.
+    VideoFrame { generation: u64 },
     /// W2-L16: a reconnect attempt is in flight (or a new one was
     /// scheduled). Emitted when the attempt number changes.
     Reconnecting { attempt: u32 },
@@ -3461,13 +3482,254 @@ pub enum Event {
     BreakoutError(String),
 }
 
+/// Capacity of the bounded control-event queue between the media thread and
+/// the UI. Control/state-transition events are small and rare; 256 gives the
+/// UI a wide buffer while still bounding memory if it stalls.
+const EVENT_CONTROL_CAP: usize = 256;
+
+/// The latest-wins mail slots for periodic media events.
+///
+/// `Snapshot`, `NetQuality` and `VideoFrame` describe "current state", not a
+/// history: a newer value supersedes an unread one, so each has a single slot
+/// rather than a queue entry. A stalled UI therefore reads the newest value
+/// when it resumes instead of accumulating every tick.
+#[derive(Default)]
+struct PeriodicSlots {
+    snapshot: Option<Event>,
+    quality: Option<Event>,
+    video_frame: Option<Event>,
+}
+
+/// The sending ends held under one lock: the futures bounded `Sender::try_send`
+/// takes `&mut self`, and both calls are non-blocking so the short mutex is
+/// never held across anything that could stall.
+struct EventSenders {
+    control: fmpsc::Sender<Event>,
+    wake: fmpsc::Sender<()>,
+}
+
+struct EventShared {
+    senders: Mutex<EventSenders>,
+    slots: Mutex<PeriodicSlots>,
+    /// Control events dropped because the bounded queue was full (newest
+    /// dropped, never blocking the media thread).
+    dropped_control: AtomicU64,
+    /// Periodic updates superseded by a newer one before the UI read them.
+    coalesced: AtomicU64,
+}
+
+/// The media thread's non-blocking event sink.
+///
+/// Periodic status ([`Event::Snapshot`], [`Event::NetQuality`],
+/// [`Event::VideoFrame`]) goes to latest-wins slots and wakes the UI's stream
+/// with a one-slot wake token; every other event is a state transition
+/// (`Failed`, `Reseated`, `Share`, `Room`, `Camera`, ...) and is delivered in
+/// order through a bounded queue with `try_send`. Sending never blocks and
+/// never allocates unboundedly.
+#[derive(Clone)]
+pub(crate) struct EventSink {
+    shared: Arc<EventShared>,
+}
+
+impl EventSink {
+    /// Route one event: periodic status coalesces, control events queue in
+    /// order. Never blocks and never panics.
+    fn send(&self, event: Event) {
+        let periodic = matches!(
+            event,
+            Event::Snapshot(_) | Event::NetQuality { .. } | Event::VideoFrame { .. }
+        );
+        if periodic {
+            let replaced = {
+                let mut slots = self.shared.slots.lock().unwrap_or_else(|e| e.into_inner());
+                let slot = match event {
+                    Event::Snapshot(_) => &mut slots.snapshot,
+                    Event::NetQuality { .. } => &mut slots.quality,
+                    _ => &mut slots.video_frame,
+                };
+                slot.replace(event).is_some()
+            };
+            if replaced {
+                self.shared.coalesced.fetch_add(1, Ordering::Relaxed);
+            }
+            // A full wake slot already has a wake pending for this state.
+            let mut senders = self
+                .shared
+                .senders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = senders.wake.try_send(());
+        } else {
+            let mut senders = self
+                .shared
+                .senders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if senders.control.try_send(event).is_err() {
+                let dropped = self.shared.dropped_control.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped == 1 || dropped.is_multiple_of(1024) {
+                    tracing::warn!(
+                        dropped_control = dropped,
+                        "media control-event queue full; dropping newest event"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Bump-free periodic nudge for a new picture generation (see
+    /// [`Event::VideoFrame`]).
+    fn video_frame(&self, generation: u64) {
+        self.send(Event::VideoFrame { generation });
+    }
+
+    #[cfg(test)]
+    fn dropped_control(&self) -> u64 {
+        self.shared.dropped_control.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn coalesced(&self) -> u64 {
+        self.shared.coalesced.load(Ordering::Relaxed)
+    }
+}
+
+/// The UI's receiving end of [`EventSink`]: the bounded control queue, the
+/// wake signal and the periodic slots, exposed as a single stream (or a
+/// non-blocking `try_recv` in tests).
+pub(crate) struct EventInbox {
+    control: fmpsc::Receiver<Event>,
+    wake: fmpsc::Receiver<()>,
+    shared: Arc<EventShared>,
+    pending: VecDeque<Event>,
+}
+
+impl EventInbox {
+    /// Take the next event without blocking: queued control events in order
+    /// first, then the latest periodic values. `None` when nothing is waiting.
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> Option<Event> {
+        if let Some(event) = self.pending.pop_front() {
+            return Some(event);
+        }
+        if let Ok(event) = self.control.try_recv() {
+            return Some(event);
+        }
+        let mut slots = self.shared.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .snapshot
+            .take()
+            .or_else(|| slots.quality.take())
+            .or_else(|| slots.video_frame.take())
+    }
+
+    #[cfg(test)]
+    fn dropped_control(&self) -> u64 {
+        self.shared.dropped_control.load(Ordering::Relaxed)
+    }
+}
+
+impl Stream for EventInbox {
+    type Item = Event;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        let this = self.get_mut();
+        if let Some(event) = this.pending.pop_front() {
+            return Poll::Ready(Some(event));
+        }
+        // Drain the wake tokens first; a wake only means "look at the slots",
+        // and the wake channel is empty again before this poll returns
+        // Pending, so a sender's later `try_send` always wakes this task.
+        let mut wake_open = true;
+        loop {
+            match Pin::new(&mut this.wake).poll_next(cx) {
+                Poll::Ready(Some(())) => {}
+                Poll::Ready(None) => {
+                    wake_open = false;
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+        // Periodic state: newest values only, snapshot then quality then the
+        // video nudge.
+        {
+            let mut slots = this.shared.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(event) = slots.snapshot.take() {
+                this.pending.push_back(event);
+            }
+            if let Some(event) = slots.quality.take() {
+                this.pending.push_back(event);
+            }
+            if let Some(event) = slots.video_frame.take() {
+                this.pending.push_back(event);
+            }
+        }
+        // Control events in order, then whatever periodic values were queued
+        // above. Draining the bounded queue into `pending` is bounded by its
+        // capacity (256).
+        let mut control_open = true;
+        loop {
+            match Pin::new(&mut this.control).poll_next(cx) {
+                Poll::Ready(Some(event)) => this.pending.push_back(event),
+                Poll::Ready(None) => {
+                    control_open = false;
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+        if let Some(event) = this.pending.pop_front() {
+            return Poll::Ready(Some(event));
+        }
+        if !control_open && !wake_open {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }
+}
+
+/// Build the bounded/coalescing event channel: the media thread's sink and
+/// the UI's single-consumer inbox.
+fn event_channel() -> (EventSink, EventInbox) {
+    // futures-channel counts the capacity as `buffer + num_senders` (each
+    // sender gets one guaranteed slot); with the one sender held here,
+    // `EVENT_CONTROL_CAP - 1` makes the real queue bound EVENT_CONTROL_CAP.
+    let (control_tx, control_rx) = fmpsc::channel::<Event>(EVENT_CONTROL_CAP.saturating_sub(1));
+    let (wake_tx, wake_rx) = fmpsc::channel::<()>(1);
+    let shared = Arc::new(EventShared {
+        senders: Mutex::new(EventSenders {
+            control: control_tx,
+            wake: wake_tx,
+        }),
+        slots: Mutex::new(PeriodicSlots::default()),
+        dropped_control: AtomicU64::new(0),
+        coalesced: AtomicU64::new(0),
+    });
+    (
+        EventSink {
+            shared: Arc::clone(&shared),
+        },
+        EventInbox {
+            control: control_rx,
+            wake: wake_rx,
+            shared,
+            pending: VecDeque::new(),
+        },
+    )
+}
+
 /// A cheap, shareable handle to the media thread, in the shape of
 /// [`crate::net::Handle`] so the two subscriptions are installed the same way.
 #[derive(Clone)]
 pub struct Handle {
     commands: Sender<Command>,
-    events: Arc<Mutex<Option<UnboundedReceiver<Event>>>>,
+    events: Arc<Mutex<Option<EventInbox>>>,
     frames: Frames,
+    /// The shared monotonic picture-generation counter (see the field of the
+    /// same name in `start_with_policies`). Shared with the media thread and
+    /// exposed to the UI's [`crate::screens::Live`].
+    frame_gen: Arc<AtomicU64>,
     /// The local share's preview slot, created here and shared with the capture
     /// thread, so the UI can draw the frame this client is encoding without a
     /// decode round trip. `None` while nothing is shared.
@@ -3563,8 +3825,13 @@ impl Handle {
     ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let (command_tx, command_rx) = mpsc::channel::<Command>();
-        let (event_tx, event_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (event_tx, event_rx) = event_channel();
         let frames: Frames = Arc::new(Mutex::new(vec![None; slots]));
+        // The shared monotonic picture-generation counter: bumped whenever a
+        // decoded picture is published into `frames`, the buffer is cleared or
+        // purged, or a local preview changes; the UI's presentation key reads
+        // it and it is what feeds `Event::VideoFrame`.
+        let frame_gen: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
         let preview: PreviewSlot = Arc::new(Mutex::new(None));
         let camera_preview = SelfView {
             slot: Arc::new(Mutex::new(None)),
@@ -3575,6 +3842,7 @@ impl Handle {
         let ns_enabled = Arc::new(AtomicBool::new(ns_enabled));
 
         let thread_frames = Arc::clone(&frames);
+        let thread_frame_gen = Arc::clone(&frame_gen);
         let thread_preview = Arc::clone(&preview);
         let thread_camera_preview = camera_preview.clone();
         let thread_mic_level = Arc::clone(&mic_level);
@@ -3600,6 +3868,7 @@ impl Handle {
                     command_rx,
                     event_tx,
                     thread_frames,
+                    thread_frame_gen,
                     thread_preview,
                     thread_camera_preview,
                     thread_mic_level,
@@ -3615,6 +3884,7 @@ impl Handle {
             commands: command_tx,
             events: Arc::new(Mutex::new(Some(event_rx))),
             frames,
+            frame_gen,
             preview,
             camera_preview: camera_preview.slot,
             mic_level,
@@ -3639,6 +3909,14 @@ impl Handle {
     /// frames inside it.
     pub fn frames(&self) -> Frames {
         Arc::clone(&self.frames)
+    }
+
+    /// The shared monotonic picture-generation counter: bumped whenever a new
+    /// picture is published into [`frames`](Self::frames), the buffer is
+    /// cleared/purged, or a local preview slot changes. The UI's presentation
+    /// key reads it so a still meeting compares equal with no per-slot work.
+    pub fn frame_gen(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.frame_gen)
     }
 
     /// The local share's preview slot. The UI clones this, not the frame inside
@@ -3765,9 +4043,34 @@ impl Handle {
 
     /// Take the event stream once, without iced. Same single-consumer rule as
     /// [`crate::net::Handle::take_events`].
+    ///
+    /// Test-only compatibility: the e2e harness (outside this change's file
+    /// scope) names the old unbounded receiver type, so the bounded coalescing
+    /// inbox is forwarded into one by a tiny pump thread. Production iced
+    /// builds consume the bounded [`EventInbox`] stream directly through
+    /// [`subscription`].
     #[cfg(test)]
-    pub(crate) fn take_events(&self) -> Option<UnboundedReceiver<Event>> {
-        self.events.lock().expect("event receiver lock").take()
+    pub(crate) fn take_events(
+        &self,
+    ) -> Option<iced::futures::channel::mpsc::UnboundedReceiver<Event>> {
+        let mut inbox = self.events.lock().expect("event receiver lock").take()?;
+        let (tx, rx) = fmpsc::unbounded::<Event>();
+        let _ = std::thread::Builder::new()
+            .name("zr-event-test-pump".into())
+            .spawn(move || {
+                loop {
+                    while let Some(event) = inbox.try_recv() {
+                        if tx.unbounded_send(event).is_err() {
+                            return;
+                        }
+                    }
+                    if tx.is_closed() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        Some(rx)
     }
 }
 
@@ -3827,6 +4130,84 @@ impl Signaller for Http {
     }
 }
 
+/// A fresh subscriber signaller from the retained room/credential/base. Used
+/// wherever a subscriber offer is rebuilt (Tier-1/Tier-2 rebuild, roster
+/// change rebuild): the token is copied into a new `Secret` for the leg.
+fn subscriber_signaller(token_plain: &str, base: &str, room: &str) -> Result<Http, String> {
+    let transport = TcpTransport::parse(base).map_err(|e| e.to_string())?;
+    Ok(Http {
+        api: Api::new(transport),
+        room: room.to_string(),
+        token: Secret::new(token_plain.to_string()),
+        server: route(base),
+        kind: OfferKind::Sub,
+    })
+}
+
+/// Bump the shared picture generation and wake the UI's presentation stream
+/// (coalesced latest-wins): the UI wakes once per new picture and redraws
+/// that picture, instead of keeping a per-vsync redraw pump armed.
+fn note_video_frame(frame_gen: &AtomicU64, events: &EventSink) {
+    let generation = frame_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    events.video_frame(generation);
+}
+
+/// The screen slot for `presenter`, if this client subscribes to them:
+/// cameras are `0..publishers.len()` and the screen half follows in the same
+/// order, so a presenter maps to `publishers.len() + index`. `None` when there
+/// is no presenter or the presenter is not among the publishers.
+fn resolve_stage_slot(publishers: &[String], presenter: Option<&str>) -> Option<usize> {
+    let id = presenter?;
+    publishers
+        .iter()
+        .position(|p| p.as_str() == id)
+        .map(|i| publishers.len() + i)
+}
+
+/// Whether the published roster implies a different subscriber publisher list
+/// than the one currently offered. Order is part of the subscriber offer's
+/// contract (the SFU matches m-lines positionally), so any order change is a
+/// difference too; name/speaking/chat changes that leave the id list alone do
+/// not need a rebuild.
+fn roster_differs(publishers: &[String], fresh: &[String]) -> bool {
+    publishers != fresh
+}
+
+/// Whether a pending roster leaves no publisher to offer. A live subscriber
+/// cannot be re-offered for an empty list (the SFU refuses it), so this is the
+/// retire case, not a rebuild.
+fn roster_rebuild_is_empty(pending: &Option<(Vec<String>, BTreeMap<String, String>)>) -> bool {
+    pending.as_ref().is_some_and(|(pubs, _)| pubs.is_empty())
+}
+
+/// Whether this loop pass should run the pending roster rebuild: a receive
+/// pipeline exists, a roster is pending, its debounce has elapsed, and any
+/// failure backoff is over.
+fn roster_rebuild_action(
+    has_pipeline: bool,
+    has_pending: bool,
+    due: Option<Instant>,
+    retry_after: Option<Instant>,
+    now: Instant,
+) -> bool {
+    has_pipeline
+        && has_pending
+        && due.is_some_and(|due| now >= due)
+        && retry_after.is_none_or(|after| now >= after)
+}
+
+/// The subscriber inputs a roster implies: everyone but this client, in roster
+/// order, with the display names by participant id.
+fn roster_publishers(roster: &[RosterEntry], me: &str) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut pubs = Vec::new();
+    let mut names = BTreeMap::new();
+    for member in roster.iter().filter(|m| m.participant_id != me) {
+        pubs.push(member.participant_id.clone());
+        names.insert(member.participant_id.clone(), member.name.clone());
+    }
+    (pubs, names)
+}
+
 /// Apply the Stage ranking to the pipeline's slots: cameras `Visible`, screens
 /// `Hidden` except the presenter's, which is `Focused`. Called once at start and
 /// whenever the presenter changes, so a decode squeeze demotes the cameras and
@@ -3859,10 +4240,15 @@ fn apply_priorities(
 /// Stage but not decoded yet would otherwise draw it again as if it were live.
 /// Camera slots are `0..cameras`, screens `cameras..frames.len()`, the same
 /// split the subscriber laid out.
-fn purge_screen_slots(frames: &mut [Option<(u64, Arc<YuvFrame>)>], cameras: usize) {
+fn purge_screen_slots(frames: &mut [Option<(u64, Arc<YuvFrame>)>], cameras: usize) -> bool {
+    let mut purged = false;
     for cell in frames.iter_mut().skip(cameras) {
+        if cell.is_some() {
+            purged = true;
+        }
         *cell = None;
     }
+    purged
 }
 
 /// Drop the camera slot of every publisher the roster says has its camera off,
@@ -3876,7 +4262,8 @@ fn purge_camera_slots(
     publishers: &[String],
     roster: &[RosterEntry],
     me: &str,
-) {
+) -> bool {
+    let mut purged = false;
     for (slot, publisher) in publishers.iter().enumerate() {
         // This client's own camera is reported through its own state, and its
         // self-view is not a decoded peer frame: never purge it here.
@@ -3887,10 +4274,15 @@ fn purge_camera_slots(
             .iter()
             .find(|entry| &entry.participant_id == publisher)
             .is_some_and(|entry| entry.camera_off);
-        if off && let Some(cell) = frames.get_mut(slot) {
+        if off
+            && let Some(cell) = frames.get_mut(slot)
+            && cell.is_some()
+        {
             *cell = None;
+            purged = true;
         }
     }
+    purged
 }
 
 /// An installed receive pipeline plus its transport-stats cache handle
@@ -3914,8 +4306,9 @@ fn install_receive(
     mix_rate: u32,
     mix_channels: u16,
     recorder: Option<openroom_client_media::record::Recorder>,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     frames: &Frames,
+    frame_gen: &AtomicU64,
 ) -> InstalledReceive {
     let subscriber = match Subscriber::connect_with_screen(publishers, &signaller) {
         Ok(subscriber) => subscriber,
@@ -3957,7 +4350,7 @@ fn install_receive(
     apply_priorities(&mut pipeline, publishers.len(), None, &[]);
     // Tell the UI the slot layout once, so it can separate the camera grid from
     // the Stage and map a presenter id to its screen slot.
-    let _ = events.unbounded_send(Event::Layout(Layout {
+    events.send(Event::Layout(Layout {
         publishers: publishers.to_vec(),
         names: names.clone(),
     }));
@@ -3968,6 +4361,9 @@ fn install_receive(
     } else {
         return Err(("the frame buffer was poisoned".to_string(), signaller));
     }
+    // The buffer was just cleared: bump the shared generation and wake the UI
+    // so it redraws placeholders for the new layout instead of old pictures.
+    note_video_frame(frame_gen, events);
     Ok((pipeline, transport_handle))
 }
 
@@ -4049,8 +4445,9 @@ fn rebuild_subscriber(
     mix_rate: u32,
     mix_channels: u16,
     recorder: Option<openroom_client_media::record::Recorder>,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     frames: &Frames,
+    frame_gen: &AtomicU64,
     last_stage_slot: Option<usize>,
     hidden_cameras: &[bool],
 ) -> Result<(Pipeline, SharedTransportStats), String> {
@@ -4058,14 +4455,7 @@ fn rebuild_subscriber(
     if publishers.is_empty() {
         return Err("no publishers to subscribe to".to_string());
     }
-    let transport = TcpTransport::parse(base).map_err(|e| e.to_string())?;
-    let signaller = Http {
-        api: Api::new(transport),
-        room: room.clone(),
-        token: Secret::new(token_plain.clone()),
-        server: route(base),
-        kind: OfferKind::Sub,
-    };
+    let signaller = subscriber_signaller(token_plain, base, room)?;
     let (mut pipeline, transport_handle) = install_receive(
         signaller,
         publishers,
@@ -4075,6 +4465,7 @@ fn rebuild_subscriber(
         recorder,
         events,
         frames,
+        frame_gen,
     )
     .map_err(|(message, _signaller)| message)?;
     apply_priorities(
@@ -4205,7 +4596,7 @@ pub(crate) fn reopen_seat_with_rejoin(
 /// already listens for it.
 fn run_breakout_action(
     api: &Api<TcpTransport>,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     room: &str,
     token_plain: &str,
     action: BreakoutAction,
@@ -4245,7 +4636,7 @@ fn run_breakout_action(
     };
     if let Err(error) = result {
         tracing::warn!(room, error = %error, "breakout action refused");
-        let _ = events.unbounded_send(Event::BreakoutError(error.to_string()));
+        events.send(Event::BreakoutError(error.to_string()));
     }
 }
 
@@ -4262,8 +4653,9 @@ struct SelfView {
 fn run(
     start: Start,
     commands: Receiver<Command>,
-    events: UnboundedSender<Event>,
+    events: EventSink,
     frames: Frames,
+    frame_gen: Arc<AtomicU64>,
     preview: PreviewSlot,
     camera_preview: SelfView,
     mic_level: MicLevel,
@@ -4276,6 +4668,7 @@ fn run(
         &commands,
         &events,
         &frames,
+        &frame_gen,
         &preview,
         &camera_preview,
         mic_level,
@@ -4286,7 +4679,7 @@ fn run(
         Ok(removed) => removed,
         Err(message) => {
             tracing::error!(error = %message, "the media thread could not start or continue");
-            let _ = events.unbounded_send(Event::Failed(message));
+            events.send(Event::Failed(message));
             false
         }
     };
@@ -4294,9 +4687,9 @@ fn run(
         // A host removed this member, so the session ended as a removal, not a
         // plain end: the screen names the cause instead of the generic
         // "session ended" notice.
-        let _ = events.unbounded_send(Event::Removed);
+        events.send(Event::Removed);
     } else {
-        let _ = events.unbounded_send(Event::Ended);
+        events.send(Event::Ended);
     }
 }
 
@@ -4304,8 +4697,9 @@ fn run(
 fn run_inner(
     start: Start,
     commands: &Receiver<Command>,
-    events: &UnboundedSender<Event>,
+    events: &EventSink,
     frames: &Frames,
+    frame_gen: &Arc<AtomicU64>,
     preview: &PreviewSlot,
     camera_preview: &SelfView,
     mic_level: MicLevel,
@@ -4378,12 +4772,7 @@ fn run_inner(
     // order, and `slot` indexes the camera (and audio) half of it. The names
     // travel with them so the Stage bar can say who is sharing rather than
     // showing the participant id it keys the layouts by.
-    let mut publishers = Vec::new();
-    let mut names = std::collections::BTreeMap::new();
-    for member in roster.members.iter().filter(|m| m.participant_id != me) {
-        publishers.push(member.participant_id.clone());
-        names.insert(member.participant_id.clone(), member.name.clone());
-    }
+    let (mut publishers, mut names) = roster_publishers(&roster.members, &me);
     // An empty list is not an error: a host who has just created a room is the
     // only member, and a subscriber cannot offer a session with no publishers
     // (the SFU fixes a subscriber's routes at accept and this client does not
@@ -4420,7 +4809,7 @@ fn run_inner(
         (switched.device, switched.effective, switched.fallback)
     };
     if let Some(reason) = speaker_fallback {
-        let _ = events.unbounded_send(Event::DeviceNotice {
+        events.send(Event::DeviceNotice {
             kind: DeviceKind::Speaker,
             reason,
             selection: Some(speaker_effective.clone()),
@@ -4478,7 +4867,7 @@ fn run_inner(
     if let Some(c) = &camera {
         // The first reply, so the dock shows its control immediately rather than
         // only after the first transition.
-        let _ = events.unbounded_send(Event::Camera(camera_reply(c)));
+        events.send(Event::Camera(camera_reply(c)));
         tracing::info!(
             source = ?camera_source,
             enabled = c.is_enabled(),
@@ -4615,7 +5004,7 @@ fn run_inner(
         )?),
     };
     // The dock's share control, from the first tick the way the camera's is.
-    let _ = events.unbounded_send(Event::Screen(first_screen_reply));
+    events.send(Event::Screen(first_screen_reply));
 
     // The receive half: the signaller, the subscriber and the pipeline. It is
     // built now when the roster already names a publisher, and deferred by the
@@ -4658,6 +5047,7 @@ fn run_inner(
             recorder.clone(),
             events,
             frames,
+            frame_gen,
         ) {
             Ok((receive, handle)) => {
                 sub_stats = Some(handle);
@@ -4673,6 +5063,16 @@ fn run_inner(
         std::collections::BTreeMap<String, String>,
         Instant,
     )> = None;
+    // A roster change while a subscriber pipeline is live (late join, rejoin
+    // with a new id): the latest desired (publishers, names), its debounce
+    // deadline and any failure retry deadline. Latest roster always wins.
+    let mut pending_roster: Option<(Vec<String>, BTreeMap<String, String>)> = None;
+    let mut roster_rebuild_due: Option<Instant> = None;
+    let mut roster_retry_after: Option<Instant> = None;
+    // The preview generations last seen by the loop's poll, so a local share
+    // or self-view picture change bumps the shared frame generation and wakes
+    // the UI without waiting for a decode.
+    let mut last_preview_seen: (Option<u64>, Option<u64>) = (None, None);
 
     let mut generation: u64 = 0;
     let mut last_snapshot = Instant::now();
@@ -4867,7 +5267,7 @@ fn run_inner(
                         action,
                     ),
                     Err(error) => {
-                        let _ = events.unbounded_send(Event::BreakoutError(error.to_string()));
+                        events.send(Event::BreakoutError(error.to_string()));
                     }
                 }
             }
@@ -4902,9 +5302,9 @@ fn run_inner(
                 // session), which must not stall the thread that also mixes
                 // audio and reads the socket: it runs on a short-lived thread
                 // and answers with an event.
-                let events: UnboundedSender<Event> = events.clone();
+                let events: EventSink = events.clone();
                 let _ = thread::spawn(move || {
-                    let _ = events.unbounded_send(Event::Devices(enumerate_devices()));
+                    events.send(Event::Devices(enumerate_devices()));
                 });
             }
             Ok(Command::SwitchMic(sel)) => {
@@ -4917,7 +5317,7 @@ fn run_inner(
                     // A meeting with no publisher has no microphone to switch;
                     // say so rather than let the picker's tick imply it landed.
                     // There is no selection to commit (no capture is open).
-                    let _ = events.unbounded_send(Event::DeviceNotice {
+                    events.send(Event::DeviceNotice {
                         kind: DeviceKind::Mic,
                         reason: FallbackReason::NoDevices,
                         selection: None,
@@ -4951,7 +5351,7 @@ fn run_inner(
                         "audio speaker switched"
                     );
                     if let Some(reason) = switched.fallback {
-                        let _ = events.unbounded_send(Event::DeviceNotice {
+                        events.send(Event::DeviceNotice {
                             kind: DeviceKind::Speaker,
                             reason,
                             selection: Some(switched.effective),
@@ -4965,7 +5365,7 @@ fn run_inner(
                     );
                     // The old speaker is still the one open; report it, not the
                     // pick the mixer refused, so the modal's tick is truthful.
-                    let _ = events.unbounded_send(Event::DeviceNotice {
+                    events.send(Event::DeviceNotice {
                         kind: DeviceKind::Speaker,
                         reason: FallbackReason::OpenFailed,
                         selection: Some(speaker_sel.clone()),
@@ -4984,7 +5384,7 @@ fn run_inner(
                         // while the new one opens.
                         retire_camera_preview(&camera_preview.slot, &camera_preview.epoch);
                     } else {
-                        let _ = events.unbounded_send(Event::DeviceNotice {
+                        events.send(Event::DeviceNotice {
                             kind: DeviceKind::Camera,
                             reason: FallbackReason::OpenFailed,
                             selection: None,
@@ -4993,7 +5393,7 @@ fn run_inner(
                 } else {
                     // No camera in this meeting (it started with none), so the
                     // pick has nothing to land on: say so, not a silent no-op.
-                    let _ = events.unbounded_send(Event::DeviceNotice {
+                    events.send(Event::DeviceNotice {
                         kind: DeviceKind::Camera,
                         reason: FallbackReason::NoDevices,
                         selection: None,
@@ -5033,7 +5433,7 @@ fn run_inner(
                     "speaker lost; reopened on the current selection"
                 );
                 if let Some(reason) = switched.fallback {
-                    let _ = events.unbounded_send(Event::DeviceNotice {
+                    events.send(Event::DeviceNotice {
                         kind: DeviceKind::Speaker,
                         reason,
                         selection: Some(switched.effective),
@@ -5047,7 +5447,7 @@ fn run_inner(
                     channels = new_channels,
                     "the mixer refused the reopened speaker's format; keeping the current device"
                 );
-                let _ = events.unbounded_send(Event::DeviceNotice {
+                events.send(Event::DeviceNotice {
                     kind: DeviceKind::Speaker,
                     reason: switched.fallback.unwrap_or(FallbackReason::OpenFailed),
                     selection: None,
@@ -5118,7 +5518,7 @@ fn run_inner(
             // must hear, or a remote viewer keeps the frozen frame the purge
             // keys off the roster cannot clear.
             report_camera_state(&outbox, &mut camera_reported_off, state);
-            let _ = events.unbounded_send(Event::Camera(reply));
+            events.send(Event::Camera(reply));
         }
 
         // A send thread whose RTP session ended has closed its device and
@@ -5188,6 +5588,27 @@ fn run_inner(
         // microphone and screen measurement drivers, and the presence poll, run
         // even when this client has no receive half yet.
         let now = Instant::now();
+
+        // Local preview pictures are written by the capture thread and the
+        // video encode thread, not this loop: poll their generations each pass
+        // and bump the shared frame generation when either changes, so the UI
+        // wakes for a local share or self-view frame exactly as it does for a
+        // decoded remote picture.
+        {
+            let camera_preview_gen = camera_preview
+                .slot
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|frame| frame.generation));
+            let preview_gen = preview
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|frame| frame.generation));
+            if (camera_preview_gen, preview_gen) != last_preview_seen {
+                last_preview_seen = (camera_preview_gen, preview_gen);
+                note_video_frame(frame_gen, events);
+            }
+        }
 
         // The measurement-only mic driver: apply the file's verb as the
         // participant's own choice. The product never reads it.
@@ -5259,6 +5680,7 @@ fn run_inner(
             }
             prev_step_connected = step.connected;
 
+            let mut published = false;
             if !step.frames.is_empty()
                 && let Ok(mut f) = frames.lock()
             {
@@ -5266,8 +5688,14 @@ fn run_inner(
                     generation += 1;
                     if let Some(cell) = f.get_mut(slot) {
                         *cell = Some((generation, frame));
+                        published = true;
                     }
                 }
+            }
+            if published {
+                // A decoded picture landed: bump the shared generation and
+                // wake the UI once for this arrival (coalesced latest-wins).
+                note_video_frame(frame_gen, events);
             }
 
             // The audio clock. Producing a device block per loop pass is the M2
@@ -5338,6 +5766,11 @@ fn run_inner(
             pipeline = None;
             last_step_connected = false;
             prev_step_connected = false;
+            // No live subscriber: any pending roster rebuild is superseded by
+            // the deferred build, which re-reads the roster itself.
+            pending_roster = None;
+            roster_rebuild_due = None;
+            roster_retry_after = None;
             match sm.on_ice_failed(loop_start.elapsed().as_millis() as u64) {
                 ReconnectAction::IceRestart => tier1_now = true,
                 ReconnectAction::RebuildAll => pending_tier2 = true,
@@ -5376,13 +5809,20 @@ fn run_inner(
             last_share_poll = now;
             let (presenter, policy) = share_signals.snapshot();
             let state = ShareState { presenter, policy };
+            let stage_slot = resolve_stage_slot(&publishers, state.presenter.as_deref());
+            // The presenter is not among the publishers the live subscriber
+            // was offered (a late join/rejoin changed the roster): bring the
+            // pending roster rebuild forward instead of waiting out its
+            // debounce. The retry backoff still gates the actual attempt.
+            if stage_slot.is_none()
+                && state.presenter.is_some()
+                && pending_roster.is_some()
+                && roster_rebuild_due.is_none_or(|due| due > now)
+            {
+                roster_rebuild_due = Some(now);
+            }
             if !share_seen || state != last_share {
                 tracing::info!(presenter = ?state.presenter, policy = ?state.policy, "share state");
-                let stage_slot = state
-                    .presenter
-                    .as_deref()
-                    .and_then(|id| publishers.iter().position(|p| p.as_str() == id))
-                    .map(|i| publishers.len() + i);
                 if stage_slot != last_stage_slot {
                     last_stage_slot = stage_slot;
                     presenter_since = None;
@@ -5407,16 +5847,25 @@ fn run_inner(
                 // Purge the old share's screen picture before the UI is told
                 // who presents now: the new presenter has not decoded yet, so
                 // the stale screen would otherwise be drawn again as if live.
-                if let Ok(mut f) = frames.lock() {
-                    purge_screen_slots(&mut f, publishers.len());
+                let purged = match frames.lock() {
+                    Ok(mut f) => purge_screen_slots(&mut f, publishers.len()),
+                    Err(_) => false,
+                };
+                if purged {
+                    note_video_frame(frame_gen, events);
                 }
-                let _ = events.unbounded_send(Event::Share(state));
+                events.send(Event::Share(state));
             }
             // Presenter no-picture recovery: the promotion ask above is
             // once per Stage change, so a screen the SFU gate keeps held
             // would stay black. While the promoted slot is still empty,
             // re-ask about once a second and warn once after ten seconds.
-            let no_picture_slot = match last_stage_slot {
+            // The expected slot resolves the presenter directly as well as
+            // through `last_stage_slot`, so a presenter already in the
+            // publisher list is recovered even if promotion has not landed
+            // in `last_stage_slot` yet.
+            let retry_slot = last_stage_slot.or(stage_slot);
+            let no_picture_slot = match retry_slot {
                 Some(slot) => match frames.lock() {
                     Ok(f) if f.get(slot).is_some_and(|cell| cell.is_none()) => Some(slot),
                     _ => None,
@@ -5473,15 +5922,7 @@ fn run_inner(
             if pipeline.is_none()
                 && let Some(signaller) = sub_pending.take()
             {
-                let fresh = snapshot.as_ref().map(|s| {
-                    let mut pubs = Vec::new();
-                    let mut names = std::collections::BTreeMap::new();
-                    for member in s.roster.iter().filter(|m| m.participant_id != me) {
-                        pubs.push(member.participant_id.clone());
-                        names.insert(member.participant_id.clone(), member.name.clone());
-                    }
-                    (pubs, names)
-                });
+                let fresh = snapshot.as_ref().map(|s| roster_publishers(&s.roster, &me));
                 match deferred_decision(fresh, sub_retry.as_ref(), now) {
                     Deferred::Build { pubs, names } => {
                         match install_receive(
@@ -5493,6 +5934,7 @@ fn run_inner(
                             recorder.clone(),
                             events,
                             frames,
+                            frame_gen,
                         ) {
                             Ok((receive, handle)) => {
                                 tracing::info!(
@@ -5523,6 +5965,9 @@ fn run_inner(
                                 last_stage_slot = None;
                                 share_seen = false;
                                 sub_retry = None;
+                                pending_roster = None;
+                                roster_rebuild_due = None;
+                                roster_retry_after = None;
                             }
                             Err((message, signaller)) => {
                                 tracing::warn!(
@@ -5548,12 +5993,51 @@ fn run_inner(
                 }
             }
             if let Some(snapshot) = snapshot {
+                // A live subscriber's publisher list is fixed at accept: when
+                // the roster's ids change (a late Web join, a reload/rejoin
+                // with a new participant id) a fresh subscriber offer is
+                // needed. Debounce so a burst coalesces and the latest roster
+                // wins; the rebuild arm just below runs the offer.
+                if pipeline.is_some() {
+                    let (fresh_pubs, fresh_names) = roster_publishers(&snapshot.roster, &me);
+                    if roster_differs(&publishers, &fresh_pubs) {
+                        match &mut pending_roster {
+                            Some((pubs, names))
+                                if !roster_differs(pubs.as_slice(), &fresh_pubs) =>
+                            {
+                                // Same pending ids, newer names: refresh names
+                                // without restarting the debounce.
+                                *names = fresh_names;
+                            }
+                            _ => {
+                                pending_roster = Some((fresh_pubs, fresh_names));
+                                roster_rebuild_due = Some(now + ROSTER_REBUILD_DEBOUNCE);
+                            }
+                        }
+                    } else {
+                        // The roster matches what the live subscriber was
+                        // offered (a pending change reverted, or only names /
+                        // speaking / chat changed): no rebuild is due.
+                        pending_roster = None;
+                        roster_rebuild_due = None;
+                        roster_retry_after = None;
+                        if names != fresh_names {
+                            names = fresh_names;
+                        }
+                    }
+                }
                 // A peer whose camera just went off must stop showing its last
                 // decoded frame: the roster says so, and the picture in its
                 // camera slot predates the switch. Taken before the snapshot is
                 // moved into the room state below.
-                if let Ok(mut buffers) = frames.lock() {
-                    purge_camera_slots(&mut buffers, &publishers, &snapshot.roster, &me);
+                let purged = match frames.lock() {
+                    Ok(mut buffers) => {
+                        purge_camera_slots(&mut buffers, &publishers, &snapshot.roster, &me)
+                    }
+                    Err(_) => false,
+                };
+                if purged {
+                    note_video_frame(frame_gen, events);
                 }
                 let state = RoomState {
                     me: me.clone(),
@@ -5564,7 +6048,144 @@ fn run_inner(
                 };
                 if last_room.as_ref() != Some(&state) {
                     last_room = Some(state.clone());
-                    let _ = events.unbounded_send(Event::Room(state));
+                    events.send(Event::Room(state));
+                }
+            }
+        }
+
+        // The roster subscriber rebuild: a live subscriber's routes are fixed
+        // at accept, so when the roster's publisher ids changed (a late Web
+        // join, a reload/rejoin with a new participant id) the subscriber is
+        // re-offered with the latest roster. Runs right after the presence
+        // poll and before the next pass's polls, debounced by
+        // `ROSTER_REBUILD_DEBOUNCE` with a retry backoff on failure; the
+        // current pipeline keeps running until a replacement is accepted.
+        // An empty publisher list cannot be offered (`Subscriber::connect`
+        // refuses it with NoPublishers), so when the last other participant
+        // leaves the receive pipeline is retired rather than rebuilt-and-
+        // retried forever; a fresh signaller waits for the next join.
+        if pipeline.is_some() && roster_rebuild_is_empty(&pending_roster) {
+            pending_roster = None;
+            roster_rebuild_due = None;
+            roster_retry_after = None;
+            pipeline = None;
+            sub_stats = None;
+            prev_stats = None;
+            estimator.reset();
+            last_sent_quality = None;
+            snapshot_count = 0;
+            publishers.clear();
+            names.clear();
+            hidden_cameras.clear();
+            sub_rebuild = Some((
+                token_plain.clone(),
+                publishers.clone(),
+                room_retained.clone(),
+                base_retained.clone(),
+            ));
+            last_stage_slot = None;
+            share_seen = false;
+            presenter_since = None;
+            last_presenter_keyframe_ask = None;
+            presenter_no_picture_warned = false;
+            if let Ok(mut f) = frames.lock() {
+                f.clear();
+            }
+            note_video_frame(frame_gen, events);
+            events.send(Event::Layout(Layout {
+                publishers: Vec::new(),
+                names: BTreeMap::new(),
+            }));
+            sub_pending = subscriber_signaller(&token_plain, &base_retained, &room_retained).ok();
+            sub_retry = None;
+            last_share_poll = now.checked_sub(SHARE_POLL).unwrap_or(now);
+            tracing::info!("no other publishers remain; receive pipeline retired");
+        } else if roster_rebuild_action(
+            pipeline.is_some(),
+            pending_roster.is_some(),
+            roster_rebuild_due,
+            roster_retry_after,
+            now,
+        ) && let Some((pubs, fresh_names)) = pending_roster.take()
+        {
+            let built = subscriber_signaller(&token_plain, &base_retained, &room_retained)
+                .and_then(|signaller| {
+                    install_receive(
+                        signaller,
+                        &pubs,
+                        &fresh_names,
+                        mix_rate,
+                        mix_channels,
+                        recorder.clone(),
+                        events,
+                        frames,
+                        frame_gen,
+                    )
+                    .map_err(|(message, _signaller)| message)
+                });
+            match built {
+                Ok((new_pipeline, handle)) => {
+                    pipeline = Some(new_pipeline);
+                    sub_stats = Some(handle);
+                    prev_stats = None;
+                    estimator.reset();
+                    last_sent_quality = None;
+                    snapshot_count = 0;
+                    publishers = pubs;
+                    names = fresh_names;
+                    hidden_cameras.resize(publishers.len(), false);
+                    // The fresh pipeline starts with every camera Visible and
+                    // every screen Hidden. Re-apply the loop's gallery page
+                    // (`hidden_cameras`) and the current presenter now: the
+                    // share poll below only re-applies when the Stage slot
+                    // changes, so with no presenter it would otherwise leave
+                    // off-page cameras decoding again.
+                    let stage_now =
+                        resolve_stage_slot(&publishers, last_share.presenter.as_deref());
+                    if let Some(p) = pipeline.as_mut() {
+                        apply_priorities(p, publishers.len(), stage_now, &hidden_cameras);
+                        if let Some(slot) = stage_now {
+                            p.request_keyframe(slot);
+                        }
+                    }
+                    sub_rebuild = Some((
+                        token_plain.clone(),
+                        publishers.clone(),
+                        room_retained.clone(),
+                        base_retained.clone(),
+                    ));
+                    // The new slot layout invalidates the Stage ranking and
+                    // the no-picture episode: the forced share poll below
+                    // re-resolves the presenter against the new publishers
+                    // (apply_priorities + request_keyframe).
+                    last_stage_slot = None;
+                    share_seen = false;
+                    presenter_since = None;
+                    last_presenter_keyframe_ask = None;
+                    presenter_no_picture_warned = false;
+                    // Force the share poll to run on the next pass (it already
+                    // ran this pass, before the rebuild) so the Stage slot
+                    // resolves and its keyframe is requested promptly.
+                    last_share_poll = now.checked_sub(SHARE_POLL).unwrap_or(now);
+                    pending_roster = None;
+                    roster_rebuild_due = None;
+                    roster_retry_after = None;
+                    tracing::info!(
+                        publishers = publishers.len(),
+                        "roster changed; receive pipeline rebuilt"
+                    );
+                }
+                Err(message) => {
+                    // Keep the current pipeline and the latest desired roster;
+                    // retry after the backoff while the debounce holds off a
+                    // tight loop.
+                    pending_roster = Some((pubs, fresh_names));
+                    roster_rebuild_due = Some(now + ROSTER_REBUILD_DEBOUNCE);
+                    roster_retry_after = Some(now + ROSTER_REBUILD_RETRY);
+                    tracing::warn!(
+                        error = %message,
+                        "roster subscriber rebuild failed; keeping the current pipeline and retrying"
+                    );
                 }
             }
         }
@@ -5579,16 +6200,16 @@ fn run_inner(
                 last_breakout_version = version;
                 let update = breakout_signals.drain();
                 if let Some(snapshot) = update.snapshot {
-                    let _ = events.unbounded_send(Event::BreakoutSnapshot(snapshot));
+                    events.send(Event::BreakoutSnapshot(snapshot));
                 }
                 if let Some(tree) = update.tree {
-                    let _ = events.unbounded_send(Event::BreakoutTree(tree));
+                    events.send(Event::BreakoutTree(tree));
                 }
                 for directive in update.moves {
-                    let _ = events.unbounded_send(Event::BreakoutMove(directive));
+                    events.send(Event::BreakoutMove(directive));
                 }
                 for a in update.announcements {
-                    let _ = events.unbounded_send(Event::BreakoutAnnouncement {
+                    events.send(Event::BreakoutAnnouncement {
                         session_id: a.session_id,
                         seq: a.seq,
                         sender_id: a.sender_id,
@@ -5596,7 +6217,7 @@ fn run_inner(
                     });
                 }
                 for h in update.help {
-                    let _ = events.unbounded_send(Event::BreakoutHelp {
+                    events.send(Event::BreakoutHelp {
                         session_id: h.session_id,
                         room_index: h.room_index,
                         requester_id: h.requester_id,
@@ -5652,7 +6273,7 @@ fn run_inner(
                 let sample = quality_sample(prev, &stats, last_step_connected, rtt_ms, loss_pct);
                 let reconnecting = !matches!(sm.state(), ReconnectState::Connected);
                 let quality = estimator.sample(sample, reconnecting);
-                let _ = events.unbounded_send(Event::NetQuality {
+                events.send(Event::NetQuality {
                     quality,
                     // FnF-4b: the chip shows the smoothed display RTT, not the
                     // raw 1 Hz sample (which still drives the tier and the
@@ -5671,21 +6292,48 @@ fn run_inner(
                 }
             }
             prev_stats = Some(stats.clone());
-            // The decoded dimensions each slot actually holds, read from the
-            // frame itself rather than any window geometry: `0:640x360,1:170x106`.
-            // A poisoned lock is reported as `absent` rather than panicking the
-            // media thread over a log line.
-            let dims = match frames.lock() {
-                Ok(f) => f
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(slot, cell)| {
-                        cell.as_ref()
-                            .map(|(_, f)| format!("{slot}:{}x{}", f.width, f.height))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
-                Err(_) => "absent".to_string(),
+            // One lock pass reads both what the debug `media snapshot` line
+            // reports and, for the decode telemetry, the dimensions each
+            // slot actually holds. The string form is only built when DEBUG
+            // logging is enabled: it is log text, not needed for telemetry.
+            // A poisoned lock is reported as `absent` rather than panicking
+            // the media thread over a log line.
+            let debug_dims = tracing::enabled!(tracing::Level::DEBUG);
+            let (dims, dims_now) = {
+                let nslots = stats.slots.len();
+                match frames.lock() {
+                    Ok(f) => {
+                        let mut dims_now: Vec<Option<(u32, u32)>> = vec![None; nslots];
+                        for (slot, cell) in f.iter().enumerate() {
+                            if slot < nslots
+                                && let Some((_, fr)) = cell.as_ref()
+                            {
+                                dims_now[slot] = Some((fr.width, fr.height));
+                            }
+                        }
+                        let dims = if debug_dims {
+                            f.iter()
+                                .enumerate()
+                                .filter_map(|(slot, cell)| {
+                                    cell.as_ref()
+                                        .map(|(_, fr)| format!("{slot}:{}x{}", fr.width, fr.height))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        } else {
+                            String::new()
+                        };
+                        (dims, dims_now)
+                    }
+                    Err(_) => (
+                        if debug_dims {
+                            "absent".to_string()
+                        } else {
+                            String::new()
+                        },
+                        vec![None; nslots],
+                    ),
+                }
             };
             let hidden_slots = stats
                 .slots
@@ -5697,23 +6345,15 @@ fn run_inner(
                 .iter()
                 .map(|slot| slot.hidden_decode_skipped)
                 .sum();
-            tracing::debug!(report = %stats.report, pressure = stats.pressure, dims = %dims, hidden_slots = hidden_slots, hidden_decode_skipped = hidden_decode_skipped, "media snapshot");
+            if debug_dims {
+                tracing::debug!(report = %stats.report, pressure = stats.pressure, dims = %dims, hidden_slots = hidden_slots, hidden_decode_skipped = hidden_decode_skipped, "media snapshot");
+            }
             // FnF-6 decode telemetry (additive): backend-selected once per
             // slot on change, then a >=10 s line per slot with fresh
             // pictures. Slot kind comes from the subscriber layout:
             // cameras are 0..publishers.len() and screens follow (the same
             // mapping Layout::screen_slot_for uses, media.rs publishers).
             {
-                let dims_now: Vec<Option<(u32, u32)>> = match frames.lock() {
-                    Ok(f) => (0..stats.slots.len())
-                        .map(|i| {
-                            f.get(i)
-                                .and_then(|c| c.as_ref())
-                                .map(|(_, fr)| (fr.width, fr.height))
-                        })
-                        .collect(),
-                    Err(_) => vec![None; stats.slots.len()],
-                };
                 let nslots = stats.slots.len();
                 decode_last_backend.resize(nslots, None);
                 decode_res_window.resize(nslots, 0);
@@ -5808,12 +6448,7 @@ fn run_inner(
                 }
                 decode_prev_dims = dims_now;
             }
-            if events
-                .unbounded_send(Event::Snapshot(Box::new(stats)))
-                .is_err()
-            {
-                break;
-            }
+            events.send(Event::Snapshot(Box::new(stats)));
         }
         // W2-L16 reconnect tick and rebuild point (end of iteration, so a
         // failure detected anywhere above this pass is acted on here):
@@ -5931,19 +6566,15 @@ fn run_inner(
                                         last_breakout_version = 0;
                                         me = new_id.clone();
                                         token_plain = new_token.clone();
-                                        publishers.clear();
-                                        names.clear();
-                                        for member in
-                                            roster.members.iter().filter(|m| m.participant_id != me)
-                                        {
-                                            publishers.push(member.participant_id.clone());
-                                            names.insert(
-                                                member.participant_id.clone(),
-                                                member.name.clone(),
-                                            );
-                                        }
+                                        let (fresh_pubs, fresh_names) =
+                                            roster_publishers(&roster.members, &me);
+                                        publishers = fresh_pubs;
+                                        names = fresh_names;
                                         hidden_cameras.resize(publishers.len(), false);
                                         last_stage_slot = None;
+                                        pending_roster = None;
+                                        roster_rebuild_due = None;
+                                        roster_retry_after = None;
                                         sub_rebuild = Some((
                                             new_token.clone(),
                                             publishers.clone(),
@@ -5958,7 +6589,7 @@ fn run_inner(
                                             old_id,
                                             new_id
                                         );
-                                        let _ = events.unbounded_send(Event::Reseated {
+                                        events.send(Event::Reseated {
                                             participant_id: new_id,
                                             token: new_token,
                                         });
@@ -5982,6 +6613,76 @@ fn run_inner(
                             last_room = None;
                             last_room_version = 0;
                             last_breakout_version = 0;
+                            // The reopened seat's presence frame may not carry
+                            // a roster change (last_room_version was reset),
+                            // so re-read the roster now and refresh the
+                            // retained subscriber inputs; on a read error keep
+                            // the current publishers and let the presence poll
+                            // diff recover without failing the flow.
+                            let roster = TcpTransport::parse(&base_retained)
+                                .map_err(|e| e.to_string())
+                                .and_then(|transport| {
+                                    Api::new(transport)
+                                        .roster(&room_retained, &Secret::new(token_plain.clone()))
+                                        .map_err(|e| e.to_string())
+                                });
+                            match roster {
+                                Ok(roster) => {
+                                    let (fresh_pubs, fresh_names) =
+                                        roster_publishers(&roster.members, &me);
+                                    if fresh_pubs.is_empty() {
+                                        // Everyone else is gone: an offer with
+                                        // no publishers is refused, so retire
+                                        // the stale subscriber and wait for the
+                                        // next join to rebuild from the
+                                        // deferred signaller.
+                                        publishers.clear();
+                                        names.clear();
+                                        hidden_cameras.clear();
+                                        if pipeline.take().is_some() {
+                                            sub_stats = None;
+                                            prev_stats = None;
+                                            estimator.reset();
+                                            last_sent_quality = None;
+                                            snapshot_count = 0;
+                                            if let Ok(mut f) = frames.lock() {
+                                                f.clear();
+                                            }
+                                            note_video_frame(frame_gen, events);
+                                            events.send(Event::Layout(Layout {
+                                                publishers: Vec::new(),
+                                                names: BTreeMap::new(),
+                                            }));
+                                            sub_pending = subscriber_signaller(
+                                                &token_plain,
+                                                &base_retained,
+                                                &room_retained,
+                                            )
+                                            .ok();
+                                        }
+                                    } else {
+                                        publishers = fresh_pubs;
+                                        names = fresh_names;
+                                        hidden_cameras.resize(publishers.len(), false);
+                                    }
+                                    last_stage_slot = None;
+                                    sub_rebuild = Some((
+                                        token_plain.clone(),
+                                        publishers.clone(),
+                                        room_retained.clone(),
+                                        base_retained.clone(),
+                                    ));
+                                    pending_roster = None;
+                                    roster_rebuild_due = None;
+                                    roster_retry_after = None;
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        error = %error,
+                                        "could not read the roster after the tier2 seat reopen; the presence poll will catch up"
+                                    );
+                                }
+                            }
                         }
                         Err(ReopenError::TerminalRemoved) => {
                             removed_terminal = true;
@@ -6012,6 +6713,7 @@ fn run_inner(
                         recorder.clone(),
                         events,
                         frames,
+                        frame_gen,
                         last_stage_slot,
                         &hidden_cameras,
                     ) {
@@ -6103,7 +6805,7 @@ fn run_inner(
                         // spanning passes is emitted by the detector.
                         if last_state_code == 0 && reconnect_state_code(sm.state()) != 0 {
                             tracing::info!("reconnect_succeeded");
-                            let _ = events.unbounded_send(Event::Reconnected);
+                            events.send(Event::Reconnected);
                         }
                         sm.on_connected(now_ms);
                         prev_stats = None;
@@ -6141,6 +6843,7 @@ fn run_inner(
                             recorder.clone(),
                             events,
                             frames,
+                            frame_gen,
                             last_stage_slot,
                             &hidden_cameras,
                         ),
@@ -6156,7 +6859,7 @@ fn run_inner(
                             last_sent_quality = None;
                             if last_state_code == 0 && reconnect_state_code(sm.state()) != 0 {
                                 tracing::info!("reconnect_succeeded");
-                                let _ = events.unbounded_send(Event::Reconnected);
+                                events.send(Event::Reconnected);
                             }
                             sm.on_connected(now_ms);
                             prev_stats = None;
@@ -6194,7 +6897,7 @@ fn run_inner(
                     0 => {
                         if last_state_code != 0 {
                             tracing::info!(attempt, "reconnect_succeeded");
-                            let _ = events.unbounded_send(Event::Reconnected);
+                            events.send(Event::Reconnected);
                         }
                     }
                     1 => tracing::info!(attempt, "reconnect_started"),
@@ -6203,8 +6906,7 @@ fn run_inner(
                         tracing::warn!(attempts = attempt, "reconnect_failed");
                         if !reconnect_failed_emitted {
                             reconnect_failed_emitted = true;
-                            let _ =
-                                events.unbounded_send(Event::ReconnectFailed { attempts: attempt });
+                            events.send(Event::ReconnectFailed { attempts: attempt });
                         }
                     }
                     4 => tracing::info!(attempt, "reconnect_cancelled"),
@@ -6216,7 +6918,7 @@ fn run_inner(
                 if !entered {
                     tracing::info!(attempt, "reconnect_attempt_scheduled");
                 }
-                let _ = events.unbounded_send(Event::Reconnecting { attempt });
+                events.send(Event::Reconnecting { attempt });
             }
             last_attempt_sent = attempt;
         }
@@ -6804,6 +7506,239 @@ mod tests {
     use super::*;
     use openroom_client_media::device_select::DeviceId;
 
+    /// A roster entry for the pure roster tests: only the fields the
+    /// subscriber publisher list reads are varied.
+    fn roster_entry(id: &str, name: &str) -> RosterEntry {
+        RosterEntry {
+            participant_id: id.to_string(),
+            name: name.to_string(),
+            role: "guest".to_string(),
+            mic_muted: false,
+            camera_off: false,
+            host_muted: false,
+            hand_raised: false,
+            speaking: false,
+        }
+    }
+
+    #[test]
+    fn resolve_stage_slot_maps_a_presenter_to_the_screen_half() {
+        let publishers = vec!["bob".to_string(), "carol".to_string()];
+        assert_eq!(
+            resolve_stage_slot(&publishers, Some("bob")),
+            Some(2),
+            "bob's screen is the first screen slot after the two cameras"
+        );
+        assert_eq!(resolve_stage_slot(&publishers, Some("carol")), Some(3));
+        assert_eq!(
+            resolve_stage_slot(&publishers, Some("dave")),
+            None,
+            "a presenter who is not a publisher has no slot"
+        );
+        assert_eq!(resolve_stage_slot(&publishers, None), None);
+        assert_eq!(resolve_stage_slot(&[], Some("bob")), None);
+    }
+
+    #[test]
+    fn roster_rebuild_action_respects_pending_debounce_pipeline_and_retry() {
+        let now = Instant::now();
+        let due = now + Duration::from_millis(400);
+        let retry = now + Duration::from_secs(1);
+        assert!(
+            !roster_rebuild_action(true, false, Some(due), None, now + Duration::from_secs(2)),
+            "no pending roster must not rebuild"
+        );
+        assert!(
+            !roster_rebuild_action(false, true, Some(due), None, now + Duration::from_secs(2)),
+            "no pipeline must not rebuild"
+        );
+        assert!(
+            !roster_rebuild_action(true, true, Some(due), None, due - Duration::from_millis(1)),
+            "a pending roster rebuilt before its debounce"
+        );
+        assert!(
+            roster_rebuild_action(true, true, Some(due), None, due),
+            "at the debounce deadline the rebuild must run"
+        );
+        assert!(
+            roster_rebuild_action(true, true, Some(due), None, due + Duration::from_millis(1)),
+            "after the debounce deadline the rebuild must run"
+        );
+        assert!(
+            !roster_rebuild_action(
+                true,
+                true,
+                Some(due),
+                Some(retry),
+                retry - Duration::from_millis(1)
+            ),
+            "a failed rebuild retried before its backoff"
+        );
+        assert!(
+            roster_rebuild_action(true, true, Some(due), Some(retry), retry),
+            "at the retry deadline the rebuild must run again"
+        );
+        assert!(
+            !roster_rebuild_action(true, true, None, None, due),
+            "a pending roster with no deadline must not rebuild"
+        );
+    }
+
+    #[test]
+    fn roster_differs_reads_late_joins_rejoins_and_ignores_name_only_changes() {
+        let me = "me";
+        let roster = |members: &[(&str, &str)]| -> Vec<RosterEntry> {
+            members
+                .iter()
+                .map(|(id, name)| roster_entry(id, name))
+                .collect()
+        };
+        // Initial: bob publishes, the subscriber was offered [bob].
+        let (pubs, names) = roster_publishers(&roster(&[("me", "Me"), ("bob", "Bob")]), me);
+        assert_eq!(pubs, vec!["bob".to_string()]);
+        assert_eq!(names.get("bob").map(String::as_str), Some("Bob"));
+        assert!(!roster_differs(&pubs, &["bob".to_string()]));
+
+        // Test A: a late Web join adds an id -> the offered list differs.
+        let (late, _) = roster_publishers(
+            &roster(&[("me", "Me"), ("bob", "Bob"), ("carol", "Carol")]),
+            me,
+        );
+        assert_eq!(late, vec!["bob".to_string(), "carol".to_string()]);
+        assert!(roster_differs(&pubs, &late));
+
+        // Test B: a reload/rejoin replaces bob with a new id -> differs, and
+        // applying the new roster resolves the new presenter to a Stage slot.
+        let (rejoined, _) = roster_publishers(
+            &roster(&[("me", "Me"), ("bob2", "Bob"), ("carol", "Carol")]),
+            me,
+        );
+        assert_eq!(rejoined, vec!["bob2".to_string(), "carol".to_string()]);
+        assert!(roster_differs(&late, &rejoined));
+        assert_eq!(
+            resolve_stage_slot(&late, Some("bob2")),
+            None,
+            "the new presenter is not in the old publisher list"
+        );
+        assert_eq!(
+            resolve_stage_slot(&rejoined, Some("bob2")),
+            Some(2),
+            "after applying the new roster the new presenter resolves"
+        );
+
+        // The same id list with a renamed participant (or speaking/chat
+        // changes) leaves the list equal: no rebuild.
+        let (same_ids, renamed) = roster_publishers(
+            &roster(&[("me", "Me"), ("bob2", "Bobby"), ("carol", "Carol")]),
+            me,
+        );
+        assert!(!roster_differs(&rejoined, &same_ids));
+        assert_eq!(renamed.get("bob2").map(String::as_str), Some("Bobby"));
+
+        // A removed publisher differs; order is part of the contract.
+        let (removed, _) = roster_publishers(&roster(&[("me", "Me"), ("carol", "Carol")]), me);
+        assert!(roster_differs(&late, &removed));
+        assert!(roster_differs(
+            &late,
+            &["carol".to_string(), "bob".to_string()]
+        ));
+    }
+
+    #[test]
+    fn an_empty_roster_retires_instead_of_rebuilding() {
+        // The last other participant leaves: the roster implies no publishers,
+        // which cannot be offered; the pipeline must retire, not rebuild-retry.
+        let solo = vec![roster_entry("me", "Me")];
+        let (pubs, names) = roster_publishers(&solo, "me");
+        assert!(pubs.is_empty(), "only this client remains");
+        let pending = Some((pubs, names));
+        assert!(
+            roster_rebuild_is_empty(&pending),
+            "an empty pending roster must take the retire path"
+        );
+        let pending = Some((vec!["bob".to_string()], BTreeMap::new()));
+        assert!(
+            !roster_rebuild_is_empty(&pending),
+            "a non-empty roster is the rebuild path"
+        );
+        assert!(!roster_rebuild_is_empty(&None));
+    }
+
+    #[test]
+    fn periodic_events_are_latest_wins_and_control_events_stay_ordered_under_the_cap() {
+        let (sink, mut inbox) = event_channel();
+        // Push A then B before draining: only B is observed, and the
+        // superseded A is counted as coalesced.
+        sink.send(Event::NetQuality {
+            quality: NetQuality::Good,
+            rtt_ms: Some(1.0),
+            loss_pct: None,
+        });
+        sink.send(Event::NetQuality {
+            quality: NetQuality::Poor,
+            rtt_ms: Some(42.0),
+            loss_pct: Some(5.0),
+        });
+        match inbox.try_recv() {
+            Some(Event::NetQuality {
+                quality,
+                rtt_ms,
+                loss_pct,
+            }) => {
+                assert_eq!(quality, NetQuality::Poor);
+                assert_eq!(rtt_ms, Some(42.0));
+                assert_eq!(loss_pct, Some(5.0));
+            }
+            other => panic!("expected the latest NetQuality, got {other:?}"),
+        }
+        assert!(
+            inbox.try_recv().is_none(),
+            "the coalesced event arrived twice"
+        );
+        assert_eq!(sink.coalesced(), 1, "the superseded event was not counted");
+
+        // Video nudges coalesce the same way.
+        sink.video_frame(1);
+        sink.video_frame(7);
+        match inbox.try_recv() {
+            Some(Event::VideoFrame { generation }) => assert_eq!(generation, 7),
+            other => panic!("expected the latest VideoFrame nudge, got {other:?}"),
+        }
+        assert!(inbox.try_recv().is_none());
+
+        // Control events stay in order up to the bounded capacity; while the
+        // queue is full one more overflows and the newest is dropped without
+        // panicking, counted, never growing the queue.
+        for attempt in 0..(EVENT_CONTROL_CAP as u32) {
+            sink.send(Event::Reconnecting { attempt });
+        }
+        assert_eq!(
+            sink.dropped_control(),
+            0,
+            "an event within the cap was counted as dropped"
+        );
+        sink.send(Event::Reconnecting { attempt: 9_999 });
+        assert_eq!(sink.dropped_control(), 1, "the overflow was not counted");
+        for attempt in 0..(EVENT_CONTROL_CAP as u32) {
+            match inbox.try_recv() {
+                Some(Event::Reconnecting { attempt: got }) => assert_eq!(got, attempt),
+                other => panic!("control event {attempt} out of order: {other:?}"),
+            }
+        }
+        assert!(
+            inbox.try_recv().is_none(),
+            "the dropped overflow event was delivered"
+        );
+        assert_eq!(inbox.dropped_control(), 1);
+        // Once the UI drains, the bounded queue accepts control events again.
+        sink.send(Event::Reconnecting { attempt: 4_242 });
+        match inbox.try_recv() {
+            Some(Event::Reconnecting { attempt }) => assert_eq!(attempt, 4_242),
+            other => panic!("the queue did not recover after draining: {other:?}"),
+        }
+        assert_eq!(sink.coalesced(), 2);
+    }
+
     // The deferred receive build waits for a roster change or its retry timer;
     // these pin the decision so a revert of either half fails a test.
 
@@ -7153,10 +8088,10 @@ mod tests {
             Arc::new(Mutex::new(None)),
             crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
-        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (tx, mut rx) = event_channel();
         apply_share(Some(&mut runtime), true, CaptureTarget::Primary, &tx);
         let mut replies = Vec::new();
-        while let Ok(event) = rx.try_recv() {
+        while let Some(event) = rx.try_recv() {
             if let Event::Screen(reply) = event {
                 replies.push(reply);
             }
@@ -7292,7 +8227,7 @@ mod tests {
             let report_mic = mode.carries_microphone();
             let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
             let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
-            let (ev_tx, mut ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+            let (ev_tx, mut ev_rx) = event_channel();
             // The signals stay at their pre-join defaults (`mode()` is `None`,
             // `host_muted()` is false), while the state says the last pass saw a
             // host mute under an `allow` room. This pass detects a host unmute and
@@ -7334,7 +8269,7 @@ mod tests {
                 &mut state,
             );
             let mut mics = 0;
-            while let Ok(event) = ev_rx.try_recv() {
+            while let Some(event) = ev_rx.try_recv() {
                 if matches!(event, Event::Mic(_)) {
                     mics += 1;
                 }
@@ -7478,7 +8413,7 @@ mod tests {
         // Reverting the gate in `send_pass` fails this test.
         let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
         let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
-        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (ev_tx, _ev_rx) = event_channel();
         let mic = openroom_client_media::seat::MicSignals::default();
         let output_delay = AtomicU64::new(0);
         // Pre-set the slot loud, so a zero after the pass can only be the gate.
@@ -7522,7 +8457,7 @@ mod tests {
 
     #[test]
     fn share_notices_map_to_the_docks_states() {
-        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (tx, mut rx) = event_channel();
         report_screen(&ShareNotice::Started, &tx);
         report_screen(&ShareNotice::Stopped, &tx);
         report_screen(&ShareNotice::Failed("the floor refused".to_string()), &tx);
@@ -7531,7 +8466,7 @@ mod tests {
         report_screen(&ShareNotice::TabResumed, &tx);
         report_screen(&ShareNotice::TabClosed, &tx);
         let mut states = Vec::new();
-        while let Ok(event) = rx.try_recv() {
+        while let Some(event) = rx.try_recv() {
             if let Event::Screen(reply) = event {
                 states.push(reply);
             }
@@ -8268,7 +9203,7 @@ mod tests {
         // The send thread is the only leg with data channels; a file message
         // decoded there must reach the app as its own event, and an open of the
         // files channel must still update the merged readiness snapshot.
-        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (tx, mut rx) = event_channel();
         let ready: ChannelReadyState = Arc::new(Mutex::new([false; 3]));
         forward_channel_events(
             &tx,
@@ -8280,7 +9215,7 @@ mod tests {
                 },
             ],
         );
-        let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv()).collect();
         assert!(
             matches!(
                 events.first(),
@@ -8505,7 +9440,7 @@ mod tests {
 
         let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
         let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
-        let (ev_tx, mut ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (ev_tx, mut ev_rx) = event_channel();
         let mic = openroom_client_media::seat::MicSignals::default();
         let output_delay = AtomicU64::new(0);
         let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
@@ -8543,7 +9478,7 @@ mod tests {
         );
 
         let mut selection = None;
-        for event in std::iter::from_fn(|| ev_rx.try_recv().ok()) {
+        for event in std::iter::from_fn(|| ev_rx.try_recv()) {
             if let Event::DeviceNotice {
                 kind: DeviceKind::Mic,
                 selection: sel,
@@ -8686,7 +9621,7 @@ mod tests {
         // `send_pass` must refresh the sum from both live numbers every pass.
         let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
         let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
-        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (ev_tx, _ev_rx) = event_channel();
         let mic = openroom_client_media::seat::MicSignals::default();
         let output_delay = AtomicU64::new(18_000);
         let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
@@ -8788,7 +9723,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
         let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
-        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (ev_tx, _ev_rx) = event_channel();
         let mic = openroom_client_media::seat::MicSignals::default();
 
         let audio = {
@@ -8995,7 +9930,7 @@ mod tests {
         // in front of a live voice.
         let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
         let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
-        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (ev_tx, _ev_rx) = event_channel();
         let mic = openroom_client_media::seat::MicSignals::default();
         let output_delay = AtomicU64::new(0);
         let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
@@ -9103,7 +10038,7 @@ mod tests {
         // access units one pass writes.
         let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
         let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
-        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let (ev_tx, _ev_rx) = event_channel();
         let mic = openroom_client_media::seat::MicSignals::default();
         let output_delay = AtomicU64::new(0);
         let mic_level: MicLevel = Arc::new(AtomicU32::new(0));

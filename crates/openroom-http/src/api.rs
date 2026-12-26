@@ -1047,10 +1047,37 @@ async fn offer(
             app.media.drop_role(&label, MediaRole::Pub);
             match app
                 .media
-                .accept_kinds(offer, MediaRole::Pub, label, vec![], video_kinds, &room_id)
+                .accept_kinds(
+                    offer,
+                    MediaRole::Pub,
+                    label.clone(),
+                    vec![],
+                    video_kinds,
+                    &room_id,
+                )
                 .await
             {
-                Ok(answer) => Json(answer).into_response(),
+                Ok(answer) => {
+                    // Re-sync the fresh publisher leg's gates from the room's
+                    // own roster entry for this participant, **re-read after
+                    // the accept**: the pre-await snapshot can be stale if a
+                    // host mute / release / media_state landed while the accept
+                    // was in flight, and its gate job would then be enqueued
+                    // after the newer one and wrongly re-open the gate. The
+                    // dropped leg above may have carried a stale gate too; a
+                    // lasting host mute or camera-off in the current roster
+                    // still holds, and a cleared flag no longer mutes the new
+                    // leg.
+                    if let Some((_, current)) = app.rooms.roster(&room_id)
+                        && let Some(p) = current.iter().find(|p| p.id == me)
+                    {
+                        let (audio_muted, video_disabled) =
+                            publisher_gates(p.media.mic_muted, p.host_muted, p.media.camera_off);
+                        app.media.set_audio_muted(&label, audio_muted);
+                        app.media.set_video_disabled(&label, video_disabled);
+                    }
+                    Json(answer).into_response()
+                }
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e),
             }
         }
@@ -1120,6 +1147,14 @@ async fn offer(
             format!("kind must be pub or sub, got {other:?}"),
         ),
     }
+}
+
+/// The media-plane gates a publisher leg starts with from the roster's own
+/// truth: audio is muted while the mic is muted or a host forced it, video is
+/// disabled while the camera is reported off. Pure so the flag combinations
+/// are testable without a room service.
+fn publisher_gates(mic_muted: bool, host_muted: bool, camera_off: bool) -> (bool, bool) {
+    (mic_muted || host_muted, camera_off)
 }
 
 /// The client's own subscriber list, checked against the room.
@@ -1234,7 +1269,7 @@ fn roster_snapshot(app: &AppShared, room_id: &str) -> Option<Vec<RosterEntry>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_wanted, mute_mode_of, offered_media};
+    use super::{checked_wanted, mute_mode_of, offered_media, publisher_gates};
     use openroom_domain::room::MuteMode;
 
     fn ids(list: &[&str]) -> Vec<String> {
@@ -1293,6 +1328,29 @@ mod tests {
         // than treated as zero media, which would pass the `wanted` check.
         assert_eq!(offered_media(&serde_json::json!({ "type": "offer" })), None);
         assert_eq!(offered_media(&serde_json::json!("v=0\r\n")), None);
+    }
+
+    #[test]
+    fn a_publishers_gates_follow_the_roster_flags() {
+        // Eight combinations of mic_muted / host_muted / camera_off: audio is
+        // closed when either mute flag is set, video is disabled only when the
+        // camera is reported off. A stale gate from the previous leg must not
+        // survive a fresh accept (the offer arm re-applies this from roster).
+        for mic_muted in [false, true] {
+            for host_muted in [false, true] {
+                for camera_off in [false, true] {
+                    assert_eq!(
+                        publisher_gates(mic_muted, host_muted, camera_off),
+                        (mic_muted || host_muted, camera_off),
+                        "mic={mic_muted} host={host_muted} cam_off={camera_off}"
+                    );
+                }
+            }
+        }
+        assert_eq!(publisher_gates(false, false, false), (false, false));
+        assert_eq!(publisher_gates(true, false, false), (true, false));
+        assert_eq!(publisher_gates(false, true, false), (true, false));
+        assert_eq!(publisher_gates(false, false, true), (false, true));
     }
 
     #[test]

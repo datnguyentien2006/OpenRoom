@@ -13,6 +13,7 @@
 //! scale, exactly like the prototype's pixel-width strokes.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use iced::mouse;
 use iced::widget::canvas;
@@ -35,8 +36,25 @@ pub const LASER_TTL_MS: u64 = 700;
 /// A laser trail is cut when the pointer pauses this long, so two separate
 /// gestures do not draw a joining streak.
 const LASER_GAP_MS: u64 = 120;
+/// Minimum freehand point spacing in surface pixels, quoted at a 1000-pixel
+/// reference surface: points are stored normalised 0..=1, and 2 px of a
+/// 1000-px surface is the 0.002-normalised decimation step below. A drag
+/// sample closer than this to the last kept point is dropped as decimation (the
+/// release point still lands, see [`PenItem::extend_end`]).
+const REFERENCE_SURFACE_PX: f32 = 1000.0;
+const MIN_SEGMENT_STEP: f32 = 2.0;
 /// Minimum spacing between two recorded freehand points, in normalised units.
-const MIN_POINT_STEP: f32 = 0.002;
+const MIN_POINT_STEP: f32 = MIN_SEGMENT_STEP / REFERENCE_SURFACE_PX;
+/// Most freehand points one stroke keeps; further drag samples are dropped so
+/// a very long drag cannot grow the point buffer without bound.
+const MAX_STROKE_POINTS: usize = 4096;
+/// Most marks one layer keeps. A layer already at the cap evicts its oldest
+/// mark(s) when a new one is committed, so ink cannot grow without bound over a
+/// long meeting.
+const MAX_PEN_ITEMS: usize = 2000;
+/// Deepest undo history one layer keeps; older edits fall off the front. Redo
+/// is bounded by the same depth.
+const MAX_UNDO_DEPTH: usize = 50;
 /// Eraser reach in normalised units.
 pub const ERASER_RADIUS: f32 = 0.02;
 /// The inline text tool's font size in logical pixels.
@@ -207,10 +225,26 @@ impl PenItem {
     fn extend(&mut self, at: Point) {
         match self {
             PenItem::Freehand { points, .. } => {
-                if points
-                    .last()
-                    .is_none_or(|last| distance(*last, at) >= MIN_POINT_STEP)
+                if points.len() < MAX_STROKE_POINTS
+                    && points
+                        .last()
+                        .is_none_or(|last| distance(*last, at) >= MIN_POINT_STEP)
                 {
+                    points.push(at);
+                }
+            }
+            PenItem::Shape { end, .. } => *end = at,
+            PenItem::Text { .. } => {}
+        }
+    }
+
+    /// Land the release point: always recorded for a freehand stroke (even
+    /// closer than the decimation step, unless it is the point already kept),
+    /// so the stroke ends where the pointer lifted.
+    fn extend_end(&mut self, at: Point) {
+        match self {
+            PenItem::Freehand { points, .. } => {
+                if points.last() != Some(&at) && points.len() < MAX_STROKE_POINTS {
                     points.push(at);
                 }
             }
@@ -265,11 +299,14 @@ fn segment_distance(a: Point, b: Point, p: Point) -> f32 {
 
 /// One undoable layer edit. Undo inverts it; redo re-applies it. Each entry
 /// carries enough data to be replayed in either direction.
+///
+/// Items are shared as `Arc<PenItem>`: committing, clearing, undoing and
+/// redoing move references, never deep-copy point buffers.
 #[derive(Clone, Debug)]
 enum Edit {
-    Added { index: usize, item: PenItem },
-    Removed { index: usize, item: PenItem },
-    Cleared { items: Vec<PenItem> },
+    Added { index: usize, item: Arc<PenItem> },
+    Removed { index: usize, item: Arc<PenItem> },
+    Cleared { items: Vec<Arc<PenItem>> },
 }
 
 /// A laser trail: points with the clock reading when each was fed.
@@ -281,29 +318,59 @@ pub struct LaserTrail {
 /// One surface's marks, its undo/redo history and its laser trails.
 #[derive(Clone, Debug, Default)]
 pub struct PenLayer {
-    pub items: Vec<PenItem>,
+    pub items: Vec<Arc<PenItem>>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     pub lasers: Vec<LaserTrail>,
 }
 
 impl PenLayer {
+    /// Push one undo entry, dropping the oldest past [`MAX_UNDO_DEPTH`].
+    fn push_undo(&mut self, edit: Edit) {
+        self.undo.push(edit);
+        if self.undo.len() > MAX_UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Push one redo entry, bounded like the undo stack.
+    fn push_redo(&mut self, edit: Edit) {
+        self.redo.push(edit);
+        if self.redo.len() > MAX_UNDO_DEPTH {
+            self.redo.remove(0);
+        }
+    }
+
     fn add(&mut self, item: PenItem) {
-        self.items.push(item.clone());
-        self.undo.push(Edit::Added {
-            index: self.items.len() - 1,
-            item,
-        });
+        if self.items.len() >= MAX_PEN_ITEMS {
+            // Drop the oldest marks to make room. History that predates the
+            // eviction cannot be replayed positionally against the shifted
+            // list, so the layer's undo/redo reset with the eviction instead
+            // of resurrecting or removing the wrong mark later.
+            let excess = self.items.len() + 1 - MAX_PEN_ITEMS;
+            self.items.drain(..excess);
+            self.undo.clear();
+            self.redo.clear();
+            tracing::debug!(
+                evicted = excess,
+                cap = MAX_PEN_ITEMS,
+                "pen layer item cap reached; dropped the oldest marks"
+            );
+        }
+        let item = Arc::new(item);
+        let index = self.items.len();
+        self.items.push(Arc::clone(&item));
+        self.push_undo(Edit::Added { index, item });
         self.redo.clear();
     }
 
     /// Remove the topmost item the eraser reaches.
-    fn erase_at(&mut self, at: Point) -> Option<PenItem> {
+    fn erase_at(&mut self, at: Point) -> Option<Arc<PenItem>> {
         let index = self.items.iter().rposition(|item| item.hits(at))?;
         let item = self.items.remove(index);
-        self.undo.push(Edit::Removed {
+        self.push_undo(Edit::Removed {
             index,
-            item: item.clone(),
+            item: Arc::clone(&item),
         });
         self.redo.clear();
         Some(item)
@@ -314,7 +381,7 @@ impl PenLayer {
             return;
         }
         let items = std::mem::take(&mut self.items);
-        self.undo.push(Edit::Cleared { items });
+        self.push_undo(Edit::Cleared { items });
         self.redo.clear();
     }
 
@@ -322,7 +389,7 @@ impl PenLayer {
         let Some(edit) = self.undo.pop() else {
             return false;
         };
-        let inverse = match edit.clone() {
+        let inverse = match edit {
             Edit::Added { index, item } => {
                 if index < self.items.len() {
                     self.items.remove(index);
@@ -330,7 +397,8 @@ impl PenLayer {
                 Edit::Added { index, item }
             }
             Edit::Removed { index, item } => {
-                self.items.insert(index.min(self.items.len()), item.clone());
+                self.items
+                    .insert(index.min(self.items.len()), Arc::clone(&item));
                 Edit::Removed { index, item }
             }
             Edit::Cleared { items } => {
@@ -338,7 +406,7 @@ impl PenLayer {
                 Edit::Cleared { items: current }
             }
         };
-        self.redo.push(inverse);
+        self.push_redo(inverse);
         true
     }
 
@@ -346,9 +414,10 @@ impl PenLayer {
         let Some(edit) = self.redo.pop() else {
             return false;
         };
-        let inverse = match edit.clone() {
+        let inverse = match edit {
             Edit::Added { index, item } => {
-                self.items.insert(index.min(self.items.len()), item.clone());
+                self.items
+                    .insert(index.min(self.items.len()), Arc::clone(&item));
                 Edit::Added { index, item }
             }
             Edit::Removed { index, item } => {
@@ -363,7 +432,7 @@ impl PenLayer {
                 Edit::Cleared { items: current }
             }
         };
-        self.undo.push(inverse);
+        self.push_undo(inverse);
         true
     }
 
@@ -571,6 +640,10 @@ impl PenState {
         if let Some(mut stroke) = self.stroke.take() {
             if self.tool.is_shape() {
                 stroke.extend(at);
+            } else if self.tool.is_freehand() {
+                // Decimation drops close drag samples, but the stroke must end
+                // where the pointer lifted: always land the release point.
+                stroke.extend_end(at);
             }
             if !stroke.is_degenerate() {
                 self.layer().add(stroke);
@@ -697,7 +770,9 @@ pub struct PenPointerState {
 /// borrowing the model) keeps the program free of a lifetime and matches the
 /// whiteboard program's shape.
 pub struct PenProgram {
-    pub items: Vec<PenItem>,
+    /// The committed marks, shared with the layer as `Arc` (cloning the vec
+    /// clones pointers, never point buffers).
+    pub items: Vec<Arc<PenItem>>,
     pub stroke: Option<PenItem>,
     pub lasers: Vec<LaserTrail>,
     pub tokens: Tokens,
@@ -822,7 +897,7 @@ impl canvas::Program<Message> for PenProgram {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let rect = self.content_rect(bounds);
         for item in &self.items {
-            draw_item(&mut frame, item, rect, self.tokens);
+            draw_item(&mut frame, item.as_ref(), rect, self.tokens);
         }
         draw_lasers(&mut frame, &self.lasers, rect, self.now);
         if let Some(stroke) = &self.stroke {
@@ -863,18 +938,19 @@ fn draw_item(frame: &mut canvas::Frame, item: &PenItem, rect: ContentRect, t: To
                 (*width_px, 1.0)
             };
             let ink = pen_color.resolve(t).scale_alpha(alpha);
-            let mapped: Vec<Point> = points.iter().map(|p| map(*p, rect)).collect();
-            let Some(first) = mapped.first().copied() else {
+            // Map on the fly into the path builder instead of collecting a
+            // mapped point vector on every draw; geometry is identical.
+            let Some(first) = points.first().map(|p| map(*p, rect)) else {
                 return;
             };
-            if mapped.len() == 1 {
+            if points.len() == 1 {
                 frame.fill(&canvas::Path::circle(first, width / 2.0), ink);
                 return;
             }
             let path = canvas::Path::new(|p| {
                 p.move_to(first);
-                for point in &mapped[1..] {
-                    p.line_to(*point);
+                for point in points.iter().skip(1) {
+                    p.line_to(map(*point, rect));
                 }
             });
             frame.stroke(
@@ -1189,12 +1265,12 @@ mod tests {
             ..PenState::default()
         };
         draw_stroke(&mut pen, &[(0.1, 0.1), (0.2, 0.2)]);
-        let PenItem::Freehand { width_px, tool, .. } = pen.layer_ref().unwrap().items[0].clone()
+        let PenItem::Freehand { width_px, tool, .. } = pen.layer_ref().unwrap().items[0].as_ref()
         else {
             panic!("a freehand item");
         };
-        assert_eq!(width_px, PenSize::S.width_px());
-        assert_eq!(tool, PenTool::Highlighter);
+        assert_eq!(*width_px, PenSize::S.width_px());
+        assert_eq!(*tool, PenTool::Highlighter);
     }
 
     #[test]
@@ -1204,7 +1280,7 @@ mod tests {
         pen.press(at(0.4, 0.4), 0);
         pen.text_input("  hello\u{7} world  ".into());
         pen.text_submit();
-        let PenItem::Text { body, .. } = &pen.layer_ref().unwrap().items[0] else {
+        let PenItem::Text { body, .. } = pen.layer_ref().unwrap().items[0].as_ref() else {
             panic!("a text item");
         };
         assert_eq!(body, "hello world");
@@ -1305,5 +1381,135 @@ mod tests {
         assert!(pen.layer_ref().unwrap().items.is_empty());
         pen.undo();
         assert_eq!(pen.layer_ref().unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn freehand_decimation_drops_close_points_but_keeps_the_release_point() {
+        let mut pen = PenState::default();
+        pen.press(at(0.100, 0.100), 0);
+        // Closer than the 0.002-normalised (2 px on a 1000 px surface) step:
+        // dropped by decimation.
+        pen.drag_point(at(0.101, 0.100), 0);
+        // At the step: kept.
+        pen.drag_point(at(0.103, 0.100), 0);
+        // The release point is closer than the step to the last kept point,
+        // but a stroke must end where the pointer lifted: kept regardless.
+        pen.release(at(0.104, 0.100));
+        let layer = pen.layer_ref().expect("layer");
+        let PenItem::Freehand { points, .. } = layer.items[0].as_ref() else {
+            panic!("a freehand item");
+        };
+        assert_eq!(points.len(), 3, "points: {points:?}");
+        assert_eq!(points[0], at(0.100, 0.100));
+        assert_eq!(points[1], at(0.103, 0.100));
+        assert_eq!(points[2], at(0.104, 0.100), "the release point must land");
+    }
+
+    #[test]
+    fn a_layer_at_the_item_cap_evicts_the_oldest_mark() {
+        let mut layer = PenLayer::default();
+        for i in 0..(MAX_PEN_ITEMS + 5) {
+            layer.add(PenItem::Text {
+                color: PenColor::Ink,
+                at: at(0.5, 0.5),
+                body: i.to_string(),
+            });
+        }
+        assert_eq!(
+            layer.items.len(),
+            MAX_PEN_ITEMS,
+            "the item cap did not hold"
+        );
+        let PenItem::Text { body, .. } = layer.items[0].as_ref() else {
+            panic!("a text item");
+        };
+        assert_eq!(*body, "5", "the oldest marks were not the ones evicted");
+        let PenItem::Text { body, .. } = layer.items[MAX_PEN_ITEMS - 1].as_ref() else {
+            panic!("a text item");
+        };
+        assert_eq!(*body, (MAX_PEN_ITEMS + 4).to_string());
+        // The eviction cleared the pre-eviction history, so the only undo left
+        // is the add of the newest mark itself: it removes that mark (never a
+        // shifted older one), and a second undo has nothing to replay.
+        assert!(layer.undo(), "the newest mark's own undo must survive");
+        assert_eq!(layer.items.len(), MAX_PEN_ITEMS - 1);
+        let PenItem::Text { body, .. } = layer.items[0].as_ref() else {
+            panic!("a text item");
+        };
+        assert_eq!(*body, "5", "undo removed the wrong mark after eviction");
+        assert!(!layer.undo(), "undo ran against evicted history");
+    }
+
+    #[test]
+    fn undo_depth_is_capped_and_drops_the_oldest_edits() {
+        let mut pen = PenState::default();
+        for i in 0..(MAX_UNDO_DEPTH + 10) {
+            let x = 0.05 + i as f32 * 0.01;
+            draw_stroke(&mut pen, &[(x, 0.1), (x + 0.005, 0.1)]);
+        }
+        {
+            let layer = pen.layer_ref().expect("layer");
+            assert_eq!(layer.items.len(), MAX_UNDO_DEPTH + 10);
+            assert_eq!(
+                layer.undo.len(),
+                MAX_UNDO_DEPTH,
+                "the undo stack was not capped"
+            );
+        }
+        for _ in 0..MAX_UNDO_DEPTH {
+            pen.undo();
+        }
+        let layer = pen.layer_ref().expect("layer");
+        assert!(
+            layer.undo.is_empty(),
+            "more than MAX_UNDO_DEPTH edits were undone"
+        );
+        assert_eq!(
+            layer.items.len(),
+            10,
+            "the oldest strokes must survive once the undo cap dropped their edits"
+        );
+        assert!(!pen.layer().undo(), "an empty undo stack reported an undo");
+    }
+
+    #[test]
+    fn pen_items_are_shared_as_arcs_across_undo_redo_and_the_program() {
+        let mut pen = PenState::default();
+        draw_stroke(&mut pen, &[(0.1, 0.1), (0.2, 0.2), (0.3, 0.3)]);
+        let layer = pen.layer_ref().expect("layer");
+        let committed = Arc::clone(&layer.items[0]);
+        // One reference in the layer and one in the undo entry; the clone the
+        // test holds is the third. A deep copy on commit would show two.
+        assert_eq!(
+            Arc::strong_count(&committed),
+            3,
+            "commit deep-copied the item instead of sharing it"
+        );
+
+        pen.undo();
+        assert!(pen.layer_ref().expect("layer").items.is_empty());
+        assert_eq!(
+            Arc::strong_count(&committed),
+            2,
+            "undo deep-copied the item instead of moving its Arc"
+        );
+        pen.redo();
+        let restored = Arc::clone(&pen.layer_ref().expect("layer").items[0]);
+        assert!(
+            Arc::ptr_eq(&committed, &restored),
+            "redo restored a different item value"
+        );
+        drop(restored);
+        // items + undo entry + the test's clone.
+        assert_eq!(Arc::strong_count(&committed), 3);
+
+        let program = PenProgram::from_state(&pen, crate::theme::tokens(false), 0);
+        assert!(
+            Arc::ptr_eq(&program.items[0], &committed),
+            "the canvas program deep-copied the layer's items"
+        );
+        assert_eq!(program.items.len(), 1);
+        // items + undo entry + the test's clone + the program's vec.
+        assert_eq!(Arc::strong_count(&committed), 4);
     }
 }

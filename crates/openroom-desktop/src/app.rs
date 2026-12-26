@@ -93,10 +93,35 @@ pub const MEETING_FPS: Fps = 30;
 /// at.
 pub const LIVE_FPS: Fps = 60;
 
+/// The housekeeping clock a normal live meeting's grid ticker runs at.
+///
+/// A live meeting no longer redraws on a 60 Hz grid/ticker pump: new decoded
+/// pictures wake the UI through the media thread's coalesced
+/// [`media::Event::VideoFrame`] nudge (one redraw per new picture), and this
+/// coarse clock only runs the housekeeping the dock/HUD need (mic meter,
+/// render sample, probe feed, reaction prune, file stall check, announcement
+/// expiry). Five hertz keeps those responsive at a fraction of the CPU of the
+/// old 60 Hz clock. Budget probes keep `meeting_fps` so the measurement
+/// baseline is unchanged.
+pub const HOUSEKEEPING_FPS: Fps = 5;
+
 /// The frame clock rate for a meeting: `LIVE_FPS` when a media thread exists,
 /// else `MEETING_FPS`. A pure function so the choice is unit-testable.
 fn meeting_fps(live: bool) -> Fps {
     if live { LIVE_FPS } else { MEETING_FPS }
+}
+
+/// The grid ticker rate a meeting opens at: a live meeting in normal use runs
+/// at the coarse [`HOUSEKEEPING_FPS`] (video motion redraws on media nudges,
+/// not on the grid clock); a budget probe keeps `meeting_fps(live)` so its
+/// cadence measurement is unchanged; a synthetic (no live session) grid keeps
+/// `MEETING_FPS`. Pure so the choice is unit-testable.
+fn grid_fps(live: bool, probe: bool) -> Fps {
+    if live && !probe {
+        HOUSEKEEPING_FPS
+    } else {
+        meeting_fps(live)
+    }
 }
 
 /// The room-ID rules assumed before `GET /api/mode` answers. They are the web
@@ -864,7 +889,7 @@ impl App {
         );
         self.lobby_camera = None;
         self.lobby_speaker = None;
-        let fps = meeting_fps(live.is_some());
+        let fps = grid_fps(live.is_some(), self.probe.is_some());
         let mut grid = crate::grid::Grid::new(fps);
         grid.open(fps);
         // The render governor acts on a live meeting — the product path — and is
@@ -1683,15 +1708,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(probe) = &app.probe {
                 probe.frame_seen(stage_picture(app.meeting.as_ref()));
             }
-            // Seed the presented-video baseline on the first tick only, and
-            // never advance it here. The baseline is advanced by
-            // `Message::Presented` alone: iced re-evaluates `subscription(app)`
-            // after this message batch, so advancing it on the tick would make
-            // `should_redraw_video` false at the subscription pass that follows,
-            // leaving `frames()` unarmed and starving the pump (RC1).
-            if app.video_presented.is_none() {
-                app.video_presented = Some(video_frame_set(app));
-            }
+            // This housekeeping tick is itself a redraw (iced redraws after
+            // every non-empty message batch), so record the pictures it shows
+            // as the presented baseline: a picture that reached the buffer
+            // since the last nudge/tick is on screen now, and advancing the
+            // baseline keeps `should_redraw_video` false so no per-vsync pump
+            // is armed on its account. (Probe and fullscreen runs keep
+            // `frames()` armed through their own terms; `Presented` updates
+            // the baseline there too.)
+            record_video_presented(app);
             // Opportunistic reaction pruning: the gated reaction ticker is
             // the compliance clock, but a frame tick that lands first must
             // not leave an expired badge drawn either.
@@ -1720,11 +1745,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(probe) = &app.probe {
                 probe.presented(at);
             }
-            // A presented frame is the newest baseline, so the next
-            // subscription pass drops the per-vsync `frames()` clock once the
-            // visible video is still again — unless a live meeting has
-            // publishers/a presenter, whose continuity term keeps it armed.
-            app.video_presented = Some(video_frame_set(app));
+            // A presented frame shows the current pictures: record them as the
+            // baseline. In ordinary windowed meetings `frames()` is not armed
+            // for motion (the media `VideoFrame` nudge drives redraws), so
+            // this path serves the probe and fullscreen pumps.
+            record_video_presented(app);
         }
         Message::Key(event) => return on_key(app, event),
         Message::WindowFocused(focused) => {
@@ -2015,135 +2040,170 @@ pub fn view(app: &App) -> Element<'_, Message> {
 ///
 /// A picture is its texture id and the generation of the frame in it — exactly
 /// the pair the renderer compares to decide whether to upload again. A card is
-/// a separate variant because it is a cell with no picture at all; the label is
-/// what tells one card from another, so a camera turning off (a picture
-/// becoming a card) and a card being swapped for another both read as a change.
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum VideoCell {
+/// a separate variant because it is a cell with no picture at all; the camera
+/// slot and a hash of the label tell one card from another, so a camera
+/// turning off (a picture becoming a card) and a renamed or swapped card both
+/// read as a change without cloning a display name on the comparison path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum VideoCell {
     Picture(u64, u64),
-    Card(String),
+    Card { slot: usize, name_hash: u64 },
 }
 
 /// The visible video pictures as one comparable value.
 ///
 /// This is what [`should_redraw_video`] diffs to decide whether the per-vsync
 /// `frames()` subscription is wanted: everything the meeting paints from a
-/// picture buffer — every gallery cell ([`Meeting::tiles`], each by its
-/// [`crate::tile::Tile::id`] and [`crate::tile::Tile::generation`]), the two
-/// local preview slots (the camera self-view and a local share's Stage), and
-/// the Stage's slot and generation ([`screen_generation`]). The camera preview
-/// slot is carried on its own because the media loop empties it the instant the
-/// camera stops — the `FIX-L1` camera-off — and that emptied slot has to read
-/// as a change on the very next tick, before any tile leaves the layout. The
-/// derived equality is the whole comparison; a still meeting compares equal.
+/// picture buffer — every gallery cell (built by [`Meeting::video_frame_key`]
+/// without allocating names: each picture by its [`crate::tile::Tile::id`] and
+/// [`crate::tile::Tile::generation`], each placeholder by camera slot + label
+/// hash), the two local preview slots (the camera self-view and a local
+/// share's Stage), the Stage's slot and generation, and the shared frame
+/// generation the media thread bumps on every published picture and buffer
+/// purge. The derived equality is the whole comparison; a still meeting
+/// compares equal.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct VideoFrameSet {
+pub(crate) struct VideoFrameSet {
     /// One entry per gallery cell, in draw order.
-    cells: Vec<VideoCell>,
+    pub(crate) cells: Vec<VideoCell>,
     /// The Stage's slot and picture generation, when a presenter is on it.
-    stage: Option<(usize, u64)>,
+    pub(crate) stage: Option<(usize, u64)>,
     /// The local self-view camera's newest generation, when it has one.
-    camera_preview: Option<u64>,
+    pub(crate) camera_preview: Option<u64>,
     /// The local share's preview generation, when this client presents.
-    screen_preview: Option<u64>,
+    pub(crate) screen_preview: Option<u64>,
+    /// The shared frame-generation counter this key was read at.
+    pub(crate) frame_gen: u64,
 }
 
-/// Gather the meeting's visible video pictures into a value a redraw can be
-/// decided on. Pure over the model, so a test can drive it without a window.
-///
-/// Every frame guard is taken and dropped one at a time, in the order the tile
-/// path establishes (`frames`, then the self-view slot): the camera preview and
-/// the decoded-frame buffer are different mutexes, and holding one while taking
-/// the other is the ordering [`Meeting::camera_tiles`] warns against.
+impl VideoFrameSet {
+    /// Reset for a fresh fill, keeping the cell buffer's capacity so a
+    /// steady-state key allocation-free after warm-up.
+    pub(crate) fn clear(&mut self) {
+        self.cells.clear();
+        self.stage = None;
+        self.camera_preview = None;
+        self.screen_preview = None;
+        self.frame_gen = 0;
+    }
+
+    pub(crate) fn push_picture(&mut self, id: u64, generation: u64) {
+        self.cells.push(VideoCell::Picture(id, generation));
+    }
+
+    pub(crate) fn push_card(&mut self, slot: usize, name_hash: u64) {
+        self.cells.push(VideoCell::Card { slot, name_hash });
+    }
+}
+
+// Reused scratch buffer for the video key: [`should_redraw_video`] takes
+// `&App`, and the presentation key is read once per message (the media
+// thread's per-picture nudge, the 5 Hz housekeeping tick, `Presented` in
+// probe/fullscreen runs), so reusing one thread-local buffer keeps steady
+// state allocation-free as long as the meeting's cell count is stable.
+thread_local! {
+    static VIDEO_KEY_SCRATCH: std::cell::RefCell<VideoFrameSet> =
+        std::cell::RefCell::new(VideoFrameSet::default());
+}
+
+/// Fill `out` with the meeting's visible video picture key. Pure over the
+/// model, so a test can drive it without a window.
+fn video_frame_key(app: &App, out: &mut VideoFrameSet) {
+    out.clear();
+    if let Some(meeting) = &app.meeting {
+        meeting.video_frame_key(out);
+    }
+}
+
+/// Gather the meeting's visible video pictures into a fresh value (tests and
+/// cold paths; the hot path fills the thread-local scratch via
+/// [`video_frame_key`]).
+#[cfg(test)]
 fn video_frame_set(app: &App) -> VideoFrameSet {
-    let Some(meeting) = &app.meeting else {
-        return VideoFrameSet::default();
-    };
-    let cells = meeting
-        .tiles()
-        .into_iter()
-        .map(|cell| match cell {
-            crate::tile::GalleryTile::Picture(named) => {
-                VideoCell::Picture(named.tile.id(), named.tile.generation())
-            }
-            crate::tile::GalleryTile::Placeholder(card) => VideoCell::Card(card.name),
-        })
-        .collect();
-    // Read the two preview slots after `tiles` has released the frame buffer.
-    let camera_preview = meeting.live.as_ref().and_then(|live| {
-        live.camera_preview
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|frame| frame.generation))
-    });
-    let screen_preview = meeting.live.as_ref().and_then(|live| {
-        live.preview
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|frame| frame.generation))
-    });
-    VideoFrameSet {
-        cells,
-        stage: screen_generation(meeting),
-        camera_preview,
-        screen_preview,
-    }
+    let mut out = VideoFrameSet::default();
+    video_frame_key(app, &mut out);
+    out
 }
 
-/// Whether the meeting's visible video has moved since the last presented
-/// frame.
+/// Whether the meeting's visible video has moved since the last baseline.
 ///
-/// The baseline is [`App::video_presented`], seeded on the first grid tick and
-/// written on every present; a meeting whose pictures have not changed compares
-/// equal and wants no redraw. `None` — nothing recorded yet — reads as "no
-/// change": there is nothing to diff against, and chasing a redraw on every
-/// message would be exactly the pump this predicate exists to stop.
+/// The baseline is [`App::video_presented`], seeded on the first tick and
+/// advanced whenever a redraw is requested for the new picture (the media
+/// thread's [`media::Event::VideoFrame`] nudge, the housekeeping tick, or a
+/// presented frame in probe/fullscreen runs); a meeting whose pictures have
+/// not changed compares equal and wants no redraw. `None` — nothing recorded
+/// yet — reads as "no change": there is nothing to diff against.
+///
+/// The comparison fills the thread-local scratch rather than calling
+/// [`Meeting::tiles`], so it allocates nothing once the cell buffer is warm
+/// and clones no participant names.
 fn should_redraw_video(app: &App) -> bool {
-    match &app.video_presented {
-        None => false,
-        Some(presented) => *presented != video_frame_set(app),
-    }
+    let Some(presented) = &app.video_presented else {
+        return false;
+    };
+    VIDEO_KEY_SCRATCH.with(|cell| {
+        let mut key = cell.borrow_mut();
+        video_frame_key(app, &mut key);
+        presented != &*key
+    })
 }
 
-/// Whether a live meeting has video worth a continuous per-vsync pump: a
-/// publisher sending, or a presenter on the Stage.
-fn meeting_has_active_video(app: &App) -> bool {
-    app.meeting
-        .as_ref()
-        .and_then(|m| m.live.as_ref())
-        .is_some_and(|live| live.share.presenter.is_some() || !live.layout.publishers.is_empty())
+/// Record the current visible pictures as the presented baseline, reusing
+/// the old baseline's cell buffer as the next scratch (no steady-state
+/// allocation). Called whenever a message batch requests the redraw that
+/// shows the picture: the media `VideoFrame` nudge, the housekeeping `Tick`,
+/// and `Presented` for probe/fullscreen pumps.
+fn record_video_presented(app: &mut App) {
+    VIDEO_KEY_SCRATCH.with(|cell| {
+        let mut key = cell.borrow_mut();
+        video_frame_key(app, &mut key);
+        match &mut app.video_presented {
+            Some(presented) => std::mem::swap(presented, &mut *key),
+            None => app.video_presented = Some(std::mem::take(&mut *key)),
+        }
+    });
+}
+
+/// The pure decision behind [`wants_frame_events`], split out so the probe,
+/// fullscreen and motion terms are unit-testable without a real `Probe`.
+fn wants_frame_events_terms(probe: bool, fullscreen_meeting: bool, redraw_video: bool) -> bool {
+    probe || fullscreen_meeting || redraw_video
 }
 
 /// Whether the app asks iced for an event after every presented frame.
 ///
 /// iced redraws a window for the message a subscription emits —
-/// `iced_winit` calls `request_redraw` after every non-empty message batch — so
-/// `frames()`, which emits one message per presented frame, is a redraw pump
-/// that keeps itself alive: each `Presented` forces the redraw that presents
-/// the next. The probe wants that stream to time a frame. The app wants it
-/// while the visible video is moving ([`should_redraw_video`]) and, in a live
-/// meeting, while the window is fullscreen. The fullscreen term keeps the
-/// per-vsync pump 98b had: a single `Resized` redraw's present may not compose
-/// on DX12 borderless fullscreen
-/// (`.opencode/zr-cua-loop/phase2a2-dx12/diag-fullscreen-freeze.md`), so the
-/// pump re-presents per vsync until it does; it is gated on `meeting.is_some()`
-/// so the lobby never pumps. Outside a meeting, fullscreen never asks for frame
-/// events.
+/// `iced_winit` calls `request_redraw` after every non-empty message batch —
+/// so rendering is message-driven: a live meeting's new pictures arrive as
+/// the media thread's coalesced [`media::Event::VideoFrame`] nudge (one
+/// message, and therefore one redraw, per new picture, at the arrival rate),
+/// and its housekeeping runs on the coarse [`HOUSEKEEPING_FPS`] grid ticker.
+/// No continuous per-vsync pump is needed for ordinary video motion, and a
+/// still meeting asks for none.
 ///
-/// While a live meeting has publishers or a presenter the per-vsync pump stays
-/// armed continuously ([`meeting_has_active_video`]): no
-/// disarm-after-`Presented`/re-arm churn, and no waiting for the next `Tick`
-/// to notice a new frame. `Presented` remains the sole advance of the
-/// presented baseline ([`App::video_presented`]). The lobby (no meeting), the
-/// synthetic grid (no live session) and a live-but-alone meeting (no
-/// publishers, no presenter) stay quiet at `Tick` cadence.
+/// `frames()` (which emits one `Message::Presented` per presented frame) is
+/// asked for only when:
+/// - a budget probe wants that stream to time presented frames
+///   ([`Probe::wants_frame_events`]);
+/// - the window is fullscreen inside a meeting: a single `Resized` redraw's
+///   present may not compose on DX12 borderless fullscreen
+///   (`.opencode/zr-cua-loop/phase2a2-dx12/diag-fullscreen-freeze.md`), so the
+///   pump re-presents per vsync until it does; gated on `meeting.is_some()`
+///   so the lobby never pumps;
+/// - the visible video moved since the baseline was recorded (a frame landed
+///   between the last baseline advance and this subscription pass, so one
+///   vsync-clocked `Presented` bridges it without waiting for the next tick).
+///
+/// The old always-armed "live meeting has publishers/presenter" term is gone:
+/// it was a 60 Hz redraw pump in every live meeting even when nothing moved.
 pub fn wants_frame_events(app: &App) -> bool {
-    app.probe
-        .as_ref()
-        .is_some_and(|probe| probe.wants_frame_events())
-        || (app.window_fullscreen && app.meeting.is_some())
-        || meeting_has_active_video(app)
-        || should_redraw_video(app)
+    wants_frame_events_terms(
+        app.probe
+            .as_ref()
+            .is_some_and(|probe| probe.wants_frame_events()),
+        app.window_fullscreen && app.meeting.is_some(),
+        should_redraw_video(app),
+    )
 }
 
 /// Whether the pre-join lobby's preview needs the per-vsync frame clock.
@@ -5930,6 +5990,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             media::Event::ShareAudio(_)
                 | media::Event::Room(_)
                 | media::Event::NetQuality { .. }
+                | media::Event::VideoFrame { .. }
                 | media::Event::Reconnecting { .. }
                 | media::Event::ReconnectFailed { .. }
                 | media::Event::DeviceNotice { .. }
@@ -5967,6 +6028,15 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             if let Some(meeting) = &mut app.meeting {
                 meeting.stats = Some(stats);
             }
+        }
+        // A new picture (or a cleared buffer / local preview) was published
+        // into the shared frame buffer. This message batch is the redraw that
+        // presents it, so record the current pictures as the baseline; the
+        // wake is coalesced latest-wins, so a stalled UI wakes once and reads
+        // the newest buffer state via the key.
+        media::Event::VideoFrame { generation } => {
+            tracing::trace!(generation, "video frame nudge");
+            record_video_presented(app);
         }
         // W2-L16: network quality and reconnect state are chip state only.
         // Unlike Failed/Ended, none of these tears the meeting down: a
@@ -7771,6 +7841,35 @@ mod tests {
             "the synthetic budget grid stays at 30 fps"
         );
         assert_ne!(LIVE_FPS, MEETING_FPS, "the two clocks must be distinct");
+    }
+
+    #[test]
+    fn a_live_meeting_runs_the_coarse_housekeeping_clock_unless_a_probe_asks_for_60hz() {
+        // An ordinary live meeting no longer ticks its grid at 60 Hz: video
+        // motion arrives as media nudges and the grid ticker only does
+        // housekeeping. A budget probe keeps the old 60 Hz cadence so its
+        // measurement baseline is unchanged.
+        assert_eq!(
+            grid_fps(true, false),
+            HOUSEKEEPING_FPS,
+            "a normal live meeting must run the coarse housekeeping clock"
+        );
+        const {
+            assert!(
+                HOUSEKEEPING_FPS < LIVE_FPS,
+                "the housekeeping clock must be much coarser than the old live pump"
+            )
+        }
+        assert_eq!(
+            grid_fps(true, true),
+            LIVE_FPS,
+            "a live budget probe keeps the 60 Hz measurement clock"
+        );
+        assert_eq!(
+            grid_fps(false, false),
+            MEETING_FPS,
+            "the synthetic grid keeps the 30 fps budget clock"
+        );
     }
 
     #[test]
@@ -10850,8 +10949,9 @@ mod tests {
     /// An app in a presenting live meeting: `bob` publishes and presents, and
     /// the frame buffer is built by hand (the live thread never publishes
     /// here), with the screen in slot 1 — one publisher means one camera and
-    /// one screen. Windowed, with no probe: only the continuity term in
-    /// `wants_frame_events` can arm the pump once the baseline is recorded.
+    /// one screen. Windowed, with no probe: once the baseline is recorded a
+    /// still picture must leave `wants_frame_events` false; motion or a
+    /// fullscreen window arms it.
     fn presenting_app_for_tests() -> App {
         let mut app = app_for_tests();
         let mut meeting = meeting_for_tests();
@@ -10891,43 +10991,188 @@ mod tests {
     }
 
     #[test]
-    fn a_presenting_meeting_asks_for_frame_events_even_when_still() {
-        // FIX-L7 continuity: the baseline is recorded after the frame, so the
-        // picture is still and `should_redraw_video` is false; windowed with
-        // no probe, only a live presenter/publisher can arm the pump.
-        // Removing the `meeting_has_active_video` term from
-        // `wants_frame_events` makes this fail.
+    fn a_still_live_meeting_asks_for_no_frame_events_but_a_new_picture_does() {
+        // The new invariant: a live meeting with a presenter and publishers,
+        // whose recorded picture has not moved, must NOT ask for the per-vsync
+        // `frames()` pump. A new picture reads as a change and a coalesced
+        // media `VideoFrame` nudge is the message (and redraw) that presents it
+        // and advances the baseline back to still.
         let mut app = presenting_app_for_tests();
-        write_presenter_frame(
-            &app,
-            7,
-            std::sync::Arc::new(openroom_client_media::frame::YuvFrame::black(2, 2)),
-        );
+        let frame = std::sync::Arc::new(openroom_client_media::frame::YuvFrame::black(2, 2));
+        write_presenter_frame(&app, 7, frame.clone());
         app.video_presented = Some(video_frame_set(&app));
         assert!(
             !should_redraw_video(&app),
             "the recorded picture read as a change"
         );
         assert!(
+            !wants_frame_events(&app),
+            "a still live meeting with a presenter armed the per-vsync pump"
+        );
+
+        write_presenter_frame(&app, 8, frame);
+        assert!(
+            should_redraw_video(&app),
+            "a new screen picture did not read as a change"
+        );
+        assert!(
             wants_frame_events(&app),
-            "a presenting meeting asked for no frame events"
+            "a moved picture did not arm the bridging frame event"
+        );
+
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::VideoFrame { generation: 1 }),
+        );
+        assert!(
+            !should_redraw_video(&app),
+            "the media nudge did not advance the presented baseline"
+        );
+        assert!(
+            !wants_frame_events(&app),
+            "the media nudge left the per-vsync pump armed"
         );
     }
 
     #[test]
-    fn thirty_background_frames_need_no_tick_to_keep_the_pump_armed() {
-        // FIX-L7: thirty remote screen generations land with no `Tick` and no
-        // input between them; each is recorded as presented (the `Presented`
-        // advance) and the pump must stay armed throughout, across a
-        // fullscreen toggle no frame depends on. Removing the continuity
-        // term fails the first `wants_frame_events` assertion.
+    fn video_keys_follow_frame_generation_cards_and_name_changes() {
+        let mut app = presenting_app_for_tests();
+        // Clear the presenter so the publisher is a placeholder card in slot 0.
+        {
+            let live = app
+                .meeting
+                .as_mut()
+                .expect("meeting")
+                .live
+                .as_mut()
+                .expect("live");
+            live.share.presenter = None;
+            live.layout
+                .names
+                .insert("bob".to_string(), "Bob".to_string());
+        }
+        app.video_presented = Some(video_frame_set(&app));
+        assert!(!should_redraw_video(&app), "a still card read as a change");
+
+        // The shared frame generation is part of the key: a buffer purge or a
+        // published picture bumps it even before any slot value is inspected.
+        {
+            let live = app
+                .meeting
+                .as_mut()
+                .expect("meeting")
+                .live
+                .as_mut()
+                .expect("live");
+            live.frame_gen
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        assert!(
+            should_redraw_video(&app),
+            "a bumped frame generation did not read as a change"
+        );
+        app.video_presented = Some(video_frame_set(&app));
+
+        // A renamed participant changes the card's label hash.
+        {
+            let live = app
+                .meeting
+                .as_mut()
+                .expect("meeting")
+                .live
+                .as_mut()
+                .expect("live");
+            live.layout
+                .names
+                .insert("bob".to_string(), "Bobby".to_string());
+        }
+        assert!(
+            should_redraw_video(&app),
+            "a renamed card did not read as a change"
+        );
+        app.video_presented = Some(video_frame_set(&app));
+
+        // Placeholder to picture and picture generation changes both read.
+        let frame = std::sync::Arc::new(openroom_client_media::frame::YuvFrame::black(2, 2));
+        {
+            let live = app
+                .meeting
+                .as_mut()
+                .expect("meeting")
+                .live
+                .as_mut()
+                .expect("live");
+            live.frames.lock().expect("frames")[0] = Some((3, frame.clone()));
+        }
+        assert!(
+            should_redraw_video(&app),
+            "placeholder -> picture did not read as a change"
+        );
+        app.video_presented = Some(video_frame_set(&app));
+        {
+            let live = app
+                .meeting
+                .as_mut()
+                .expect("meeting")
+                .live
+                .as_mut()
+                .expect("live");
+            live.frames.lock().expect("frames")[0] = Some((4, frame));
+        }
+        assert!(
+            should_redraw_video(&app),
+            "an advanced visible slot generation did not read as a change"
+        );
+
+        // A gallery page change swaps which camera slots are visible, so the
+        // key changes even with every buffer generation untouched.
+        {
+            let live = app
+                .meeting
+                .as_mut()
+                .expect("meeting")
+                .live
+                .as_mut()
+                .expect("live");
+            live.layout.publishers = ["bob", "c2", "c3", "c4", "c5"]
+                .iter()
+                .map(|id| id.to_string())
+                .collect();
+            live.gallery_page_size = 4;
+            live.gallery_page = 0;
+            live.share.presenter = None;
+        }
+        app.video_presented = Some(video_frame_set(&app));
+        {
+            let live = app
+                .meeting
+                .as_mut()
+                .expect("meeting")
+                .live
+                .as_mut()
+                .expect("live");
+            live.gallery_page = 1;
+        }
+        assert!(
+            should_redraw_video(&app),
+            "a gallery page change did not read as a change"
+        );
+    }
+
+    #[test]
+    fn media_nudges_redraw_thirty_frames_without_keeping_a_per_vsync_pump() {
+        // Remote screen generations land one by one; each reads as a change,
+        // each coalesced media nudge is the redraw that presents it and
+        // advances the baseline, and a windowed still meeting leaves the
+        // per-vsync pump disarmed between pictures. A fullscreen meeting keeps
+        // its DX12 compose pump regardless of picture motion.
         let mut app = presenting_app_for_tests();
         let frame = std::sync::Arc::new(openroom_client_media::frame::YuvFrame::black(2, 2));
         write_presenter_frame(&app, 1, frame.clone());
         app.video_presented = Some(video_frame_set(&app));
         assert!(
-            wants_frame_events(&app),
-            "generation 1 did not keep the pump armed"
+            !wants_frame_events(&app),
+            "a still presenting meeting armed the per-vsync pump"
         );
         for generation in 2..=30u64 {
             if generation == 15 {
@@ -10941,22 +11186,39 @@ mod tests {
                 should_redraw_video(&app),
                 "generation {generation} did not read as a change"
             );
-            // Simulated `Presented`: the sole baseline advance.
-            app.video_presented = Some(video_frame_set(&app));
-            assert!(
-                wants_frame_events(&app),
-                "generation {generation} disarmed the pump after Presented"
+            let _ = update(
+                &mut app,
+                Message::Media(media::Event::VideoFrame { generation }),
             );
+            assert!(
+                !should_redraw_video(&app),
+                "the nudge did not record generation {generation} as presented"
+            );
+            if generation == 15 {
+                assert!(
+                    wants_frame_events(&app),
+                    "a fullscreen meeting dropped the compose pump"
+                );
+            }
+            if generation == 25 {
+                assert!(
+                    !wants_frame_events(&app),
+                    "leaving fullscreen left the per-vsync pump armed"
+                );
+            }
         }
+        assert!(!app.window_fullscreen);
+        assert!(
+            !wants_frame_events(&app),
+            "the windowed meeting ended with a per-vsync pump armed"
+        );
     }
 
     #[test]
     fn a_live_meeting_without_publishers_stays_quiet_when_still() {
-        // The idle pin for the continuity term: live but alone — the default
-        // layout and share, no publishers and no presenter — stays quiet at
-        // `Tick` cadence once the baseline is recorded. Passes with and
-        // without the continuity term; it guards against arming on `live`
-        // alone.
+        // Live but alone — the default layout and share, no publishers and no
+        // presenter — stays quiet once the baseline is recorded: the old
+        // always-on active-video term is gone and nothing arms a pump.
         let mut app = app_for_tests();
         app.screen = Screen::Meeting;
         let mut meeting = meeting_for_tests();
@@ -10972,12 +11234,12 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_does_not_mark_the_new_picture_presented() {
-        // RC1: the tick must not advance the presented baseline. If it did,
-        // iced's subscription pass after the batch would find the baseline equal
-        // to the current picture and drop `frames()`, starving the pump. Seed
-        // the baseline, advance a generation, and let the tick run: the picture
-        // must still read as a change and still want frame events.
+    fn a_tick_advances_the_baseline_and_leaves_no_pump_armed() {
+        // The housekeeping tick is itself a redraw, so it records what it
+        // showed as the presented baseline; a windowed meeting with no probe
+        // then wants no per-vsync `frames()` pump. (The old RC1 assumption
+        // that the tick must leave the picture unrecorded belonged to the
+        // always-armed continuity pump this design replaces.)
         let mut app = app_for_tests();
         app.screen = Screen::Meeting;
         app.meeting = Some(meeting_for_tests());
@@ -10988,22 +11250,46 @@ mod tests {
             "the baseline did not start equal to the picture"
         );
         app.meeting.as_mut().expect("meeting").grid.tick();
-        let _ = update(&mut app, Message::Tick);
         assert!(
             should_redraw_video(&app),
-            "the tick advanced the presented baseline (RC1)"
+            "an advanced generation did not read as a change"
         );
-        assert!(wants_frame_events(&app), "the tick left the pump unarmed");
+        let _ = update(&mut app, Message::Tick);
+        assert!(
+            !should_redraw_video(&app),
+            "the tick's own redraw left its picture unrecorded"
+        );
+        assert!(
+            !wants_frame_events(&app),
+            "the housekeeping tick left a per-vsync pump armed"
+        );
+    }
+
+    #[test]
+    fn wants_frame_events_terms_keep_probe_and_fullscreen_pumps() {
+        // The pure term table: an ordinary still windowed meeting asks for no
+        // per-vsync frames; a probe always does; a fullscreen meeting keeps
+        // its compose pump; moved video arms the bridging frame event.
+        assert!(!wants_frame_events_terms(false, false, false));
+        assert!(
+            wants_frame_events_terms(true, false, false),
+            "a probe must still receive per-vsync frame events"
+        );
+        assert!(
+            wants_frame_events_terms(false, true, false),
+            "a fullscreen meeting must keep its compose pump"
+        );
+        assert!(
+            wants_frame_events_terms(false, false, true),
+            "moved video must arm the bridging frame event"
+        );
     }
 
     #[test]
     fn a_tick_seeds_the_presented_baseline_when_absent() {
-        // The seed half of RC1: with no baseline recorded, the first tick
-        // records the current picture as presented (so a still picture asks
-        // for no pump), and a later generation advance then reads as a
-        // change. Deleting the seed leaves the baseline `None` forever —
-        // `should_redraw_video` would stay false and the pump would never
-        // arm — and the last assertion fails.
+        // With no baseline recorded, the first tick records the current
+        // picture as presented (so a still picture asks for no pump), and a
+        // later generation advance then reads as a change.
         let mut app = app_for_tests();
         app.screen = Screen::Meeting;
         app.meeting = Some(meeting_for_tests());

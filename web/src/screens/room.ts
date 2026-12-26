@@ -498,8 +498,13 @@ export async function enterRoom(id: string): Promise<void> {
 
   const stream = media.getLocalStream();
   if (stream) {
-    micOn = media.micTrack()?.enabled ?? true;
-    camOn = media.camTrack()?.enabled ?? true;
+    // Derive each control from the track that actually exists: a partial
+    // capture (mic without camera, or camera without mic) must show the missing
+    // side as off rather than defaulting it to on.
+    const mic = media.micTrack();
+    const cam = media.camTrack();
+    micOn = !!mic && mic.enabled;
+    camOn = !!cam && cam.enabled;
     const localTile = addTile(byId("tiles"), {
       key: "local",
       label: getMe()?.display_name ?? "",
@@ -634,7 +639,12 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
         } finally {
           stoppingShare = false;
         }
-        if (room) void media.stopScreenPublish(room).catch(() => undefined);
+        if (room) {
+          void media
+            .stopScreenPublish(room)
+            .then(() => sendLocalState())
+            .catch(() => undefined);
+        }
         flashMessage(t("room.shareStoppedByHost"), "warn");
       }
       // A remote presenter changes the subscriber's shape: camera+screen pairs
@@ -1159,6 +1169,10 @@ async function toggleSharing(): Promise<void> {
     sharing = true;
     presenterId = claim.presenterId || me || null;
     showLocalScreen(stream);
+    // The rebuild is a fresh publisher leg on the SFU: re-send the media state
+    // so the gate is synced to this seat's live tracks instead of the last
+    // pre-rebuild state.
+    sendLocalState();
     announce(t("room.sharingYou"));
   } catch (error) {
     setRoomError((error as Error).message);
@@ -1218,8 +1232,12 @@ async function endLocalShare(fromBrowser: boolean): Promise<void> {
     sharing = false;
     if (presenterId === me) presenterId = null;
     // Rebuild the publisher camera-only: the SFU must stop holding a screen
-    // m-line that no longer has a track behind it.
-    void media.stopScreenPublish(target).catch(() => undefined);
+    // m-line that no longer has a track behind it. The rebuild is a fresh
+    // publisher leg, so re-send the media state once it lands.
+    void media
+      .stopScreenPublish(target)
+      .then(() => sendLocalState())
+      .catch(() => undefined);
     try {
       const stopped = await stopShare(target, presenter || me);
       if (!stopped.ok && stopped.status !== 404 && stopped.status !== 409) {

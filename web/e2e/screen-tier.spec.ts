@@ -18,6 +18,7 @@ import {
   TIER_FPS,
   TIER_LADDER,
   TIER_SIZE,
+  preferMotion,
   tierScale,
   type TierSample,
 } from "../src/screen-tier";
@@ -233,4 +234,37 @@ test("a bandwidth-limited low-frame-rate sample is a step-down vote", () => {
   c.observe(limited, 3_000);
   expect(c.tier).toBe("1080p30");
   expect(c.observe(limited, 6_000)).toBe("720p30");
+});
+
+test("preferMotion is true only at the floor, under bandwidth limitation, below floor fps", () => {
+  // The floor rung with the encoder bandwidth-limited and collapsed to 5 fps:
+  // there is no lower rung, so the encoder may trade resolution for motion.
+  expect(
+    preferMotion("720p15", { qualityLimitationReason: "bandwidth", framesPerSecond: 5 }),
+  ).toBe(true);
+  // 20 fps is not a collapsed share: it keeps maintain-resolution.
+  expect(
+    preferMotion("720p15", { qualityLimitationReason: "bandwidth", framesPerSecond: 20 }),
+  ).toBe(false);
+  // Exactly at the floor's fps ceiling (15) is not below it.
+  expect(
+    preferMotion("720p15", { qualityLimitationReason: "bandwidth", framesPerSecond: TIER_FPS["720p15"] }),
+  ).toBe(false);
+  // Not bandwidth-limited: a healthy floor share keeps maintain-resolution.
+  expect(preferMotion("720p15", { qualityLimitationReason: "none", framesPerSecond: 5 })).toBe(
+    false,
+  );
+  // Above the floor there is still a lower rung to step to.
+  expect(preferMotion("720p30", { qualityLimitationReason: "bandwidth", framesPerSecond: 5 })).toBe(
+    false,
+  );
+  expect(preferMotion("1080p30", { qualityLimitationReason: "bandwidth", framesPerSecond: 5 })).toBe(
+    false,
+  );
+  // Missing frame rate or an empty sample never guesses.
+  expect(preferMotion("720p15", { qualityLimitationReason: "bandwidth", framesPerSecond: null })).toBe(
+    false,
+  );
+  expect(preferMotion("720p15", { qualityLimitationReason: "bandwidth" })).toBe(false);
+  expect(preferMotion("720p15", {})).toBe(false);
 });

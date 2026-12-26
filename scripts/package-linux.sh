@@ -126,6 +126,45 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
+# Capability assertion: a binary that runs but was built without the full
+# Linux product feature set is a broken package (a stripped build boots but
+# has no real microphone, camera or screen capture). Read what the binary
+# itself reports as compiled in and refuse to stage it otherwise.
+ver="$("$BIN" --version 2>&1 | head -n1 || true)"
+if [ -z "$ver" ]; then
+  echo "package-linux: error: could not run $BIN --version: ${ver:-no output}" >&2
+  exit 1
+fi
+echo "package-linux: $ver"
+case "$ver" in
+  openroom-desktop\ *) ;;
+  *)
+    echo "package-linux: error: packaged binary lacks the full product feature set: $ver" >&2
+    exit 1
+    ;;
+esac
+case "$ver" in
+  *"[audio: audio-device,audio-pipewire,"*) ;;
+  *)
+    echo "package-linux: error: packaged binary lacks the full product feature set: $ver" >&2
+    exit 1
+    ;;
+esac
+case "$ver" in
+  *"camera: camera-v4l,camera-pipewire,"*) ;;
+  *)
+    echo "package-linux: error: packaged binary lacks the full product feature set: $ver" >&2
+    exit 1
+    ;;
+esac
+case "$ver" in
+  *"screen: screen-portal]"*) ;;
+  *)
+    echo "package-linux: error: packaged binary lacks the full product feature set: $ver" >&2
+    exit 1
+    ;;
+esac
+
 # Staging lives under the system temp dir (an ext4 path) so file modes survive
 # into the deb/tar even when OUT_DIR is on a DrvFs mount where chmod is a no-op.
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/openroom-desktop-pkg.XXXXXX")"

@@ -403,6 +403,119 @@ impl Meeting {
             .with_fit(live.fit, live.pan),
         )
     }
+
+    /// Fill `out` with a cheap comparison key for every picture this meeting
+    /// would draw now (see [`crate::app::VideoFrameSet`]).
+    ///
+    /// This is the hot path of the per-message redraw decision: it locks the
+    /// frame buffer once, walks only the slots the current page can draw,
+    /// reads the shared frame generation and both local preview generations,
+    /// and never calls [`Self::tiles`] (which allocates owned names every
+    /// call) or clones a display name (cards carry a hash). A still meeting
+    /// produces the same key twice.
+    pub(crate) fn video_frame_key(&self, out: &mut crate::app::VideoFrameSet) {
+        out.clear();
+        let Some(live) = &self.live else {
+            // No live session: the synthetic grid is the picture (budget
+            // probe path, not a live meeting's hot path).
+            for tile in self.grid.tiles() {
+                out.push_picture(tile.id(), tile.generation());
+            }
+            return;
+        };
+        out.frame_gen = live.frame_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let window = if self.is_presenting() {
+            None
+        } else {
+            Some(gallery_page_window(
+                live.gallery_page,
+                live.gallery_page_size,
+                live.layout.publishers.len(),
+            ))
+        };
+        {
+            let guard = live.frames.lock();
+            let frames: &[Option<(u64, std::sync::Arc<openroom_client_media::frame::YuvFrame>)>] =
+                match &guard {
+                    Ok(frames) => frames.as_slice(),
+                    Err(_) => &[],
+                };
+            // The Stage: the room presenter's screen slot and picture
+            // generation (the same pair `screen_generation` reads).
+            if let Some(slot) = self.stage_slot()
+                && let Some((generation, _)) = frames.get(slot).and_then(|cell| cell.as_ref())
+            {
+                out.stage = Some((slot, *generation));
+            }
+            // The remote gallery cells, in the same page window, draw filter
+            // and order as `gallery_tiles_for`: each visible slot is its
+            // picture (texture id + generation) or its placeholder card.
+            let slots = match window {
+                Some((start, end)) => start..end.min(live.layout.publishers.len()),
+                None => 0..live.layout.publishers.len(),
+            };
+            for slot in slots {
+                if !self.grid.render_action(slot).draw {
+                    continue;
+                }
+                match frames.get(slot).and_then(|cell| cell.as_ref()) {
+                    Some((generation, _)) => {
+                        out.push_picture(crate::media::live_id(slot), *generation);
+                    }
+                    None => {
+                        let name = participant_label(&live.layout, slot);
+                        out.push_card(slot, card_name_hash(&name));
+                    }
+                }
+            }
+        }
+        // Preview slots are different mutexes from the frame buffer and are
+        // taken one at a time after that guard is dropped (the tile path's
+        // order). The self-view cell leads the grid when the build has a
+        // camera: a picture when the preview slot holds one, a name card
+        // until it does.
+        let camera_preview = live
+            .camera_preview
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|frame| frame.generation));
+        let screen_preview = live
+            .preview
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|frame| frame.generation));
+        if self.shows_self_view() {
+            let cell = match camera_preview {
+                Some(generation) => crate::app::VideoCell::Picture(LOCAL_CAMERA_ID, generation),
+                None => crate::app::VideoCell::Card {
+                    slot: usize::MAX,
+                    name_hash: card_name_hash(&self.name),
+                },
+            };
+            out.cells.insert(0, cell);
+        } else if out.cells.is_empty() {
+            // `tiles()` falls back to the synthetic grid when a live session
+            // has no self-view and nothing remote to draw yet; the key must
+            // follow those changing synthetic pictures too.
+            for tile in self.grid.tiles() {
+                out.push_picture(tile.id(), tile.generation());
+            }
+        }
+        out.camera_preview = camera_preview;
+        out.screen_preview = screen_preview;
+    }
+}
+
+/// FNV-1a of a card's display label: a stable 64-bit stand-in for the String
+/// the presentation key used to clone, so a renamed participant still reads
+/// as a change without allocating on the frame path.
+fn card_name_hash(name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// The camera tiles from a live session's decoded frames, keeping only the
@@ -533,6 +646,11 @@ pub struct Live {
     pub layout: crate::media::Layout,
     /// The room's presenter and share policy, from the seat's socket.
     pub share: crate::media::ShareState,
+    /// The shared monotonic picture-generation counter: bumped by the media
+    /// thread on every decoded picture, buffer clear/purge and local preview
+    /// change. The UI's presentation key reads it
+    /// ([`Meeting::video_frame_key`]).
+    pub frame_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// How the Stage fits the presenter's screen into its cell. A shared screen
     /// opens in [`Fit::Contain`], not the grid's `Cover`: the whole picture is
     /// what a viewer is there to read, and a cropped one cuts the top line of
@@ -581,6 +699,7 @@ impl Live {
         // Read the slots before the handle moves into the struct.
         let preview = handle.preview();
         let camera_preview = handle.camera_preview();
+        let frame_gen = handle.frame_gen();
         let mic = handle.mic_level();
         let me = handle.me().to_string();
         Self {
@@ -588,6 +707,7 @@ impl Live {
             frames,
             preview,
             camera_preview,
+            frame_gen,
             mic,
             me,
             layout: crate::media::Layout::default(),

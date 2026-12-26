@@ -7,6 +7,7 @@
 
 import { offer, type VideoKind } from "./api";
 import {
+  preferMotion,
   ScreenTierController,
   TIER_BITRATE,
   TIER_FPS,
@@ -108,6 +109,9 @@ let screenTierTimer: number | null = null;
  * kill the new share's poll or move the controller behind the new sender's back.
  */
 let screenTierGeneration = 0;
+/** Whether the screen sender is currently tuned to `balanced` (floor motion
+ * fallback) rather than `maintain-resolution`; reset on rebuild/release. */
+let screenDegradationMotion = false;
 let subpc: RTCPeerConnection | null = null;
 let captureError: string | null = null;
 let subKey = "";
@@ -201,15 +205,38 @@ export async function acquire(opts: CaptureOptions): Promise<MediaStream | null>
         ...(opts.deviceId?.audio ? { deviceId: { exact: opts.deviceId.audio } } : {}),
       }
     : false;
-  try {
-    localStream = await navigator.mediaDevices.getUserMedia({ video, audio });
-    captureError = null;
-    return localStream;
-  } catch (error) {
-    captureError = `${(error as Error).name}: ${(error as Error).message}`;
-    localStream = null;
-    return null;
+  // Audio and video are requested independently: a busy/denied camera must not
+  // take the microphone down with it (the participant would publish no audio
+  // at all), and a failed microphone must not lose the camera either. Each
+  // requested kind keeps whatever tracks it produced; `captureError` records
+  // the last failure so the UI can still warn about the missing side.
+  const tracks: MediaStreamTrack[] = [];
+  let error: string | null = null;
+  if (audio) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio });
+      for (const track of stream.getTracks()) {
+        if (track.kind === "audio") tracks.push(track);
+        else track.stop();
+      }
+    } catch (e) {
+      error = `${(e as Error).name}: ${(e as Error).message}`;
+    }
   }
+  if (video) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video });
+      for (const track of stream.getTracks()) {
+        if (track.kind === "video") tracks.push(track);
+        else track.stop();
+      }
+    } catch (e) {
+      error = `${(e as Error).name}: ${(e as Error).message}`;
+    }
+  }
+  captureError = error;
+  localStream = tracks.length > 0 ? new MediaStream(tracks) : null;
+  return localStream;
 }
 
 export function releaseStream(): void {
@@ -224,6 +251,7 @@ export function releaseStream(): void {
 export function releaseScreen(): void {
   stopScreenTierLoop();
   screenTierController = new ScreenTierController();
+  screenDegradationMotion = false;
   if (!screenStream) return;
   for (const track of screenStream.getTracks()) track.stop();
   screenStream = null;
@@ -553,6 +581,7 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
   pubpc?.close();
   pubpc = null;
   screenSender = null;
+  screenDegradationMotion = false;
 
   // The camera and audio m-lines belong to the shape whenever anything is
   // published, but each carries a track only when the capture produced one: a
@@ -625,11 +654,21 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
  * bitrate and frame-rate ceiling — 6 Mbit/s / 30 fps at the smooth default,
  * stepping to 2.5 Mbit/s / 30 fps and then 1.2 Mbit/s / 15 fps — and its scale
  * holds the capture at 1080p or 720p; the adaptive loop below moves that tier.
+ *
+ * `preferMotionFlag` is the floor-rung last resort: when `preferMotion` reports
+ * that the share is at 720p15, bandwidth-limited and below the floor's
+ * frame-rate ceiling, `balanced` lets the encoder trade resolution for frame
+ * rate instead of collapsing to a slideshow. Everywhere else it stays
+ * `maintain-resolution`.
  */
-async function tuneScreenSender(sender: RTCRtpSender, tier: ScreenTier): Promise<void> {
+export async function tuneScreenSender(
+  sender: RTCRtpSender,
+  tier: ScreenTier,
+  preferMotionFlag = false,
+): Promise<void> {
   try {
     const params = sender.getParameters();
-    params.degradationPreference = "maintain-resolution";
+    params.degradationPreference = preferMotionFlag ? "balanced" : "maintain-resolution";
     const [first, ...rest] = params.encodings ?? [];
     params.encodings = [
       {
@@ -641,6 +680,7 @@ async function tuneScreenSender(sender: RTCRtpSender, tier: ScreenTier): Promise
       ...rest,
     ];
     await sender.setParameters(params);
+    screenDegradationMotion = preferMotionFlag;
   } catch (error) {
     console.warn("screen sender tuning unavailable", error);
   }
@@ -714,7 +754,10 @@ async function pollScreenTier(sender: RTCRtpSender, generation: number): Promise
     if (generation !== screenTierGeneration) return;
     const before = screenTierController.tier;
     const after = screenTierController.observe(sample, Date.now());
-    if (after !== before) await tuneScreenSender(sender, after);
+    const motion = preferMotion(after, sample);
+    if (after !== before || motion !== screenDegradationMotion) {
+      await tuneScreenSender(sender, after, motion);
+    }
   } catch {
     if (generation === screenTierGeneration) stopScreenTierLoop();
   }

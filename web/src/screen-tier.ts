@@ -204,3 +204,26 @@ export function tierScale(tier: ScreenTier, width: number, height: number): numb
   const size = TIER_SIZE[tier];
   return Math.max(1, width / size.width, height / size.height);
 }
+
+/**
+ * Whether a live share should switch to the motion-preserving fallback.
+ *
+ * At the floor rung (`720p15`) there is no lower tier to step to, so a
+ * bandwidth-limited encoder still below the floor's own frame-rate ceiling
+ * (`TIER_FPS["720p15"]`, 15 fps — the floor's "below floor fps" state) would
+ * otherwise hold 1280x720 under `maintain-resolution` and drop to a ~1 fps
+ * slideshow. Only that exact evidence returns true: the floor tier, a
+ * `"bandwidth"` quality limitation, and a measured frame rate below the floor's
+ * fps ceiling. The caller then lets the encoder trade resolution for frame rate
+ * (`balanced`). Healthy samples (including 20 fps), other rungs, unknown
+ * limitations and absent frame rates all return false, so an ordinary share
+ * keeps `maintain-resolution` unchanged.
+ */
+export function preferMotion(tier: ScreenTier, sample: TierSample): boolean {
+  return (
+    tier === "720p15" &&
+    sample.qualityLimitationReason === "bandwidth" &&
+    sample.framesPerSecond != null &&
+    sample.framesPerSecond < TIER_FPS["720p15"]
+  );
+}
