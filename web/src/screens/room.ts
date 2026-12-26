@@ -46,6 +46,9 @@ import { getPreferred, listDevices, setPreferred } from "../devices";
 
 let roster: signal.RosterEntry[] = [];
 let room: string | null = null;
+/// Bumped whenever the room context ends or changes (enter, leave, breakout
+/// transition): async UI flows capture it and never mutate a newer room.
+let roomEpoch = 0;
 let remotes: media.Remote[] = [];
 /// Tile key -> which participant stream it shows. The kind is carried here
 /// because a participant now has two video tiles (camera and screen) and the
@@ -84,6 +87,12 @@ let clockTimer: number | null = null;
 let roomErrorTimer: number | null = null;
 /// The fullscreen HUD's idle timer (fades the pill after 2.5 s).
 let hudTimer: number | null = null;
+/// The pointer is resting on the annotation bar inside fullscreen: keep the
+/// HUD awake while held.
+let hudHover = false;
+/// A press started on the annotation bar (tool click or drag grip): keeps the
+/// HUD awake until its pointerup/pointercancel, even if the pointer moves off.
+let hudDrag = false;
 /// How long a room error stays up, and how long the HUD stays before fading.
 const ROOM_ERROR_MS = 6000;
 const HUD_IDLE_MS = 2500;
@@ -212,6 +221,17 @@ export function initRoom(): void {
   }
   initFiles();
   initBreakout();
+  // The broadcast toast is fixed below the room header, the member HUD and
+  // #room-banner: #room-banner is shown/changed just as the HUD appears, so
+  // recompute its offset on any banner mutation (hidden, class or text) and on
+  // viewport (HUD row) changes.
+  new MutationObserver(() => paintBreakoutHud()).observe(byId("room-banner"), {
+    attributes: true,
+    attributeFilter: ["hidden", "class"],
+    childList: true,
+    subtree: true,
+  });
+  window.addEventListener("resize", () => paintBreakoutHud());
   // Esc closes the pill first, like every other overlay in the room; dialogs
   // keep their own native Esc handling.
   document.addEventListener("keydown", (event) => {
@@ -281,11 +301,9 @@ export function initRoom(): void {
   byId("b-fs-fit").addEventListener("click", () => setScreenZoom("fit"));
   byId("b-fs-native").addEventListener("click", () => setScreenZoom("native"));
   byId("b-fs-pen").addEventListener("click", () => {
-    // The ink layer (canvas, dock, text field) lives on the Stage, outside the
-    // fullscreen element, so the HUD's Pen hands the Stage back and arms it
-    // there rather than toggling an invisible layer.
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
-    if (penBtn.getAttribute("aria-pressed") !== "true") togglePen();
+    // The ink layer is mounted inside #tiles while fullscreen (pen.ts), so the
+    // HUD's Pen arms it in place without leaving fullscreen.
+    togglePen();
   });
   new MutationObserver(() => {
     byId("b-fs-pen").setAttribute("aria-pressed", penBtn.getAttribute("aria-pressed") ?? "false");
@@ -293,6 +311,31 @@ export function initRoom(): void {
   document.addEventListener("fullscreenchange", () => onFullscreenChange());
   document.addEventListener("mousemove", () => pokeHud());
   document.addEventListener("pointerdown", () => pokeHud());
+  // A release ends only the bar's drag hold: a pointer still resting on the
+  // bar keeps its hover hold (clicking a tool must not start the idle timer).
+  document.addEventListener("pointerup", (event) => {
+    if (!hudDrag) return;
+    hudDrag = false;
+    // Re-sync the hover hold with the real hit target: a captured drag can end
+    // on or off the bar without firing pointerenter/pointerleave, and a mouse
+    // release over the bar must keep it awake while the pointer rests there.
+    if (event.pointerType !== "touch") {
+      hudHover = barHitsPoint(event.clientX, event.clientY);
+    }
+    if (!hudHover) endHudHold();
+  });
+  document.addEventListener("pointercancel", () => {
+    if (!hudDrag) return;
+    hudDrag = false;
+    if (hudHover && !(annBar?.matches(":hover") ?? false)) hudHover = false;
+    endHudHold();
+  });
+  window.addEventListener("blur", () => {
+    if (!hudHover && !hudDrag) return;
+    hudHover = false;
+    hudDrag = false;
+    endHudHold();
+  });
   // The room error is a floating toast: hover pauses its auto-dismiss, the X
   // closes it, and the timer is the only thing that ever hides it.
   const errorToast = byId("room-error");
@@ -414,6 +457,7 @@ export async function enterRoom(id: string): Promise<void> {
     setError("welcome-error", t("err.joinAgain"));
     return;
   }
+  roomEpoch += 1;
   room = id;
   roster = [];
   remotes = [];
@@ -471,14 +515,11 @@ export async function enterRoom(id: string): Promise<void> {
       setConn("connected");
       // The socket opening *is* the seat: the server redeems the join
       // credential in `ws_handler` before it completes the upgrade, so an offer
-      // sent from here can never outrun the seat. Publishing straight from
-      // `enterRoom` did, and a 403 there was silent — the person saw themselves
-      // and nobody else ever saw them.
-      void media.publish(id).catch((error) => setRoomError((error as Error).message));
-      // The local speaking derivation rides the seat: it can only be reported
-      // once the socket is open. Started here, never in `enterRoom`, so the
-      // first transition is not dropped before the socket attaches.
-      media.startSpeakingLoop(onLocalSpeaking);
+      // sent after the `joined` frame can never outrun the seat. Publishing
+      // here (before `joined` is processed) also let a slow RTCPeerConnection
+      // block the main thread ahead of the `joined` frame, freezing the clock's
+      // skew sample; it now starts from the `joined` handler below.
+      setConn("connected");
     },
     onClose: () => {
       if (!room || room !== id || bTransitioning) return;
@@ -552,6 +593,13 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       presenterId = msg.presenter_id ?? null;
       sharePolicy = msg.share_policy ?? "all";
       startClock(msg.started_at, msg.server_now, msg.ends_at);
+      // Publish after the `joined` frame is applied: the seat is attached (the
+      // server completes the upgrade only for a valid credential) and a slow
+      // `RTCPeerConnection` setup can no longer delay the clock's skew sample.
+      if (room) {
+        void media.publish(room).catch((error) => setRoomError((error as Error).message));
+        media.startSpeakingLoop(onLocalSpeaking);
+      }
       // A seat that comes back host-muted (a crash restart, a second tab)
       // must not announce an open mic on the way in: under allow mode that
       // would undo the host's action the moment the socket opened.
@@ -739,30 +787,37 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
 }
 
 async function syncSubscriber(): Promise<void> {
-  if (!room) return;
+  const target = room;
+  if (!target) return;
+  const epoch = roomEpoch;
   const me = getMe()?.participant_id;
-  remotes = roster
+  const next = roster
     .filter((p) => p.participant_id !== me)
     .map((p) => ({ participant_id: p.participant_id, name: p.name }));
+  remotes = next;
   // Another participant's share is the only thing that changes this offer's
   // shape: the SFU's screen shape is a Camera-then-Screen pair for *every*
   // wanted participant, so it is requested for the whole list or not at all.
   // This seat's own share is a local tile and leaves the shape alone.
   const remoteScreen = presenterId !== null && presenterId !== me;
   try {
-    await media.syncSubscriber(room, remotes, remoteScreen);
+    await media.syncSubscriber(target, next, remoteScreen);
   } catch (error) {
+    // A move/leave tore down this room's subscription: its refusal (often a
+    // missing credential for the old room) is not an error in the new room.
+    if (!roomStillCurrent(target, epoch)) return;
     // The rebuild is atomic: a refused offer leaves the previous subscription
     // (and its tiles) live. Report it and retry once so a transient failure
     // does not strand the room until the next roster change.
     setRoomError((error as Error).message);
     try {
-      await media.syncSubscriber(room, remotes, remoteScreen);
+      await media.syncSubscriber(target, next, remoteScreen);
     } catch (retry) {
-      setRoomError((retry as Error).message);
+      if (roomStillCurrent(target, epoch)) setRoomError((retry as Error).message);
       return;
     }
   }
+  if (!roomStillCurrent(target, epoch)) return;
   paintFlags();
 }
 
@@ -1135,6 +1190,20 @@ function paintShareControls(): void {
   if (slot) setIcon(slot, "share");
 }
 
+/** Drop a capture acquired for a share request that no longer belongs to the
+ *  live room: release it only while it is still the module's screen stream, so
+ *  a newer room's capture is never stopped. */
+function dropStaleCapture(stream: MediaStream): void {
+  if (media.getScreenStream() === stream) media.releaseScreen();
+  else for (const track of stream.getTracks()) track.stop();
+}
+
+/** Whether an async flow started for `target` still belongs to the live room
+ *  context (same room id, no leave/transition/enter since it started). */
+function roomStillCurrent(target: string, epoch: number): boolean {
+  return room === target && roomEpoch === epoch;
+}
+
 /**
  * Start or stop this seat's share.
  *
@@ -1152,18 +1221,28 @@ async function toggleSharing(): Promise<void> {
     return;
   }
   const target = room;
+  const epoch = roomEpoch;
   // Whether `publishScreen` is mid-flight: a failure there leaves the publisher
   // half-rebuilt, which the catch must repair, unlike an earlier failure.
   let screenPublishing = false;
+  let stream: MediaStream | null = null;
   startingShare = true;
   paintShareControls();
   try {
-    const stream = await media.acquireScreen();
+    stream = await media.acquireScreen();
+    if (!roomStillCurrent(target, epoch)) {
+      if (stream) dropStaleCapture(stream);
+      return;
+    }
     if (!stream) {
       flashMessage(t("room.screenCaptureCancelled"), "info");
       return;
     }
     const claim = await startShare(target);
+    if (!roomStillCurrent(target, epoch)) {
+      dropStaleCapture(stream);
+      return;
+    }
     if (!claim.ok) {
       // Nothing is publishing, so the capture is the only thing to undo.
       media.releaseScreen();
@@ -1176,6 +1255,13 @@ async function toggleSharing(): Promise<void> {
     screenPublishing = true;
     const published = await media.publishScreen(target);
     screenPublishing = false;
+    if (!roomStillCurrent(target, epoch)) {
+      // The room was left/transitioned while the publisher build was in
+      // flight: its teardown already dropped the capture and the slot, so
+      // never touch the new room's publisher, sharing flags or local stage.
+      dropStaleCapture(stream);
+      return;
+    }
     if (!published) {
       // The capture started but the screen track never went out: end the share
       // through the same path as a stop, so the display is released and the
@@ -1193,6 +1279,10 @@ async function toggleSharing(): Promise<void> {
     sendLocalState();
     announce(t("room.sharingYou"));
   } catch (error) {
+    if (!roomStillCurrent(target, epoch)) {
+      if (stream) dropStaleCapture(stream);
+      return;
+    }
     setRoomError((error as Error).message);
     if (screenPublishing) {
       // `publishScreen` closes the camera-only publisher before offering the
@@ -1212,10 +1302,12 @@ async function toggleSharing(): Promise<void> {
       await stopShare(target, me).catch(() => undefined);
     }
   } finally {
-    startingShare = false;
-    paintShareControls();
-    paintStage();
-    renderSharePanel();
+    if (roomStillCurrent(target, epoch)) {
+      startingShare = false;
+      paintShareControls();
+      paintStage();
+      renderSharePanel();
+    }
   }
 }
 
@@ -1402,12 +1494,61 @@ function onFullscreenChange(): void {
   const fullscreen = document.fullscreenElement === tiles;
   if (hudTimer !== null) window.clearTimeout(hudTimer);
   hudTimer = null;
+  // Every fullscreen change drops both hold flags: the HUD chrome is attached
+  // to the fullscreen surface, so no hover/drag from the old direction carries.
+  hudHover = false;
+  hudDrag = false;
   tiles.classList.remove("hud-idle");
-  screenZoom = "fit";
+  // Zoom (Fit / 1:1) is the viewer's choice and survives fullscreen in both
+  // directions; only the box changes.
   if (fullscreen) pokeHud();
   paintStageTools();
   // The tile changed box and fit mode: the ink layer's picture rect follows.
   sizeAnnCanvas();
+}
+
+/** The HUD is held awake while the pointer is on the annotation bar or a press
+ *  that started on it is still down. A hidden/removed bar cannot deliver its
+ *  own pointerleave, so a stale hold is dropped here rather than sticking. */
+function hudHeld(): boolean {
+  if (hudHover || hudDrag) {
+    const bar = annBar;
+    if (!bar || bar.hidden || !bar.isConnected) {
+      hudHover = false;
+      hudDrag = false;
+    }
+  }
+  return hudHover || hudDrag;
+}
+
+/** Drop both bar holds (bar hidden/rebuilt/removed) and hand the HUD back to
+ *  the idle timer when no hold remains. */
+function clearHudHold(): void {
+  if (!hudHover && !hudDrag) return;
+  hudHover = false;
+  hudDrag = false;
+  endHudHold();
+}
+
+/** Whether the pointer at viewport (x, y) is over the annotation bar. */
+function barHitsPoint(x: number, y: number): boolean {
+  const bar = annBar;
+  if (!bar || !bar.isConnected) return false;
+  const hit = document.elementFromPoint(x, y);
+  return hit !== null && bar.contains(hit);
+}
+
+function holdHud(): void {
+  if (hudTimer !== null) {
+    window.clearTimeout(hudTimer);
+    hudTimer = null;
+  }
+}
+
+/** Re-arm the idle countdown once neither the hover nor the drag hold is on. */
+function endHudHold(): void {
+  if (hudHeld()) return;
+  if (document.fullscreenElement !== null) pokeHud();
 }
 
 /** Show the fullscreen HUD and restart its 2.5 s idle countdown. */
@@ -1416,19 +1557,44 @@ function pokeHud(): void {
   const tiles = byId("tiles");
   if (document.fullscreenElement !== tiles) return;
   tiles.classList.remove("hud-idle");
-  if (hudTimer !== null) window.clearTimeout(hudTimer);
+  if (hudTimer !== null) {
+    window.clearTimeout(hudTimer);
+    hudTimer = null;
+  }
+  if (hudHeld()) return;
   hudTimer = window.setTimeout(() => {
     tiles.classList.add("hud-idle");
     hudTimer = null;
   }, HUD_IDLE_MS);
 }
 
-/** Empty the tile container but keep the fullscreen HUD that lives inside it. */
+/** Empty the tile container but keep the fullscreen HUD (and a fullscreen
+ *  pen layer) that lives inside it. */
 function clearTiles(): void {
   const tiles = byId("tiles");
-  const hud = document.getElementById("fs-hud");
-  tiles.replaceChildren();
-  if (hud) tiles.append(hud);
+  const stage = document.querySelector<HTMLElement>(".stage");
+  const keep = document.getElementById("fs-hud");
+  // In fullscreen the pen layer lives inside #tiles (the fullscreen element)
+  // and must stay there: a child swap fires no fullscreenchange, so parking it
+  // on the Stage would leave the armed pen outside the fullscreen surface
+  // (not rendered, unusable) until the viewer exits and re-enters. Windowed,
+  // park it on the Stage so clearing the tile container never detaches it.
+  const tilesFullscreen = document.fullscreenElement === tiles;
+  for (const node of [...tiles.childNodes]) {
+    if (node === keep) continue;
+    if (node instanceof Element) {
+      const isPen =
+        node.id === "pen-canvas" ||
+        node.id === "pen-dock" ||
+        node.classList.contains("pen-text-host");
+      if (isPen) {
+        if (!tilesFullscreen) stage?.append(node);
+        continue;
+      }
+    }
+    node.remove();
+  }
+  if (keep && keep.parentElement !== tiles) tiles.append(keep);
 }
 
 function renderRoster(): void {
@@ -1893,6 +2059,9 @@ function resetBreakout(): void {
   bAssignDraft = new Map();
   bTransitioning = false;
   bFailedTarget = null;
+  // The broadcast toast's CSS top is this edge + 8 px: keep it below the room
+  // header even with no member HUD (paintBreakoutHud republishes the measure).
+  document.documentElement.style.setProperty("--breakout-hud-bottom", `${roomHeaderBottom()}px`);
   hideBreakoutToast();
   stopBreakoutClock();
   if (bInactiveFallbackTimer !== null) {
@@ -2052,6 +2221,7 @@ function onBreakoutMessage(label: string, data: ArrayBuffer): void {
 function beginBreakoutTransition(target: breakout.TransitionTarget): void {
   const jitter = Math.floor(Math.random() * (breakout.MAX_ANTI_HERD_JITTER_MS + 1));
   if (!bBarrier.beginTransition(target, jitter)) return;
+  roomEpoch += 1;
   bTransitioning = true;
   bLastEvent = `transition:${target.sessionId}:${String(target.revision)}:${target.roomIndex}`;
   closeBreakoutDialog();
@@ -2240,11 +2410,37 @@ function renderBreakout(): void {
   }
 }
 
+/** The room header's lower edge: the breakout toast's CSS top is the published
+ *  `--breakout-hud-bottom` + 8 px, so this keeps it clear of the 46 px header
+ *  (`.room-header` in screens.css) in every state, HUD or not. */
+function roomHeaderBottom(): number {
+  const header = document.querySelector<HTMLElement>(".room-header");
+  const bottom = header ? header.getBoundingClientRect().bottom : 0;
+  return bottom > 0 ? bottom : 46;
+}
+
 function paintBreakoutHud(): void {
   const snap = bSnapshot;
   const inChild = snap !== null && snap.active && snap.you.room_index !== 0;
-  byId("breakout-hud").hidden = !inChild;
-  if (!inChild || snap === null) return;
+  const hud = byId("breakout-hud");
+  hud.hidden = !inChild;
+  // The broadcast toast floats below the header — and in a breakout room also
+  // below the member HUD and any visible room banner — without overlapping
+  // them: publish the lower edge so the CSS top is edge + 8 px. This never
+  // touches #room-banner, so the observer on it cannot loop.
+  const headerBottom = roomHeaderBottom();
+  if (!inChild || snap === null) {
+    // No HUD: the toast sits 8 px below the header, never over it.
+    document.documentElement.style.setProperty("--breakout-hud-bottom", `${headerBottom}px`);
+    return;
+  }
+  const hudBottom = Math.max(0, hud.getBoundingClientRect().bottom);
+  const banner = byId("room-banner");
+  const bannerBottom = banner.hidden ? 0 : Math.max(0, banner.getBoundingClientRect().bottom);
+  document.documentElement.style.setProperty(
+    "--breakout-hud-bottom",
+    `${Math.max(hudBottom, bannerBottom, headerBottom)}px`,
+  );
   byId("breakout-hud-room").textContent = t("breakout.roomLabel", { k: snap.you.room_index });
   const help = byId<HTMLButtonElement>("b-breakout-help");
   // The host in a room is visiting it: the help button would alert themself.
@@ -2654,6 +2850,9 @@ function showBreakoutToast(text: string, sessionId: number, seq: number): void {
     const oldest = bAnnouncementSeen.values().next().value;
     if (oldest !== undefined) bAnnouncementSeen.delete(oldest);
   }
+  // The toast's fixed top comes from `--breakout-hud-bottom`: re-measure the
+  // HUD/banner/header right before showing it so it lands below all of them.
+  paintBreakoutHud();
   byId("breakout-toast-text").textContent = text;
   byId("breakout-toast").hidden = false;
   if (bToastTimer !== null) window.clearTimeout(bToastTimer);
@@ -3008,6 +3207,9 @@ function setRoomError(message: string | null, kind: "danger" | "warn" = "danger"
   const el = byId("room-error");
   if (roomErrorTimer !== null) window.clearTimeout(roomErrorTimer);
   roomErrorTimer = null;
+  // A panicked clipboard copy must not leave the reaction picker stacked under
+  // the error toast: one overlay at a time (0 px overlap).
+  if (message !== null) closeReactionPicker();
   if (message === null) {
     el.hidden = true;
     setText("room-error-text", "");
@@ -3052,38 +3254,12 @@ function flashMessage(message: string, kind: "info" | "warn" | "danger"): void {
 }
 
 function buildMoreMenu(): void {
-  // The overflow lists what the room does not implement. Every row is a real
-  // `disabled` button carrying the visible label, so the control is inert in
-  // the DOM as well as on screen — the dock holds only controls that act, and a
-  // tool that does nothing never sits in the meeting's primary surface looking
-  // available.
-  // Reactions graduated to the dock (a real control, #b-reaction): the
-  // overflow lists only tools this build does not implement.
-  const shells: Array<{ key: string; icon: IconName }> = [
-    { key: "room.polls", icon: "poll" },
-    { key: "room.hostTools", icon: "shield" },
-    { key: "room.dialpad", icon: "dialpad" },
-  ];
-  const items = shells.map((entry) =>
-    h(
-      "li",
-      {},
-      h(
-        "button",
-        {
-          type: "button",
-          class: "more-item",
-          disabled: true,
-          dataset: { notwired: "1" },
-          title: t("room.notWiredBody"),
-        },
-        icon(entry.icon),
-        h("span", { class: "who", text: t(entry.key) }),
-        h("span", { class: "badge notwired", text: t("common.notWired") }),
-      ),
-    ),
-  );
+  // The overflow holds only controls that act: every dead "not wired" shell
+  // (Polls, Host tools, Dial pad) was removed, leaving Settings as the one
+  // enabled row in the same list.
+  const items: HTMLElement[] = [];
   const settings = button({ labelKey: "nav.settings", icon: "settings", showText: true, variant: "ghost" });
+  settings.classList.add("more-item");
   settings.addEventListener("click", () => {
     closeDialog(byId<HTMLDialogElement>("dlg-more"));
     openSettings();
@@ -3095,6 +3271,7 @@ function buildMoreMenu(): void {
 function leaveRoom(notice?: string): void {
   signal.close();
   media.teardown();
+  roomEpoch += 1;
   stopClock();
   byId("room-clock").hidden = true;
   room = null;
@@ -3129,6 +3306,8 @@ function leaveRoom(notice?: string): void {
   bannerTimer = null;
   if (hudTimer !== null) window.clearTimeout(hudTimer);
   hudTimer = null;
+  hudHover = false;
+  hudDrag = false;
   byId("tiles").classList.remove("hud-idle");
   clearBanner();
   clearTiles();
@@ -3777,6 +3956,24 @@ function resetWhiteboard(): void {
     wbAnimId = null;
   }
   wbInvalidateCommitted();
+  // AU-P3-04: release the offscreen/board backing stores and geometry caches;
+  // the next open re-sizes them through sizeWbCanvas/renderWbNow.
+  if (wbStatic) {
+    wbStatic.width = 0;
+    wbStatic.height = 0;
+  }
+  wbStaticMaxZ = null;
+  wbStaticDirty = true;
+  wbSorted = null;
+  wbCssW = 0;
+  wbCssH = 0;
+  wbRect = { x: 0, y: 0, w: 0, h: 0 };
+  wbDirty = false;
+  const wbCanvas = document.getElementById("wb-canvas") as HTMLCanvasElement | null;
+  if (wbCanvas) {
+    wbCanvas.width = 0;
+    wbCanvas.height = 0;
+  }
   const input = document.getElementById("wb-text-input") as HTMLInputElement | null;
   if (input) input.hidden = true;
   paintWbPanel();
@@ -3784,6 +3981,9 @@ function resetWhiteboard(): void {
 }
 
 function openWhiteboardPanel(): void {
+  // One drawing surface at a time: an armed pen is put away so its dock and
+  // ink layer never compete with the whiteboard toolbar.
+  if (byId("b-pen").getAttribute("aria-pressed") === "true") togglePen();
   wbPanelOpen = true;
   paintWbPanel();
   wbOpenWire();
@@ -5871,8 +6071,13 @@ function resetAnnotation(): void {
   annErasing = false;
   annErasePointerAt = 0;
   annTextAt = null;
-  annCanvas?.remove();
+  if (annCanvas) {
+    annCanvas.width = 0;
+    annCanvas.height = 0;
+    annCanvas.remove();
+  }
   annCanvas = null;
+  clearHudHold();
   annBar?.remove();
   annBar = null;
   annTextInput?.remove();
@@ -5893,6 +6098,14 @@ function resetAnnotation(): void {
   annResyncPending = false;
   annClearResyncRetry();
   annResyncPresenter = null;
+  // AU-P3-04: release the annotation offscreen canvas and its caches.
+  if (annStatic) {
+    annStatic.width = 0;
+    annStatic.height = 0;
+  }
+  annStaticMaxZ = null;
+  annStaticDirty = true;
+  annSorted = null;
   annInvalidateObjects();
 }
 
@@ -6004,7 +6217,10 @@ function syncAnnLayer(): void {
   if (annCanvas.parentElement !== tile) tile.append(annCanvas);
   annCanvas.style.visibility = annLayerVisible ? "" : "hidden";
   if (!annBar) annBar = buildAnnBar();
-  if (annBar.parentElement !== tile) tile.append(annBar);
+  if (annBar.parentElement !== tile) {
+    clearHudHold();
+    tile.append(annBar);
+  }
   // A rebuilt or re-parented bar starts at its last dragged spot.
   applyAnnBarPos(annBar);
 
@@ -6123,10 +6339,14 @@ function penContentRect(stage: HTMLElement): { x: number; y: number; w: number; 
   if (!(tile instanceof HTMLElement)) return null;
   if (!(annRect.w > 0) || !(annRect.h > 0)) return null;
   const tileBox = tile.getBoundingClientRect();
-  const stageBox = stage.getBoundingClientRect();
+  // In fullscreen the pen canvas is mounted inside #tiles (the fullscreen
+  // element), so its origin is that box, not the windowed Stage box.
+  const fs = document.fullscreenElement;
+  const host = fs instanceof HTMLElement && fs.id === "tiles" ? fs : stage;
+  const stageBox = host.getBoundingClientRect();
   return {
-    x: tileBox.left + tile.clientLeft - tile.scrollLeft - (stageBox.left + stage.clientLeft) + annRect.x,
-    y: tileBox.top + tile.clientTop - tile.scrollTop - (stageBox.top + stage.clientTop) + annRect.y,
+    x: tileBox.left + tile.clientLeft - tile.scrollLeft - (stageBox.left + host.clientLeft) + annRect.x,
+    y: tileBox.top + tile.clientTop - tile.scrollTop - (stageBox.top + host.clientTop) + annRect.y,
     w: annRect.w,
     h: annRect.h,
   };
@@ -6914,6 +7134,21 @@ function onAnnBarClick(event: MouseEvent): void {
 
 function buildAnnBar(): HTMLElement {
   const bar = h("div", { class: "ann-bar", role: "toolbar", "aria-label": t("wb.tools") });
+  // Hovering the bar holds the fullscreen HUD awake; a press on it (tool click
+  // or drag grip) adds a drag hold cleared on document pointerup/cancel, so a
+  // click while hovering never starts the idle countdown under the pointer.
+  bar.addEventListener("pointerenter", () => {
+    hudHover = true;
+    holdHud();
+  });
+  bar.addEventListener("pointerdown", () => {
+    hudDrag = true;
+    holdHud();
+  });
+  bar.addEventListener("pointerleave", () => {
+    hudHover = false;
+    if (!hudDrag) endHudHold();
+  });
 
   // The drag handle: pointer-dragged and arrow-key movable, clamped to the
   // window; the spot lives in `annBarPos` for the session (no storage).
@@ -7081,6 +7316,7 @@ function buildAnnBar(): HTMLElement {
 
 /** Rebuild the dynamically constructed bar (language change, tile replaced). */
 function rebuildAnnBar(): void {
+  clearHudHold();
   annBar?.remove();
   annBar = null;
   syncAnnLayer();
@@ -7102,6 +7338,7 @@ function paintAnnChrome(): void {
   const presenter = annIsPresenter();
   // The presenter draws from the desktop overlay and never gets a toolbar.
   bar.hidden = !annState.active || presenter;
+  if (bar.hidden) clearHudHold();
   // The bar's size changes with what it shows: re-clamp once it is visible.
   if (!bar.hidden) applyAnnBarPos(bar);
   const viewer = bar.querySelector<HTMLElement>(".ann-viewer");

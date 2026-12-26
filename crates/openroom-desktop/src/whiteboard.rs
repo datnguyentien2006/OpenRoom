@@ -185,8 +185,6 @@ pub enum WbMsg {
     TextSubmit,
     /// The inline text field was cancelled (Esc or its Cancel button).
     TextCancel,
-    /// Erase every object of this participant on the active page.
-    ClearMine,
     /// Erase every object on the active page.
     ClearPage,
     /// Select page `page` (0-based) from the filmstrip.

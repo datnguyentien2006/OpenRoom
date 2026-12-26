@@ -92,6 +92,20 @@ pub fn source_from_env() -> Source {
     source_of(std::env::var("OPENROOM_CAMERA").ok().as_deref())
 }
 
+/// Whether a chosen source can actually open a camera. `Source::None` (the
+/// default when this build has no backend and no override asks for one) cannot;
+/// synthetic, fault-injection and real sources all count as available.
+pub(crate) fn source_available(source: Source) -> bool {
+    !matches!(source, Source::None)
+}
+
+/// Whether this build currently has a camera source it can open: false when
+/// `source_from_env() == Source::None`, true for a real backend, an explicit
+/// synthetic/fault override, and the product's camera-enabled build.
+pub(crate) fn backend_available() -> bool {
+    source_available(source_from_env())
+}
+
 /// The pure half of [`source_from_env`], so the mapping is testable without the
 /// process environment.
 pub fn source_of(raw: Option<&str>) -> Source {
@@ -510,6 +524,15 @@ mod tests {
         assert_eq!(source_of(Some("nonsense")), default_source());
         assert_eq!(source_of(Some("")), default_source());
         assert_eq!(source_of(None), default_source());
+    }
+
+    #[test]
+    fn only_source_none_is_unavailable_and_the_helper_follows_the_env_resolution() {
+        assert!(!source_available(Source::None));
+        assert!(source_available(Source::Synthetic));
+        assert!(source_available(Source::Real));
+        assert!(source_available(Source::Fault(Fault::Once)));
+        assert_eq!(backend_available(), source_available(source_from_env()));
     }
 
     #[test]

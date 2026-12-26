@@ -347,6 +347,20 @@ export function initPen(host: PenHost): void {
   stage.append(canvas, dock, textHost);
   dock.classList.toggle("fold", folded);
 
+  // In fullscreen the ink layer lives inside `#tiles` (the fullscreen element)
+  // so pen/annotation stay usable there; windowed it lives on the Stage.
+  const fullscreenTiles = (): HTMLElement | null => {
+    const fs = document.fullscreenElement;
+    return fs instanceof HTMLElement && fs.id === "tiles" ? fs : null;
+  };
+  const layerHost = (): HTMLElement => fullscreenTiles() ?? stage;
+  const syncMount = (): void => {
+    const target = layerHost();
+    if (canvas.parentElement !== target || dock.parentElement !== target || textHost.parentElement !== target) {
+      target.append(canvas, dock, textHost);
+    }
+  };
+
   // -- sizing and placement --------------------------------------------------
 
   const applyPos = (): void => {
@@ -366,9 +380,18 @@ export function initPen(host: PenHost): void {
   };
 
   const resize = (): void => {
-    const rect = stage.getBoundingClientRect();
+    const host = canvas.parentElement instanceof HTMLElement ? canvas.parentElement : stage;
+    const rect = host.getBoundingClientRect();
     const nextW = Math.max(1, rect.width);
     const nextH = Math.max(1, rect.height);
+    // AU-P3-04: after reset the backing store is intentionally 0x0 until the
+    // pen is armed (or the room re-opens); do not reallocate it here.
+    if (!armed && canvas.width === 0) {
+      W = nextW;
+      H = nextH;
+      applyPos();
+      return;
+    }
     const dpr = dprNow();
     const pw = Math.max(1, Math.round(nextW * dpr));
     const ph = Math.max(1, Math.round(nextH * dpr));
@@ -396,7 +419,14 @@ export function initPen(host: PenHost): void {
     });
   };
   new ResizeObserver(scheduleResize).observe(stage);
+  const tilesEl = document.getElementById("tiles");
+  if (tilesEl) new ResizeObserver(scheduleResize).observe(tilesEl);
   window.addEventListener("resize", scheduleResize);
+  document.addEventListener("fullscreenchange", () => {
+    syncMount();
+    staticDirty = true;
+    scheduleResize();
+  });
 
   // -- drag ------------------------------------------------------------------
 
@@ -494,6 +524,7 @@ export function initPen(host: PenHost): void {
   // -- state painting --------------------------------------------------------
 
   const paint = (): void => {
+    if (armed && canvas.width === 0) resize();
     canvas.classList.toggle("armed", armed);
     dock.classList.toggle("pen-open", armed);
     document.getElementById("b-pen")?.setAttribute("aria-pressed", String(armed));
@@ -755,6 +786,9 @@ export function initPen(host: PenHost): void {
       cancelAnimationFrame(paintRaf);
       paintRaf = 0;
     }
+    // AU-P3-04: a released 0x0 backing store is never repainted/reallocated
+    // until the next resize/arm brings the canvas back.
+    if (canvas.width === 0 || canvas.height === 0) return;
     const rect = contentRect();
     const key = host.surfaceKey();
     if (!staticCanvas) staticCanvas = document.createElement("canvas");
@@ -1067,8 +1101,17 @@ export function initPen(host: PenHost): void {
     layers.clear();
     staticDirty = true;
     lastSurface = null;
-    redraw();
-    layers.clear();
+    // AU-P3-04: release the backing stores (leaving the room must not keep
+    // them warm for the next meeting). The canvas is re-sized on arm.
+    if (staticCanvas) {
+      staticCanvas.width = 0;
+      staticCanvas.height = 0;
+      staticCanvas = null;
+    }
+    canvas.width = 0;
+    canvas.height = 0;
+    W = 1;
+    H = 1;
     paint();
     applyPos();
   };

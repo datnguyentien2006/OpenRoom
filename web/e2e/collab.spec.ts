@@ -7,8 +7,8 @@
 // One meeting drives the whole file (`test.describe.serial`): the controls act
 // in order, and the last test proves that leaving clears the transcript, the
 // unread badge, the raised hand and the drawer. Chat and Raise hand are real
-// dock controls now, so the overflow (`#more-list`) holds the five remaining
-// "not wired" rows and is covered by controls.spec.ts, not here.
+// dock controls now, and the overflow (`#more-list`) holds only the enabled
+// Settings row (covered by controls.spec.ts, not here).
 
 import { test, expect, Page } from "@playwright/test";
 import * as h from "./helpers";

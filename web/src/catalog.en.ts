@@ -118,6 +118,8 @@ export const en: Record<string, string> = {
   "room.share": "Share",
   "room.chat": "Chat",
   "room.people": "Participants",
+  "room.peopleTab": "Participants",
+  "room.chatTab": "Chat",
   "room.more": "More",
   "room.leave": "Leave",
   "room.leaveTitle": "Leave this meeting?",

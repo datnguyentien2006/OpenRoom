@@ -649,8 +649,8 @@ export const DEVIATIONS: Deviation[] = [
       ["welcome", "block.topbar", "box.height", "64px", "54px"],
       ["welcome", "brand", "font-size", "18.4px", "15px"],
       ["welcome", "brand", "font-weight", "750", "800"],
-      ["welcome", "primaryButton", "background-color", "rgb(0, 0, 0)", "rgb(255, 30, 45)"],
-      ["prejoin", "joinButton", "background-color", "rgb(0, 0, 0)", "rgb(255, 30, 45)"],
+      ["welcome", "primaryButton", "background-color", "rgb(0, 0, 0)", "rgb(208, 39, 55)"],
+      ["prejoin", "joinButton", "background-color", "rgb(0, 0, 0)", "rgb(208, 39, 55)"],
       ["meeting", "roomCode", "font-size", "14.08px", "12px"],
       ["meeting", "clock", "font-size", "13.6px", "11.84px"],
       ["meeting", "clock", "box.width", "69.203125", "60.25"],
@@ -673,7 +673,6 @@ export const DEVIATIONS: Deviation[] = [
       ["prejoin", "block.topbar", "box.height", "64px", "54px"],
       ["prejoin", "brand", "font-size", "18.4px", "15px"],
       ["prejoin", "brand", "font-weight", "750", "800"],
-      ["prejoin", "joinButton", "background-color", "rgb(0, 0, 0)", "rgba(0, 0, 0, 0)"],
       ["meeting", "stage", "background-color", "rgba(0, 0, 0, 0)", "rgb(3, 3, 4)"],
       ["meeting", "tile", "background-color", "rgb(17, 17, 19)", "rgba(0, 0, 0, 0)"],
       ["meeting", "tile", "border-radius", "14px", "22px"],
@@ -693,8 +692,8 @@ export const DEVIATIONS: Deviation[] = [
     reason:
       screen === "meeting"
         ? "the operator's review comment asked for a smaller meeting header and dock; the redesign follows it (44 -> 38 px controls, 56 -> 46 px header, 62 -> 54 px dock, smaller clock and room code)"
-        : prop === "background-color" && shell === "rgb(255, 30, 45)"
-          ? "the operator's review comment asked for the bright signal red on every red control except Leave, which keeps the reflective lacquer"
+        : prop === "background-color" && (shell === "rgb(208, 39, 55)" || shell === "rgb(255, 30, 45)")
+          ? "the operator's review comment asked for a signal-red primary action (the #d02737 face keeps white ink at 5.2:1 AA; bright #ff1e2d stays the glow/live signal) and Leave keeps the reflective lacquer"
           : prop === "background-color" && shell === "rgba(0, 0, 0, 0)"
             ? "the redesign paints this control with a gradient (background-image), so background-color computes transparent; the visible face is the chrome/lacquer material"
             : prop === "height" || prop === "box.height"

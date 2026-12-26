@@ -171,6 +171,18 @@ keys! {
     // the action the supervisor will take, from its own state.
     RoomCam => "room.cam",
     RoomCamOff => "room.camOff",
+    // Localized supervisor states the header draws for abnormal/transient
+    // camera states; a healthy Running camera renders no status line at all.
+    RoomCamStateOff => "room.camStateOff",
+    RoomCamStateOpening => "room.camStateOpening",
+    RoomCamStateLost => "room.camStateLost",
+    RoomCamStateRetrying => "room.camStateRetrying",
+    RoomCamStatePaused => "room.camStatePaused",
+    RoomCamStateStopped => "room.camStateStopped",
+    // The recovering camera row's state and counters, filled by `i18n::fill`
+    // ({state}, {lost}, {retries}); desktop-only so the counters are not a
+    // hardcoded English sentence in Vietnamese.
+    RoomCamRecovery => "room.camRecovery",
     // The dock's screen-share control: the label is the action, from the share's
     // own last report (`room.share` starts one, `room.shareStop` ends it).
     RoomShare => "room.share",
@@ -605,10 +617,7 @@ const EN: &[(&str, &str)] = &[
         "prejoin.micUnavailable",
         "No microphone in this build: capture arrives with M3.",
     ),
-    (
-        "prejoin.camUnavailable",
-        "No camera in this build: the tiles are synthetic until M2.",
-    ),
+    ("prejoin.camUnavailable", "Camera unavailable in this build"),
     ("prejoin.preview", "Camera preview"),
     ("prejoin.testSpeaker", "Test speaker"),
     (
@@ -636,6 +645,16 @@ const EN: &[(&str, &str)] = &[
     ("room.headphonesAck", "I'm on headphones"),
     ("room.cam", "Stop video"),
     ("room.camOff", "Start video"),
+    ("room.camStateOff", "Camera off"),
+    ("room.camStateOpening", "Starting camera"),
+    ("room.camStateLost", "Camera lost"),
+    ("room.camStateRetrying", "Camera lost — retrying"),
+    ("room.camStatePaused", "Camera unavailable — retry"),
+    ("room.camStateStopped", "Camera stopped"),
+    (
+        "room.camRecovery",
+        "{state} · lost {lost} · retries {retries}",
+    ),
     ("room.share", "Share screen"),
     ("room.shareStop", "Stop sharing"),
     ("room.shareStarting", "Starting…"),
@@ -1068,10 +1087,7 @@ const VI: &[(&str, &str)] = &[
         "prejoin.micUnavailable",
         "Bản dựng này chưa có micrô: phần thu âm đến ở M3.",
     ),
-    (
-        "prejoin.camUnavailable",
-        "Bản dựng này chưa có camera: các ô là khung hình tổng hợp cho tới M2.",
-    ),
+    ("prejoin.camUnavailable", "Bản build này chưa bật camera"),
     ("prejoin.preview", "Xem trước camera"),
     ("prejoin.testSpeaker", "Thử loa"),
     ("prejoin.speakerPlayed", "Đã phát âm thử trên loa đã chọn."),
@@ -1085,7 +1101,7 @@ const VI: &[(&str, &str)] = &[
     ),
     ("room.stage", "Các ô video cuộc họp"),
     ("room.leave", "Rời"),
-    ("room.people", "Người tham gia"),
+    ("room.people", "Thành viên"),
     ("room.you", "bạn"),
     ("room.micMute", "Tắt micrô"),
     ("room.micUnmute", "Bật micrô"),
@@ -1096,6 +1112,16 @@ const VI: &[(&str, &str)] = &[
     ("room.headphonesAck", "Tôi đang dùng tai nghe"),
     ("room.cam", "Tắt video"),
     ("room.camOff", "Bật video"),
+    ("room.camStateOff", "Camera đang tắt"),
+    ("room.camStateOpening", "Đang mở camera"),
+    ("room.camStateLost", "Mất kết nối camera"),
+    ("room.camStateRetrying", "Mất kết nối camera — đang thử lại"),
+    ("room.camStatePaused", "Camera không khả dụng — thử lại"),
+    ("room.camStateStopped", "Camera đã dừng"),
+    (
+        "room.camRecovery",
+        "{state} · mất {lost} lần · thử lại {retries} lần",
+    ),
     ("room.share", "Chia sẻ màn hình"),
     ("room.shareStop", "Dừng chia sẻ"),
     ("room.shareStarting", "Đang bắt đầu…"),
@@ -1158,7 +1184,7 @@ const VI: &[(&str, &str)] = &[
         "không có thiết bị nào; cuộc họp vẫn tiếp tục",
     ),
     ("room.camError", "Camera không khả dụng: {reason}"),
-    ("room.chat", "Trò chuyện"),
+    ("room.chat", "Chat"),
     ("room.copyInvite", "Sao chép liên kết mời"),
     ("room.layout", "Đổi bố cục"),
     ("room.raiseHand", "Giơ tay"),

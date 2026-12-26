@@ -27,6 +27,7 @@ use openroom_client_core::breakout::transition::{
 use openroom_client_core::files::{FileOffer, OfferStatus, human_size};
 use openroom_client_core::join::Role;
 use openroom_client_core::reactions::ReactionOverlayState;
+use openroom_client_media::camera_supervisor::CameraState;
 use openroom_client_media::device_select::{
     DeviceInfo, DeviceKind, DeviceSelection, FallbackReason,
 };
@@ -38,7 +39,7 @@ use openroom_proto::datachannel::{ReactionKind, sender_id_for_participant};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::app::{App, CopyKind, Message};
+use crate::app::{App, CopyKind, Message, pen_color_as_wb, pen_size_as_wb, pen_tool_as_wb};
 use crate::breakout_ui::BreakoutMsg;
 use crate::i18n::{self, K, Lang};
 use crate::net;
@@ -248,7 +249,7 @@ fn split_control<'a>(
     main_press: Option<Message>,
 ) -> Element<'a, Message> {
     let ink = if off {
-        color(tokens.red_hi)
+        color(tokens.red_bright)
     } else {
         color(tokens.text)
     };
@@ -304,7 +305,7 @@ fn split_control<'a>(
             canvas::Canvas::new(DashedPill {
                 ink: iced::Color {
                     a: 0.65,
-                    ..color(tokens.red)
+                    ..color(tokens.red_bright)
                 },
             })
             .width(Length::Fixed(SPLIT_W))
@@ -324,18 +325,43 @@ fn dock_toggle<'a>(
     press: Option<Message>,
     on: bool,
 ) -> Element<'a, Message> {
-    // The ink follows the face the style will paint: white on the lacquer,
-    // the text ink on chrome, muted when the control is disabled.
+    // The ink follows the face the style will paint: the mode's contrast-safe
+    // ink on the indigo active face, the text ink on chrome, muted when the
+    // control is disabled.
     let ink = if press.is_none() {
         color(tokens.text_muted)
     } else if on {
         color(tokens.text)
     } else {
-        iced::Color::WHITE
+        color(tokens.on_indigo)
     };
     let mut control = button(control_icon(icon, ink, 18.0, 0.0))
         .padding(size::S2)
         .style(move |_, status| style::dock_button(tokens, status, on));
+    if let Some(message) = press {
+        control = control.on_press(message);
+    }
+    tip(control, i18n::t(lang, label), tooltip::Position::Top)
+}
+
+/// A live dock toggle (this seat is sharing its screen): white glyph on the
+/// signal-red face, with the same disabled/muted and tooltip rules as the
+/// ordinary [`dock_toggle`].
+fn dock_live_toggle<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    icon: Icon,
+    label: K,
+    press: Option<Message>,
+) -> Element<'a, Message> {
+    let ink = if press.is_none() {
+        color(tokens.text_muted)
+    } else {
+        iced::Color::WHITE
+    };
+    let mut control = button(control_icon(icon, ink, 18.0, 0.0))
+        .padding(size::S2)
+        .style(move |_, status| style::dock_live(tokens, status));
     if let Some(message) = press {
         control = control.on_press(message);
     }
@@ -376,9 +402,13 @@ fn badged_icon(
         .push(glyph)
         .push(
             container(
-                container(text(count.to_string()).size(9).color(iced::Color::WHITE))
-                    .padding([0.0, 3.0])
-                    .style(move |_| style::count_badge(tokens)),
+                container(
+                    text(count.to_string())
+                        .size(9)
+                        .color(color(tokens.on_indigo)),
+                )
+                .padding([0.0, 3.0])
+                .style(move |_| style::count_badge(tokens)),
             )
             .width(Length::Fill)
             .height(Length::Fill)
@@ -487,10 +517,14 @@ pub enum StageMsg {
     SetFullscreen(bool),
     /// A pointer move over the fullscreen Stage resets the HUD's idle clock.
     HudPoke,
+    /// The pointer entered (`true`) or left (`false`) the fullscreen HUD/strip:
+    /// holds the HUD awake while hovered and restarts its idle countdown on exit.
+    HudHover(bool),
     /// A drag on the bar's grip started at this pointer position, in window
-    /// coordinates. The app remembers the bar's origin and follows the
-    /// pointer globally, so leaving the grip band does not end the drag.
-    AnnBarDragStart(iced::Point),
+    /// coordinates, laid out in a Stage of this size. The app remembers the
+    /// bar's origin and follows the pointer globally, so leaving the grip band
+    /// does not end the drag.
+    AnnBarDragStart(iced::Point, iced::Size),
     /// The drag ended (release, focus loss or cancel): forget it.
     AnnBarDragEnd,
 }
@@ -511,7 +545,10 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
         // that drops the session can still give the window back
         // (`app::restore_windowed`).
         app.window_fullscreen = on;
-        // Entering fullscreen shows the HUD and starts its idle countdown.
+        // A window-mode change mounts or unmounts the fullscreen HUD: clear
+        // any hover the old layer left behind (its MouseArea exit never
+        // arrives), then show the HUD and start its idle countdown on entry.
+        app.stage_hud.reset();
         if on {
             app.stage_hud.poke();
         }
@@ -549,8 +586,9 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
     // subscription moves it, so a pointer that leaves the grip band (or the
     // Stage) keeps dragging. The release only drops it; the last position is
     // already stored.
-    if let StageMsg::AnnBarDragStart(anchor) = msg {
-        let origin = ann_bar_place_for(ann_bar_stage_size());
+    if let StageMsg::AnnBarDragStart(anchor, avail) = msg {
+        app.ann_bar_place.avail = Some(avail);
+        let origin = ann_bar_place_in(&app.ann_bar_place, avail);
         app.ann_drag = Some(crate::pen::DragState { anchor, origin });
         return Task::none();
     }
@@ -564,6 +602,10 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
     // (the window is still fullscreen and the HUD is still the only way back).
     if let StageMsg::HudPoke = msg {
         app.stage_hud.poke();
+        return Task::none();
+    }
+    if let StageMsg::HudHover(hovered) = msg {
+        app.stage_hud.set_hover(hovered);
         return Task::none();
     }
 
@@ -580,9 +622,10 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
         StageMsg::ResetPan => live.pan = [0.0, 0.0],
         // Handled above.
         StageMsg::SetFullscreen(_)
-        | StageMsg::AnnBarDragStart(_)
+        | StageMsg::AnnBarDragStart(..)
         | StageMsg::AnnBarDragEnd
-        | StageMsg::HudPoke => {}
+        | StageMsg::HudPoke
+        | StageMsg::HudHover(_) => {}
     }
     Task::none()
 }
@@ -670,6 +713,11 @@ fn host_strip<'a>(
     }
     if moderator {
         let locked = app.room_locked;
+        let lock_ink = if locked {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
         let lock_key = if locked {
             K::RoomUnlockRoom
         } else {
@@ -678,7 +726,7 @@ fn host_strip<'a>(
         bar = bar.push(
             container(glyph_button(
                 Icon::Lock,
-                color(tokens.text),
+                lock_ink,
                 14.0,
                 i18n::t(lang, lock_key),
                 Some(Message::Moderate(net::ModAction::Lock(!locked))),
@@ -691,6 +739,11 @@ fn host_strip<'a>(
             .live
             .as_ref()
             .is_some_and(|live| live.share.policy == "host_only");
+        let policy_ink = if host_only {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
         let (policy_key, next) = if host_only {
             (K::RoomSharePolicyAll, SharePolicy::All)
         } else {
@@ -699,7 +752,7 @@ fn host_strip<'a>(
         bar = bar.push(
             container(glyph_button(
                 Icon::Share,
-                color(tokens.text),
+                policy_ink,
                 14.0,
                 i18n::t(lang, policy_key),
                 Some(Message::Moderate(net::ModAction::SharePolicy(next))),
@@ -738,7 +791,9 @@ fn host_strip<'a>(
                     &i18n::fill(i18n::t(lang, K::RoomStopPresenter), &[("name", name)]),
                     Some(Message::Moderate(net::ModAction::StopShare(presenter))),
                     tooltip::Position::Bottom,
-                    move |status| style::dock_button(tokens, status, false),
+                    // Stopping someone's share is a danger action: the bright
+                    // signal red face, not the indigo selection state.
+                    move |status| style::filled(tokens, status),
                 );
                 bar = bar.push(container(stop).id(host_stop_presenter_id()));
             }
@@ -777,6 +832,22 @@ fn net_chip_label(app: &App, lang: Lang, tokens: Tokens) -> (String, [u8; 3]) {
             tokens.danger,
         ),
         NetQuality::Disconnected => (i18n::t(lang, K::NetDisconnected).to_string(), tokens.danger),
+    }
+}
+
+/// The localized status key for a camera supervisor state. A healthy
+/// `Running` camera has **no** status line (the old English "camera on" was
+/// stray chrome); every abnormal/transient state names itself in the user's
+/// language instead.
+pub(crate) fn camera_state_key(state: CameraState) -> Option<K> {
+    match state {
+        CameraState::Running => None,
+        CameraState::Off => Some(K::RoomCamStateOff),
+        CameraState::Opening => Some(K::RoomCamStateOpening),
+        CameraState::Lost => Some(K::RoomCamStateLost),
+        CameraState::Retrying => Some(K::RoomCamStateRetrying),
+        CameraState::Paused => Some(K::RoomCamStatePaused),
+        CameraState::Stopped => Some(K::RoomCamStateStopped),
     }
 }
 
@@ -839,7 +910,11 @@ fn overlay_layer<'a>(
         _ => {
             if app.breakout.manager_open {
                 Some(breakout_manager(tokens, lang, app))
-            } else if app.ann.active && !app.ann.is_presenter() && !app.wb.open {
+            } else if app.ann.active
+                && !app.ann.is_presenter()
+                && !app.wb.open
+                && !(app.window_fullscreen && app.stage_hud.idle)
+            {
                 Some(ann_viewer_toolbar(tokens, lang, app))
             } else {
                 None
@@ -1011,17 +1086,106 @@ fn whiteboard_sheet<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a,
 fn whiteboard_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     let wb = &app.wb;
     let mut bar = row![].spacing(size::S1).align_y(Alignment::Center);
-    // The sheet's toolbar is the three board-level actions only: lock, export,
-    // close. Tools, colours and widths now live in the always-on pen dock, and
-    // pages in the filmstrip under the canvas.
-    if crate::whiteboard::is_privileged(app) {
-        // A toggle, not a checkbox: the lock glyph is filled while drawing is
-        // closed. The message is the checkbox's own - `SetAllowDraw` with the
-        // *new* permission - so a press flips it exactly as the tick did.
-        let locked = !wb.allow_draw;
+    // The single drawing toolbar for the sheet: the seven tools, six colours,
+    // three widths, undo/redo/clear-mine, then the board actions (lock/export/
+    // close). The floating pen dock is not drawn while the whiteboard is open,
+    // so this pill is the one toolbar on the sheet. Every press reuses
+    // `PenMsg`, whose handler mirrors the selection into `app.wb`.
+    for tool in PenTool::ALL {
+        let active = wb.tool == pen_tool_as_wb(tool);
+        let ink = if active {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
         bar = bar.push(
             container(tip(
-                button(control_icon(Icon::Lock, color(tokens.text), 14.0, 0.0))
+                button(control_icon(pen_tool_icon(tool), ink, 13.0, 0.0))
+                    .padding(size::S1)
+                    .on_press(Message::Pen(PenMsg::Tool(tool)))
+                    .style(move |_, status| {
+                        if active {
+                            style::selected(tokens, status)
+                        } else {
+                            style::segment(tokens, status, false)
+                        }
+                    }),
+                i18n::t(lang, pen_tool_key(tool)),
+                tooltip::Position::Bottom,
+            ))
+            .id(whiteboard_tool_id(tool)),
+        );
+    }
+    for (index, swatch) in PenColor::ALL.iter().enumerate() {
+        let active = wb.color_rgba == pen_color_as_wb(*swatch);
+        bar = bar.push(
+            container(
+                button(text("●").size(10).color(swatch.resolve(tokens)))
+                    .padding([size::S1, size::S1])
+                    .on_press(Message::Pen(PenMsg::Color(*swatch)))
+                    .style(move |_, status| {
+                        if active {
+                            style::selected(tokens, status)
+                        } else {
+                            style::segment(tokens, status, false)
+                        }
+                    }),
+            )
+            .id(whiteboard_color_id(index)),
+        );
+    }
+    for preset in PenSize::ALL {
+        let active = wb.width_bp == pen_size_as_wb(preset);
+        let ink = if active {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
+        bar = bar.push(
+            container(
+                button(text(preset.label()).size(10).color(ink))
+                    .padding([size::S1, size::S1])
+                    .on_press(Message::Pen(PenMsg::Size(preset)))
+                    .style(move |_, status| {
+                        if active {
+                            style::selected(tokens, status)
+                        } else {
+                            style::segment(tokens, status, false)
+                        }
+                    }),
+            )
+            .id(whiteboard_size_id(preset.label())),
+        );
+    }
+    for (icon, key, msg, name) in [
+        (Icon::Undo, K::WbUndo, PenMsg::Undo, "undo"),
+        (Icon::Redo, K::WbRedo, PenMsg::Redo, "redo"),
+        (Icon::Trash, K::WbClearMine, PenMsg::Clear, "clear-mine"),
+    ] {
+        bar = bar.push(
+            container(tip(
+                button(control_icon(icon, color(tokens.text), 13.0, 0.0))
+                    .padding(size::S1)
+                    .on_press(Message::Pen(msg))
+                    .style(move |_, status| style::outlined(tokens, status)),
+                i18n::t(lang, key),
+                tooltip::Position::Bottom,
+            ))
+            .id(whiteboard_id(name)),
+        );
+    }
+    // The board-level actions stay at the end of the same pill. Lock is a
+    // toggle: the lock glyph is filled while drawing is closed.
+    if crate::whiteboard::is_privileged(app) {
+        let locked = !wb.allow_draw;
+        let ink = if locked {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
+        bar = bar.push(
+            container(tip(
+                button(control_icon(Icon::Lock, ink, 13.0, 0.0))
                     .padding(size::S1)
                     .on_press(Message::Whiteboard(WbMsg::SetAllowDraw(locked)))
                     .style(move |_, status| style::segment(tokens, status, locked)),
@@ -1033,7 +1197,7 @@ fn whiteboard_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'
     }
     bar = bar.push(
         container(tip(
-            button(control_icon(Icon::ExportPng, color(tokens.text), 14.0, 0.0))
+            button(control_icon(Icon::ExportPng, color(tokens.text), 13.0, 0.0))
                 .padding(size::S1)
                 .on_press(Message::Whiteboard(WbMsg::ExportPng))
                 .style(move |_, status| style::outlined(tokens, status)),
@@ -1044,7 +1208,7 @@ fn whiteboard_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'
     );
     bar = bar.push(
         container(tip(
-            button(control_icon(Icon::Close, color(tokens.text), 14.0, 0.0))
+            button(control_icon(Icon::Close, color(tokens.text), 13.0, 0.0))
                 .padding(size::S1)
                 .on_press(Message::Whiteboard(WbMsg::Toggle))
                 .style(move |_, status| style::outlined(tokens, status)),
@@ -1054,8 +1218,9 @@ fn whiteboard_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'
         .id(whiteboard_id("close")),
     );
     container(bar)
+        .id(whiteboard_id("toolbar"))
         .padding(size::S1)
-        .style(move |_| style::card(tokens))
+        .style(move |_| style::glass_pill(tokens))
         .into()
 }
 
@@ -1130,24 +1295,19 @@ fn whiteboard_filmstrip<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element
         );
     }
     bar = bar.push(iced::widget::Space::new().width(Length::Fixed(size::S2)));
-    // Board actions that are not tools: they belong with the pages they act
-    // on, not in the sheet's toolbar (which is lock/export/close only).
-    for (key, icon, msg, name) in [
-        (K::WbClearMine, Icon::Trash, WbMsg::ClearMine, "clear-mine"),
-        (K::WbClearPage, Icon::Eraser, WbMsg::ClearPage, "clear-page"),
-    ] {
-        bar = bar.push(
-            container(tip(
-                button(control_icon(icon, color(tokens.text), 13.0, 0.0))
-                    .padding(size::S1)
-                    .on_press(Message::Whiteboard(msg))
-                    .style(move |_, status| style::outlined(tokens, status)),
-                i18n::t(lang, key),
-                tooltip::Position::Top,
-            ))
-            .id(whiteboard_id(name)),
-        );
-    }
+    // Page-level actions only: Clear mine moved into the single toolbar over
+    // the sheet so the board does not offer two Clear-mine controls.
+    bar = bar.push(
+        container(tip(
+            button(control_icon(Icon::Eraser, color(tokens.text), 13.0, 0.0))
+                .padding(size::S1)
+                .on_press(Message::Whiteboard(WbMsg::ClearPage))
+                .style(move |_, status| style::outlined(tokens, status)),
+            i18n::t(lang, K::WbClearPage),
+            tooltip::Position::Top,
+        ))
+        .id(whiteboard_id("clear-page")),
+    );
     container(
         container(bar)
             .padding([size::S1, size::S2])
@@ -1172,7 +1332,7 @@ fn whiteboard_filmstrip<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element
 /// The bar is the prototype's flat indigo (`#4655D5`) with white ink and no
 /// border or shadow of its own ([`style::ann_bar`]), and it is draggable: the
 /// grip band across its top moves it, clamped into the Stage, and the place is
-/// kept for the session ([`ANN_BAR_PLACE`]).
+/// kept for the session (`App::ann_bar_place`).
 fn ann_viewer_toolbar<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     ann_toolbar_layer(tokens, lang, app)
 }
@@ -1299,10 +1459,22 @@ pub(crate) fn ann_bar_id() -> iced::widget::Id {
 }
 
 /// How far above the window's bottom edge the dock region reaches: the dock's
-/// height plus a margin. The bar's default seat is at the top, so this is the
-/// bound its non-overlap test checks against rather than a layout input.
-#[allow(dead_code)]
+/// height plus a margin. The default seat clamps above this reserve and the
+/// non-overlap tests check it too.
 const ANN_TOOLBAR_DOCK_CLEARANCE: f32 = 96.0;
+
+/// The meeting header band's bottom (window chrome plus the room-heading row
+/// and the right-hand status/network pill), in the annotation layer's Stage
+/// coordinates. The default seat starts below it so the bar never opens over
+/// the heading or the status pill.
+pub(crate) const ANN_HEADER_H: f32 = 54.0;
+/// The gap kept between that header band and the default seat (>= 10 px).
+pub(crate) const ANN_HEADER_GAP: f32 = 10.0;
+/// The default top: header bottom + gap, 64 px.
+pub(crate) const ANN_DEFAULT_TOP: f32 = ANN_HEADER_H + ANN_HEADER_GAP;
+/// The right-hand status/network pill's own band in tests: top-right corner.
+#[cfg(test)]
+pub(crate) const ANN_STATUS_PILL_W: f32 = 260.0;
 
 /// The annotation bar's grip band: the top strip of the card a drag starts on.
 /// The card pads its controls below it, so the band is never over a button.
@@ -1315,22 +1487,17 @@ const ANN_GRIP_H: f32 = 14.0;
 const ANN_CARD_MAX_W: f32 = 720.0;
 const ANN_CARD_MAX_H: f32 = 52.0;
 
-/// Where the floating annotation bar was last dragged to, kept for the session:
-/// the toolbar outlives share sessions and window resizes, so a viewer who
-/// moves it out of the picture's way does not repeat it. `pos` is the card's
-/// top-left in the Stage's coordinates; `None` is the default seat.
+/// Where the floating annotation bar was last dragged to, kept on the `App`
+/// for the session: the toolbar outlives share sessions and window resizes, so
+/// a viewer who moves it out of the picture's way does not repeat it. `pos` is
+/// the card's top-left in the Stage's coordinates; `None` is the default seat.
 #[derive(Clone, Copy, Debug, Default)]
-struct AnnBarPlace {
-    pos: Option<iced::Point>,
+pub(crate) struct AnnBarPlace {
+    pub(crate) pos: Option<iced::Point>,
     /// The Stage the bar was last laid out in: a drag that leaves the grip
     /// canvas still clamps into the space actually on screen.
-    avail: Option<iced::Size>,
+    pub(crate) avail: Option<iced::Size>,
 }
-
-static ANN_BAR_PLACE: std::sync::Mutex<AnnBarPlace> = std::sync::Mutex::new(AnnBarPlace {
-    pos: None,
-    avail: None,
-});
 
 /// The furthest top-left a bar of at most [`ANN_CARD_MAX_W`] x
 /// [`ANN_CARD_MAX_H`] may take in a Stage of `avail`.
@@ -1341,27 +1508,24 @@ fn ann_bar_clamp_max(avail: iced::Size) -> iced::Point {
     )
 }
 
-/// The bar's default seat in a Stage of `avail`: centred horizontally at the
-/// very top. The foot of the Stage is where the dock, the camera strip and the
-/// call controls live, so the top edge is the one band the bar can always open
-/// in without covering any of them.
+/// The bar's default seat in a Stage of `avail`: centred horizontally below the
+/// meeting header/status band (header bottom + a 10 px gap), clamped above the
+/// dock/foot reserve. The foot of the Stage is where the dock, the camera strip
+/// and the call controls live, and the top band is the room heading and the
+/// right-hand status pill, so this clears both without covering either.
 fn ann_bar_default_place(avail: iced::Size) -> iced::Point {
+    let max_y = (avail.height - ANN_CARD_MAX_H - ANN_TOOLBAR_DOCK_CLEARANCE).max(0.0);
     iced::Point::new(
         ((avail.width - avail.width.min(ANN_CARD_MAX_W)) / 2.0).max(0.0),
-        size::S3,
+        ANN_DEFAULT_TOP.min(max_y).max(0.0),
     )
 }
 
-/// The bar's top-left for a Stage of `avail`: the position it was dragged to
-/// (clamped into the Stage, so a stored position from a larger window cannot
-/// put it off screen), or its default seat.
-fn ann_bar_place_for(avail: iced::Size) -> iced::Point {
-    let mut place = ANN_BAR_PLACE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Remember the space the bar was laid out in: a drag that leaves the grip
-    // canvas is clamped against it.
-    place.avail = Some(avail);
+/// The bar's top-left for a Stage of `avail` from the app-held placement: the
+/// position it was dragged to (clamped into the Stage, so a stored position
+/// from a larger window cannot put it off screen), or its default seat. Pure
+/// over the stored place; the view never mutates the model.
+pub(crate) fn ann_bar_place_in(place: &AnnBarPlace, avail: iced::Size) -> iced::Point {
     match place.pos {
         Some(pos) => ann_bar_clamp_place(pos, avail),
         None => ann_bar_default_place(avail),
@@ -1373,15 +1537,6 @@ fn ann_bar_place_for(avail: iced::Size) -> iced::Point {
 fn ann_bar_clamp_place(pos: iced::Point, avail: iced::Size) -> iced::Point {
     let max = ann_bar_clamp_max(avail);
     iced::Point::new(pos.x.clamp(0.0, max.x), pos.y.clamp(0.0, max.y))
-}
-
-/// The Stage size the bar was last laid out in.
-fn ann_bar_stage_size() -> iced::Size {
-    ANN_BAR_PLACE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .avail
-        .unwrap_or(iced::Size::ZERO)
 }
 
 /// A drag's new top-left: `origin + (at - anchor)`, clamped into a Stage of
@@ -1402,16 +1557,14 @@ fn ann_bar_drag_place(
 }
 
 /// Follow a global pointer move for an in-flight bar drag and store the new
-/// top-left. A no-op when no drag is running.
-pub(crate) fn ann_bar_drag_to(app: &App, at: iced::Point) {
+/// top-left on the app. A no-op when no drag is running.
+pub(crate) fn ann_bar_drag_to(app: &mut App, at: iced::Point) {
     let Some(drag) = app.ann_drag else {
         return;
     };
-    let next = ann_bar_drag_place(drag.origin, drag.anchor, at, ann_bar_stage_size());
-    ANN_BAR_PLACE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .pos = Some(next);
+    let avail = app.ann_bar_place.avail.unwrap_or(iced::Size::ZERO);
+    let next = ann_bar_drag_place(drag.origin, drag.anchor, at, avail);
+    app.ann_bar_place.pos = Some(next);
 }
 
 /// Drop the bar's in-flight drag: a release, a cancel or a lost focus.
@@ -1434,6 +1587,9 @@ struct AnnBarGripState {
 struct AnnBarGrip {
     at: iced::Point,
     width: f32,
+    /// The Stage size the bar was laid out in, carried with the drag start so
+    /// the app clamps against the space actually on screen.
+    avail: iced::Size,
 }
 
 impl AnnBarGrip {
@@ -1470,8 +1626,10 @@ impl canvas::Program<Message> for AnnBarGrip {
                 // so its anchor must not be relative to this canvas.
                 let anchor = cursor.position().unwrap_or_default();
                 Some(
-                    canvas::Action::publish(Message::Stage(StageMsg::AnnBarDragStart(anchor)))
-                        .and_capture(),
+                    canvas::Action::publish(Message::Stage(StageMsg::AnnBarDragStart(
+                        anchor, self.avail,
+                    )))
+                    .and_capture(),
                 )
             }
             // The move itself is handled by the app's global pointer
@@ -1518,7 +1676,7 @@ impl canvas::Program<Message> for AnnBarGrip {
 /// grip band are stated in the space the Stage actually got, not the window's.
 fn ann_toolbar_layer<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     iced::widget::Responsive::new(move |avail| {
-        let at = ann_bar_place_for(avail);
+        let at = ann_bar_place_in(&app.ann_bar_place, avail);
         let width = avail.width.min(ANN_CARD_MAX_W);
         Stack::new()
             .width(Length::Fill)
@@ -1537,7 +1695,7 @@ fn ann_toolbar_layer<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a
                     .align_y(iced::alignment::Vertical::Top),
             )
             .push(
-                canvas::Canvas::new(AnnBarGrip { at, width })
+                canvas::Canvas::new(AnnBarGrip { at, width, avail })
                     .width(Length::Fill)
                     .height(Length::Fill),
             )
@@ -1574,32 +1732,60 @@ fn stage_backdrop<'a>(tokens: Tokens) -> Element<'a, Message> {
 
 // -- the always-on pen ------------------------------------------------------
 
+/// The Stage width the floating pen dock may occupy: the space the Stage
+/// actually got, less the side drawer's reserved column (its 344 px card, its
+/// right inset and the row spacing) whenever the drawer is open. Fullscreen
+/// has no drawer reserve.
+fn pen_dock_bounds(avail: iced::Size, drawer_open: bool) -> iced::Size {
+    let reserve = if drawer_open {
+        DRAWER_W + size::S3 * 2.0
+    } else {
+        0.0
+    };
+    iced::Size::new((avail.width - reserve).max(0.0), avail.height)
+}
+
+/// The pen dock's clamped top-left for `pos` inside `bounds`: never off the
+/// Stage and never into the open drawer's column.
+fn pen_dock_place(pos: iced::Point, bounds: iced::Size, dock_height: f32) -> iced::Point {
+    iced::Point::new(
+        pos.x.clamp(0.0, (bounds.width - DOCK_W).max(0.0)),
+        pos.y.clamp(0.0, (bounds.height - dock_height).max(0.0)),
+    )
+}
+
 /// The floating pen dock over the Stage, as a Stack layer. The model owns the
-/// position; this clamps it to the space the Stage actually got, so a drag can
-/// never strand the dock off-screen at a smaller window.
-fn pen_layer<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
-    // The dock exists only while the pen is armed: the meeting's Pen control
-    // (and the P key) is the way in, and a hidden dock leaves the Stage
-    // untouched by a stray click.
-    if !app.pen.armed {
+/// position; this clamps it to the effective Stage bounds (the drawer reserve
+/// excluded), so a drag or a resize can never strand the dock off-screen or
+/// over the drawer's Chat composer. A fullscreen Stage has a single HUD surface
+/// (which carries the inline pen strip), so the floating dock is not drawn
+/// there; a fullscreen window showing the camera grid is still the windowed
+/// layout and keeps the floating dock. An open whiteboard has its own single
+/// toolbar over the sheet.
+fn pen_layer<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    app: &'a App,
+    fullscreen_stage: bool,
+) -> Element<'a, Message> {
+    // The dock exists only while the pen is armed, and not while the
+    // fullscreen Stage HUD or the whiteboard sheet owns the stage.
+    if !app.pen.armed || app.wb.open || fullscreen_stage {
         return iced::widget::Space::new()
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
     }
     iced::widget::Responsive::new(move |avail| {
+        let bounds = pen_dock_bounds(avail, app.panel.is_some());
         let pen = &app.pen;
-        let left = pen.pos.x.clamp(0.0, (avail.width - DOCK_W).max(0.0));
-        let top = pen
-            .pos
-            .y
-            .clamp(0.0, (avail.height - pen.dock_height()).max(0.0));
-        container(pen_dock(tokens, lang, pen))
+        let at = pen_dock_place(pen.pos, bounds, pen.dock_height());
+        container(pen_dock(tokens, lang, pen, bounds))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(iced::Padding {
-                left,
-                top,
+                left: at.x,
+                top: at.y,
                 right: 0.0,
                 bottom: 0.0,
             })
@@ -1614,14 +1800,22 @@ fn pen_layer<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Messag
 /// three thicknesses, six swatches, undo/redo and clear. Every control is a
 /// normal iced button (no custom hit-testing); only the grip is a canvas,
 /// because a drag is a stream of positions rather than one press.
-fn pen_dock<'a>(tokens: Tokens, lang: Lang, pen: &'a PenState) -> Element<'a, Message> {
+fn pen_dock<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    pen: &'a PenState,
+    bounds: iced::Size,
+) -> Element<'a, Message> {
     let grip = Stack::new()
         .width(Length::Fill)
         .height(Length::Fixed(26.0))
         .push(
-            canvas::Canvas::new(GripProgram { armed: pen.armed })
-                .width(Length::Fill)
-                .height(Length::Fill),
+            canvas::Canvas::new(GripProgram {
+                armed: pen.armed,
+                bounds,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
         .push(
             container(
@@ -1721,7 +1915,7 @@ fn pen_icon(
     active: bool,
 ) -> iced::widget::svg::Svg<'static> {
     let ink = if active {
-        iced::Color::WHITE
+        color(tokens.on_indigo)
     } else {
         color(tokens.text)
     };
@@ -1746,7 +1940,7 @@ fn pen_tool_button<'a>(
         .on_press(Message::Pen(PenMsg::Tool(tool)))
         .style(move |_, status| {
             if active {
-                style::filled(tokens, status)
+                style::selected(tokens, status)
             } else {
                 style::segment(tokens, status, false)
             }
@@ -1780,6 +1974,108 @@ fn pen_icon_button<'a>(
         iced::widget::tooltip::Position::Right,
     )
     .into()
+}
+
+/// The `widget::Id` of the compact pen strip inside the fullscreen HUD.
+pub(crate) fn fullscreen_pen_strip_id() -> iced::widget::Id {
+    iced::widget::Id::from("fullscreen-pen-strip")
+}
+
+/// The `widget::Id` of one fullscreen pen strip action (`pen-undo`,
+/// `pen-redo`, `pen-clear`).
+pub(crate) fn pen_action_id(name: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("fullscreen-{name}"))
+}
+
+/// The compact horizontal pen strip embedded in the fullscreen HUD: tools,
+/// colours, widths and undo/redo/clear-mine wired to `PenMsg`. The floating
+/// dock is never drawn in fullscreen, so this strip and the HUD bar are the
+/// single floating surface there; it reuses the dock's tool ids.
+fn fullscreen_pen_strip<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let pen = &app.pen;
+    let mut bar = row![].spacing(size::S1).align_y(Alignment::Center);
+    for tool in PenTool::ALL {
+        let active = pen.armed && pen.tool == tool;
+        let ink = if active {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
+        bar = bar.push(
+            container(tip(
+                button(control_icon(pen_tool_icon(tool), ink, 13.0, 0.0))
+                    .padding(size::S1)
+                    .on_press(Message::Pen(PenMsg::Tool(tool)))
+                    .style(move |_, status| {
+                        if active {
+                            style::selected(tokens, status)
+                        } else {
+                            style::segment(tokens, status, false)
+                        }
+                    }),
+                i18n::t(lang, pen_tool_key(tool)),
+                tooltip::Position::Top,
+            ))
+            .id(pen_tool_id(tool)),
+        );
+    }
+    for swatch in PenColor::ALL {
+        let active = pen.color == swatch;
+        bar = bar.push(
+            button(text("●").size(10).color(swatch.resolve(tokens)))
+                .padding([size::S1, size::S1])
+                .on_press(Message::Pen(PenMsg::Color(swatch)))
+                .style(move |_, status| {
+                    if active {
+                        style::selected(tokens, status)
+                    } else {
+                        style::segment(tokens, status, false)
+                    }
+                }),
+        );
+    }
+    for preset in PenSize::ALL {
+        let active = pen.size == preset;
+        let ink = if active {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
+        bar = bar.push(
+            button(text(preset.label()).size(10).color(ink))
+                .padding([size::S1, size::S1])
+                .on_press(Message::Pen(PenMsg::Size(preset)))
+                .style(move |_, status| {
+                    if active {
+                        style::selected(tokens, status)
+                    } else {
+                        style::segment(tokens, status, false)
+                    }
+                }),
+        );
+    }
+    for (icon, key, msg, name) in [
+        (Icon::Undo, K::WbUndo, PenMsg::Undo, "pen-undo"),
+        (Icon::Redo, K::WbRedo, PenMsg::Redo, "pen-redo"),
+        (Icon::Trash, K::WbClearMine, PenMsg::Clear, "pen-clear"),
+    ] {
+        bar = bar.push(
+            container(tip(
+                button(control_icon(icon, color(tokens.text), 13.0, 0.0))
+                    .padding(size::S1)
+                    .on_press(Message::Pen(msg))
+                    .style(move |_, status| style::outlined(tokens, status)),
+                i18n::t(lang, key),
+                tooltip::Position::Top,
+            ))
+            .id(pen_action_id(name)),
+        );
+    }
+    container(bar)
+        .id(fullscreen_pen_strip_id())
+        .padding([size::S1, size::S2])
+        .style(move |_| style::glass_pill(tokens))
+        .into()
 }
 
 fn pen_tool_icon(tool: PenTool) -> crate::ui::icons::Icon {
@@ -1931,7 +2227,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         if app.wb.open {
             stack = stack.push(whiteboard_sheet(tokens, lang, app));
         }
-        stack = stack.push(pen_layer(tokens, lang, app));
+        stack = stack.push(pen_layer(tokens, lang, app, true));
         if let Some(banner) = &app.notice {
             stack = stack.push(crate::screens::notice_layer(tokens, lang, banner));
         }
@@ -1984,10 +2280,15 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         // a device. The pressed flags are read as plain bools: the style
         // closure must be 'static, so it may not borrow `app`.
         let devices_open = app.devices_open;
+        let devices_ink = if devices_open {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
         cluster = cluster.push(
             container(glyph_button(
                 Icon::Sliders,
-                color(tokens.text),
+                devices_ink,
                 15.0,
                 i18n::t(lang, K::RoomDevicesButton),
                 Some(Message::ToggleDevices),
@@ -1997,10 +2298,15 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             .id(devices_button_id()),
         );
         let settings_open = app.settings_open;
+        let settings_ink = if settings_open {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
         cluster = cluster.push(
             container(glyph_button(
                 Icon::Settings,
-                color(tokens.text),
+                settings_ink,
                 15.0,
                 i18n::t(lang, K::SettingsButton),
                 Some(Message::ToggleSettings),
@@ -2012,7 +2318,11 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     }
     cluster = cluster.push(glyph_button(
         Icon::Eye,
-        color(tokens.text),
+        if show_stats {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        },
         15.0,
         i18n::t(lang, K::StatsToggle),
         Some(Message::ToggleStats),
@@ -2093,18 +2403,20 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             // instead of retrying it.
             // This used to be two stacked lines — a muted badge and a red reason
             // — announcing the same state twice; it is one row, always.
-            let mut line = row![
-                text(format!(
-                    "{} · lost {} · retries {}",
-                    camera.state.label(),
-                    camera.counters.lost,
-                    camera.counters.retries
-                ))
-                .size(11)
-                .color(color(tokens.text_muted))
-            ]
-            .spacing(size::S2)
-            .align_y(Alignment::Center);
+            let state_label = camera_state_key(camera.state)
+                .map(|key| i18n::t(lang, key))
+                .unwrap_or_default();
+            let recovery_line = i18n::fill(
+                i18n::t(lang, K::RoomCamRecovery),
+                &[
+                    ("state", state_label.to_string()),
+                    ("lost", camera.counters.lost.to_string()),
+                    ("retries", camera.counters.retries.to_string()),
+                ],
+            );
+            let mut line = row![text(recovery_line).size(11).color(color(tokens.text_muted))]
+                .spacing(size::S2)
+                .align_y(Alignment::Center);
             // The reason is folded into the same row — never a second stacked
             // line. Only its first line is kept: the row is one fixed-height
             // line, so a pasted multi-line value must not split it.
@@ -2126,11 +2438,12 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
                     .style(move |_, status| style::outlined(tokens, status)),
             );
             head = head.push(line);
-        } else {
-            // Normal operation: the plain state, as before, with no retry for a
-            // camera that is working.
+        } else if let Some(key) = camera_state_key(camera.state) {
+            // Abnormal/transient states (Off/Opening/Lost/Retrying/Paused/
+            // Stopped) name themselves in the current language; a healthy
+            // Running camera draws no status line at all.
             head = head.push(
-                text(camera.state.label())
+                text(i18n::t(lang, key))
                     .size(11)
                     .color(color(tokens.text_muted)),
             );
@@ -2267,7 +2580,11 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     // The notice is the next layer up: a floating card at the top right, so a
     // media failure or a removal never takes a row from the meeting under it,
     // and the pen ink cannot sit over its Close.
-    let mut body_stack = Stack::new().push(body).push(pen_layer(tokens, lang, app));
+    // This is the windowed layout (a fullscreen window with no Stage up lands
+    // here too): the floating dock is the pen's controls, not the HUD strip.
+    let mut body_stack = Stack::new()
+        .push(body)
+        .push(pen_layer(tokens, lang, app, false));
     if let Some(banner) = &app.notice {
         body_stack = body_stack.push(crate::screens::notice_layer(tokens, lang, banner));
     }
@@ -2553,25 +2870,38 @@ fn share_stage<'a>(
             app.pen.armed,
         );
         // The HUD hides itself after STAGE_HUD_IDLE without a pointer move;
-        // the picture underneath never depends on it.
+        // the picture underneath never depends on it. In fullscreen armed with
+        // the pen, the compact pen strip rides inside this same HUD layer (the
+        // floating dock is not drawn there), so every tool/colour/width and
+        // undo/redo/clear works without leaving fullscreen.
         let bar_hidden = fullscreen && app.stage_hud.idle;
         let mut stage_picture = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
             .push(screen);
         if !bar_hidden {
+            let mut hud = column![].spacing(size::S2).align_x(Alignment::Center);
+            if fullscreen && app.pen.armed && !app.wb.open {
+                hud = hud.push(fullscreen_pen_strip(tokens, lang, app));
+            }
+            hud = hud.push(
+                container(bar)
+                    .max_width(960.0)
+                    .padding([size::S1, size::S2])
+                    .style(move |_| style::glass_pill(tokens)),
+            );
+            // Hovering the HUD/strip holds the auto-hide awake; leaving it
+            // restarts the full idle window.
+            let hud = MouseArea::new(hud)
+                .on_enter(Message::Stage(StageMsg::HudHover(true)))
+                .on_exit(Message::Stage(StageMsg::HudHover(false)));
             stage_picture = stage_picture.push(
-                container(
-                    container(bar)
-                        .max_width(960.0)
-                        .padding([size::S1, size::S2])
-                        .style(move |_| style::glass_pill(tokens)),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(if fullscreen { size::S3 } else { size::S2 })
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Bottom),
+                container(hud)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(if fullscreen { size::S3 } else { size::S2 })
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Bottom),
             );
         }
         let mut body = column![]
@@ -2697,9 +3027,14 @@ fn stage_bar<'a>(
             (Fit::Native1to1, Icon::Scale11, K::StageFitNative),
         ] {
             let active = live.fit == fit;
+            let ink = if active {
+                color(tokens.on_indigo)
+            } else {
+                color(tokens.text)
+            };
             bar = bar.push(glyph_button(
                 icon,
-                color(tokens.text),
+                ink,
                 14.0,
                 i18n::t(lang, key),
                 Some(Message::Stage(StageMsg::SetFit(fit))),
@@ -2707,9 +3042,14 @@ fn stage_bar<'a>(
                 move |status| style::segment(tokens, status, active),
             ));
         }
+        let fullscreen_ink = if fullscreen {
+            color(tokens.on_indigo)
+        } else {
+            color(tokens.text)
+        };
         bar = bar.push(glyph_button(
             Icon::Fullscreen,
-            color(tokens.text),
+            fullscreen_ink,
             14.0,
             i18n::t(lang, fullscreen_label(fullscreen)),
             Some(Message::Stage(StageMsg::SetFullscreen(!fullscreen))),
@@ -2719,10 +3059,15 @@ fn stage_bar<'a>(
         // Fullscreen drops the dock, so the HUD carries the Pen toggle: the
         // only visible way to arm the pen while the Stage fills the window.
         if fullscreen {
+            let pen_ink = if pen_armed {
+                color(tokens.on_indigo)
+            } else {
+                color(tokens.text)
+            };
             bar = bar.push(
                 container(glyph_button(
                     Icon::Pen,
-                    color(tokens.text),
+                    pen_ink,
                     14.0,
                     i18n::t(lang, K::WbPen),
                     Some(Message::Pen(PenMsg::Tool(PenTool::Pen))),
@@ -2921,10 +3266,15 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
             body = body.push(gallery_pager(tokens, lang, page, pages));
         }
         if has_live {
+            let fullscreen_ink = if fullscreen {
+                color(tokens.on_indigo)
+            } else {
+                color(tokens.text)
+            };
             body = body.push(
                 container(glyph_button(
                     Icon::Fullscreen,
-                    color(tokens.text),
+                    fullscreen_ink,
                     14.0,
                     i18n::t(lang, fullscreen_label(fullscreen)),
                     Some(Message::Stage(StageMsg::SetFullscreen(!fullscreen))),
@@ -3946,16 +4296,16 @@ fn dock<'a>(
         } else {
             (K::RoomShare, false)
         };
-        let press = (screen.control && !screen.claiming).then_some(Message::ToggleShare);
-        container(dock_toggle(
-            tokens,
-            lang,
-            Icon::Share,
-            label,
-            press,
-            !active,
-        ))
-        .id(dock_control_id("share"))
+        // Kept pressable while idle even when this build cannot back a share:
+        // the app answers such a press with a transient notice instead of
+        // leaving a dead control or a permanent status line on the dock.
+        let press = (!screen.claiming).then_some(Message::ToggleShare);
+        let control = if active {
+            dock_live_toggle(tokens, lang, Icon::Share, label, press)
+        } else {
+            dock_toggle(tokens, lang, Icon::Share, label, press, true)
+        };
+        container(control).id(dock_control_id("share"))
     });
 
     // One line of share feedback, above the controls it explains rather than in
@@ -4035,15 +4385,9 @@ fn dock<'a>(
                 false,
             ))
         }
-        // A meeting with no screen source: the control above is drawn disabled,
-        // and this says why rather than leaving a dead button unexplained.
-        Some(screen) if !screen.control => Some(dock_status_line(
-            tokens,
-            lang,
-            i18n::t(lang, K::RoomShareUnavailable).to_string(),
-            action.clone(),
-            false,
-        )),
+        // A meeting with no screen source no longer carries a permanent status
+        // line on the dock: pressing the share control raises a transient
+        // notice (`app::toggle_share` -> `RoomShareUnavailable`).
         // Floor awareness: another participant holds the presenter slot and this
         // client cannot see their Stage (the presenter is not one of its
         // subscribers), so naming them here is the only place the room's state
@@ -4337,7 +4681,9 @@ fn drawer<'a>(tokens: Tokens, lang: Lang, app: &'a App, tab: PanelTab) -> Elemen
         .spacing(2.0),
     )
     .padding(3.0)
-    .style(move |_| style::glass_pill(tokens));
+    .width(Length::Shrink)
+    .style(move |_| style::glass_pill(tokens))
+    .id(panel_tabs_id());
 
     let head = row![
         tabs,
@@ -4380,8 +4726,11 @@ fn drawer<'a>(tokens: Tokens, lang: Lang, app: &'a App, tab: PanelTab) -> Elemen
 }
 
 /// One drawer tab: a segment button, pressed when it is the face showing,
-/// with the prototype's 2 px red accent under the active one. The container
-/// carries the `widget::Id` so a test can press a tab by its own box.
+/// with the prototype's 2 px indigo accent under the active one. The container
+/// carries the `widget::Id` so a test can press a tab by its own box. Both the
+/// tab and the segmented pill shrink to their content: the count badge and the
+/// full Vietnamese label must stay inside the tab, never be clipped by a
+/// stretched/pill-constrained width.
 fn drawer_tab<'a>(
     tokens: Tokens,
     lang: Lang,
@@ -4392,14 +4741,25 @@ fn drawer_tab<'a>(
     count: Option<usize>,
 ) -> Element<'a, Message> {
     let pressed = active == tab;
-    let mut face = row![text(i18n::t(lang, key)).size(12)]
-        .spacing(size::S1)
-        .align_y(Alignment::Center);
+    let mut face = row![
+        text(i18n::t(lang, key))
+            .size(12)
+            // One line in the 344 px drawer: a tab label never wraps onto a
+            // second line (which made the segmented pill change height per tab).
+            .wrapping(iced::widget::text::Wrapping::None)
+    ]
+    .spacing(size::S1)
+    .align_y(Alignment::Center);
     if let Some(count) = count {
         face = face.push(
-            container(text(count.to_string()).size(9).color(iced::Color::WHITE))
-                .padding([0.0, 3.0])
-                .style(move |_| style::count_badge(tokens)),
+            container(
+                text(count.to_string())
+                    .size(9)
+                    .color(color(tokens.on_indigo)),
+            )
+            .padding([0.0, 3.0])
+            .style(move |_| style::count_badge(tokens))
+            .id(panel_tab_badge_id(name)),
         );
     }
     let accent = container(
@@ -4424,6 +4784,7 @@ fn drawer_tab<'a>(
         ]
         .spacing(2.0),
     )
+    .width(Length::Shrink)
     .id(panel_tab_id(name))
     .into()
 }
@@ -4573,7 +4934,8 @@ fn remove_confirm<'a>(
                 button(text(i18n::t(lang, K::RoomRemoveConfirm)).size(10))
                     .padding([size::S1, size::S2])
                     .on_press(Message::Moderate(net::ModAction::Remove(id.clone())))
-                    .style(move |_, status| style::segment(tokens, status, true)),
+                    // Removing someone is a danger confirmation: bright red.
+                    .style(move |_, status| style::filled(tokens, status)),
             )
             .id(remove_confirm_id(&id)),
             container(
@@ -5356,6 +5718,21 @@ pub(crate) fn whiteboard_page_id(page: u8) -> iced::widget::Id {
     iced::widget::Id::from(format!("whiteboard-page-{page}"))
 }
 
+/// The `widget::Id` of one whiteboard toolbar tool button.
+pub(crate) fn whiteboard_tool_id(tool: PenTool) -> iced::widget::Id {
+    whiteboard_id(&format!("tool-{}", tool.name()))
+}
+
+/// The `widget::Id` of one whiteboard toolbar colour swatch (pen palette order).
+pub(crate) fn whiteboard_color_id(index: usize) -> iced::widget::Id {
+    whiteboard_id(&format!("color-{index}"))
+}
+
+/// The `widget::Id` of one whiteboard toolbar width preset (`S`, `M`, `L`).
+pub(crate) fn whiteboard_size_id(label: &str) -> iced::widget::Id {
+    whiteboard_id(&format!("size-{}", label.to_ascii_lowercase()))
+}
+
 pub(crate) fn dock_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-dock")
 }
@@ -5390,10 +5767,23 @@ pub(crate) fn panel_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-panel")
 }
 
+/// The `widget::Id` of the segmented pill that holds both drawer tabs, so a
+/// test can prove it hugs its two content-sized tabs instead of being stretched
+/// by the header's fill spacer.
+pub(crate) fn panel_tabs_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-panel-tabs")
+}
+
 /// The `widget::Id` of one drawer tab (`people`, `chat`), so a test can press a
 /// tab by its own rectangle.
 pub(crate) fn panel_tab_id(name: &str) -> iced::widget::Id {
     iced::widget::Id::from(format!("meeting-panel-tab-{name}"))
+}
+
+/// The `widget::Id` of a drawer tab's count badge, so a test can prove the
+/// badge has a non-collapsed box and the tab's width matches its content.
+pub(crate) fn panel_tab_badge_id(name: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-panel-tab-badge-{name}"))
 }
 
 /// The `widget::Id` of the header's lock/unlock control, so a test can prove a
@@ -5755,11 +6145,11 @@ fn breakout_small_button<'a>(
 ) -> Element<'a, Message> {
     let mut control = button(text(label).size(11))
         .padding([size::S1, size::S2])
-        // A chosen chip is the lacquer (the prototype's `.chip-opt.on`); the
+        // A chosen chip is the semantic indigo selected face (never red); the
         // rest are the chrome face.
         .style(move |_, status| {
             if active {
-                style::filled(tokens, status)
+                style::selected(tokens, status)
             } else {
                 style::outlined(tokens, status)
             }
@@ -6076,11 +6466,12 @@ fn breakout_active_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element
                 Some(Message::Breakout(BreakoutMsg::Extend)),
                 false,
             ),
-            breakout_small_button(
+            // Closing every room is the row's destructive primary action: the
+            // bright-red CTA, never an indistinct neutral chip.
+            breakout_cta(
                 tokens,
                 i18n::t(lang, K::BreakoutCloseAll).to_string(),
-                Some(Message::Breakout(BreakoutMsg::CloseAll)),
-                false,
+                Message::Breakout(BreakoutMsg::CloseAll),
             ),
         ]
         .spacing(size::S1),
@@ -6138,8 +6529,27 @@ fn breakout_help_alerts<'a>(
     Some(list.into())
 }
 
-/// The host/member breakout manager, a modal card over the meeting.
-fn breakout_manager<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+/// The host/member breakout manager, a modal card over the meeting. Responsive
+/// so the 560 px panel clamps to `avail.width - 32` inside narrow windows and
+/// stays centred.
+pub(crate) fn breakout_manager<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    app: &'a App,
+) -> Element<'a, Message> {
+    iced::widget::Responsive::new(move |avail| {
+        let width = 560.0_f32.min((avail.width - 32.0).max(0.0));
+        breakout_manager_panel(tokens, lang, app, width)
+    })
+    .into()
+}
+
+fn breakout_manager_panel<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    app: &'a App,
+    width: f32,
+) -> Element<'a, Message> {
     let ui = &app.breakout;
     let header = row![
         text(i18n::t(lang, K::BreakoutTitle)).size(16),
@@ -6190,7 +6600,7 @@ fn breakout_manager<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a,
     }
 
     let panel = container(panel)
-        .width(Length::Fixed(560.0))
+        .width(Length::Fixed(width))
         .padding(size::S4)
         .style(move |_| style::metal_card(tokens))
         .id(breakout_panel_id());
@@ -6223,7 +6633,7 @@ fn breakout_transition_overlay<'a>(
     };
     let phase = (crate::app::reaction_now_ms() % 2200) as f32 / 2200.0;
     let loader = canvas::Canvas::new(SlowLoader {
-        ink: color(tokens.red_hi),
+        ink: color(tokens.indigo),
         track: color(tokens.surface_3),
         phase,
     })
@@ -7229,15 +7639,39 @@ mod tests {
             ann_bar_clamp_max(iced::Size::new(400.0, 300.0)),
             iced::Point::new(0.0, 248.0)
         );
-        // The default seat is centred at the very top: the foot of the Stage
-        // is where the dock, the camera strip and the call controls live.
+        // The default seat is centred below the header/status band: the foot
+        // of the Stage is where the dock, the camera strip and the call
+        // controls live, and the top band is the room heading/status pill.
         let seat = ann_bar_default_place(iced::Size::new(1180.0, 820.0));
         assert_eq!(seat.x, (1180.0 - ANN_CARD_MAX_W) / 2.0);
-        assert_eq!(seat.y, size::S3);
-        // Any Stage height keeps the fixed top inset, never a negative one.
+        assert_eq!(seat.y, ANN_DEFAULT_TOP);
+        assert_eq!(ANN_DEFAULT_TOP, ANN_HEADER_H + ANN_HEADER_GAP);
+        assert_eq!(ANN_HEADER_GAP, 10.0);
+        // A Stage too short for the default top clamps to the bottom reserve,
+        // never below zero or above the Stage.
+        assert_eq!(ann_bar_default_place(iced::Size::new(600.0, 40.0)).y, 0.0);
+    }
+
+    #[test]
+    fn ann_bar_place_in_uses_the_default_or_a_clamped_stored_seat() {
+        let avail = iced::Size::new(1180.0, 820.0);
+        let empty = AnnBarPlace::default();
         assert_eq!(
-            ann_bar_default_place(iced::Size::new(600.0, 40.0)).y,
-            size::S3
+            ann_bar_place_in(&empty, avail),
+            ann_bar_default_place(avail)
+        );
+        let stored = AnnBarPlace {
+            pos: Some(iced::Point::new(5000.0, 5000.0)),
+            avail: Some(avail),
+        };
+        assert_eq!(ann_bar_place_in(&stored, avail), ann_bar_clamp_max(avail));
+        let inside = AnnBarPlace {
+            pos: Some(iced::Point::new(120.0, 200.0)),
+            avail: Some(avail),
+        };
+        assert_eq!(
+            ann_bar_place_in(&inside, avail),
+            iced::Point::new(120.0, 200.0)
         );
     }
 
@@ -7257,15 +7691,21 @@ mod tests {
     }
 
     #[test]
-    fn the_default_annotation_seat_clears_the_foot_of_the_stage() {
+    fn the_default_annotation_seat_clears_the_header_status_and_foot_of_the_stage() {
         // Windowed and fullscreen are the same function: the Stage is the
         // space it got, whatever chrome surrounds it, so checking Stage sizes
-        // covers both layouts.
+        // covers both layouts — including the operator's five resolutions.
         let pen_home = iced::Rectangle::new(
             crate::pen::DOCK_HOME,
             iced::Size::new(crate::pen::DOCK_W, crate::pen::DOCK_UNFOLDED_H),
         );
-        for (w, h) in [(1180.0, 820.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+        for (w, h) in [
+            (1096.0, 988.0),
+            (1180.0, 820.0),
+            (1280.0, 800.0),
+            (1440.0, 900.0),
+            (1920.0, 1080.0),
+        ] {
             let avail = iced::Size::new(w, h);
             let rect = iced::Rectangle::new(
                 ann_bar_default_place(avail),
@@ -7275,6 +7715,28 @@ mod tests {
             assert!(rect.x >= 0.0 && rect.y >= 0.0, "{rect:?}");
             assert!(rect.x + rect.width <= avail.width, "{rect:?}");
             assert!(rect.y + rect.height <= avail.height, "{rect:?}");
+            // Zero overlap with the room-heading/header band, with at least a
+            // 10 px gap below its bottom edge.
+            let header =
+                iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(w, ANN_HEADER_H));
+            assert!(
+                !rect.intersects(&header),
+                "{w}x{h}: the default bar overlaps the room heading: {rect:?} vs {header:?}"
+            );
+            assert!(
+                rect.y >= header.y + header.height + ANN_HEADER_GAP - 0.01,
+                "{w}x{h}: gap below the heading is under 10 px: {rect:?} vs {header:?}"
+            );
+            // Zero overlap with the right-hand status/network pill band.
+            let status_w = w.min(ANN_STATUS_PILL_W);
+            let status = iced::Rectangle::new(
+                iced::Point::new(w - status_w, 0.0),
+                iced::Size::new(status_w, ANN_HEADER_H),
+            );
+            assert!(
+                !rect.intersects(&status),
+                "{w}x{h}: the default bar overlaps the status pill: {rect:?} vs {status:?}"
+            );
             // Above the dock's band at the foot...
             assert!(
                 rect.y + rect.height <= avail.height - ANN_TOOLBAR_DOCK_CLEARANCE,
@@ -7288,6 +7750,71 @@ mod tests {
             assert!(!rect.intersects(&strip), "{rect:?} covers {strip:?}");
             // ... and the pen dock's home rect.
             assert!(!rect.intersects(&pen_home), "{rect:?} covers {pen_home:?}");
+        }
+    }
+
+    #[test]
+    fn the_pen_dock_clamps_to_the_stage_minus_an_open_drawer() {
+        let avail = iced::Size::new(1180.0, 820.0);
+        assert_eq!(pen_dock_bounds(avail, false), avail);
+        let drawer_reserve = DRAWER_W + size::S3 * 2.0;
+        let with_drawer = pen_dock_bounds(avail, true);
+        assert_eq!(with_drawer.width, avail.width - drawer_reserve);
+        // At the shipped 980x640 window with the drawer open the dock's right
+        // edge stays left of the drawer's column, and the bottom clamps up.
+        let bounds = pen_dock_bounds(iced::Size::new(980.0, 640.0), true);
+        assert_eq!(bounds.width, 980.0 - drawer_reserve);
+        let place = pen_dock_place(
+            iced::Point::new(9999.0, 9999.0),
+            bounds,
+            crate::pen::DOCK_UNFOLDED_H,
+        );
+        assert!(
+            place.x + crate::pen::DOCK_W <= bounds.width + 0.01,
+            "{place:?} enters the drawer column in {bounds:?}"
+        );
+        assert_eq!(place.y, 640.0 - crate::pen::DOCK_UNFOLDED_H);
+        // Without the drawer the whole Stage width is usable.
+        let full = pen_dock_bounds(iced::Size::new(980.0, 640.0), false);
+        assert_eq!(
+            pen_dock_place(iced::Point::new(9999.0, 0.0), full, 40.0).x,
+            980.0 - crate::pen::DOCK_W
+        );
+        // A negative position clamps to the origin corner.
+        assert_eq!(
+            pen_dock_place(iced::Point::new(-20.0, -20.0), full, 40.0),
+            iced::Point::new(0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn only_a_running_camera_has_no_header_status_line() {
+        assert!(
+            camera_state_key(CameraState::Running).is_none(),
+            "a healthy running camera must draw no status text"
+        );
+        for state in [
+            CameraState::Off,
+            CameraState::Opening,
+            CameraState::Lost,
+            CameraState::Retrying,
+            CameraState::Paused,
+            CameraState::Stopped,
+        ] {
+            let key = camera_state_key(state).expect("an abnormal state has a localized key");
+            for lang in [Lang::En, Lang::Vi] {
+                let localized = i18n::t(lang, key);
+                assert!(!localized.is_empty(), "{state:?} has no {lang:?} text");
+                assert_ne!(
+                    localized, "camera on",
+                    "{state:?} must not show the stray running label"
+                );
+            }
+            assert_ne!(
+                i18n::t(Lang::En, key),
+                state.label(),
+                "{state:?}: the header should use the localized status key, not the raw English label"
+            );
         }
     }
 

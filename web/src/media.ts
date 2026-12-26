@@ -96,7 +96,14 @@ export type ChannelState = {
 let events: MediaEvents | null = null;
 let localStream: MediaStream | null = null;
 let screenStream: MediaStream | null = null;
+/** Bumped by every acquire/release: a late picker result cannot own the slot. */
+let screenAcquireToken = 0;
 let pubpc: RTCPeerConnection | null = null;
+/** Bumped by every teardown: a queued/in-flight publisher build refuses to
+ *  commit (and its /offer fetch is aborted) once the room it was for is gone. */
+let pubGeneration = 0;
+/** Abort handle for the publisher's in-flight /offer exchange. */
+let pubAbort: AbortController | null = null;
 let screenSender: RTCRtpSender | null = null;
 /** The live share's tier, moved by `startScreenTierLoop`; reset on release. */
 let screenTierController = new ScreenTierController();
@@ -249,6 +256,9 @@ export function releaseStream(): void {
  * server-forced stop. The tier is reset here as well, so the next share starts
  * clean at 1080p30 regardless of how the previous one ended. */
 export function releaseScreen(): void {
+  // Any display picker still open belongs to the share being released: its
+  // late resolution must stop its own capture instead of reviving this slot.
+  screenAcquireToken += 1;
   stopScreenTierLoop();
   screenTierController = new ScreenTierController();
   screenDegradationMotion = false;
@@ -266,6 +276,7 @@ export function releaseScreen(): void {
  * "no screen to pick" failure is reported like any other capture failure.
  */
 export async function acquireScreen(): Promise<MediaStream | null> {
+  const token = ++screenAcquireToken;
   try {
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: {
@@ -273,7 +284,7 @@ export async function acquireScreen(): Promise<MediaStream | null> {
         height: { ideal: 1080, max: 1080 },
         // A 1080p share captures at 30 fps: half the encoder/decoder load of the
         // old 60 fps target, and a 2:1 cadence at the source on a 60 Hz panel.
-        // That is a capture-rate fact, not a claim about the present path — the
+        // That is a capture-rate fact, not a claim about the present path - the
         // desktop probe's `frame_gaps` measures what actually reaches the screen.
         // The adaptive ladder below steps resolution (and, only at the floor,
         // 15 fps) on a weak path, never the capture rate itself.
@@ -281,6 +292,12 @@ export async function acquireScreen(): Promise<MediaStream | null> {
       },
       audio: false,
     });
+    // A leave/transition/new request superseded this picker while it was open:
+    // stop its capture and never overwrite a newer `screenStream`.
+    if (token !== screenAcquireToken) {
+      for (const track of stream.getTracks()) track.stop();
+      return null;
+    }
     screenStream = stream;
     const track = stream.getVideoTracks()[0];
     if (track) {
@@ -298,6 +315,8 @@ export async function acquireScreen(): Promise<MediaStream | null> {
     }
     return stream;
   } catch (error) {
+    // A stale picker's rejection is irrelevant to the current room.
+    if (token !== screenAcquireToken) return null;
     captureError = `${(error as Error).name}: ${(error as Error).message}`;
     screenStream = null;
     return null;
@@ -521,14 +540,19 @@ export function receivedReactions(): Array<{
 }> {
   return [...reactionsReceived];
 }
-/** Create the simulcast publisher. */
+/** Create the simulcast publisher.
+ *
+ *  Returns `true` only when this build actually committed its publisher: a
+ *  teardown/transition that bumped `pubGeneration` (or aborted the in-flight
+ *  exchange) leaves `false` so a caller never treats an aborted share as live.
+ */
 export async function publish(room: string): Promise<boolean> {
   // No local stream is still a publisher: the data channels (reactions) want
   // a session even when capture was denied, and a trackless media section is
   // the ordinary camera-off/muted shape. `buildPublisher` skips the media
   // m-lines entirely when there is nothing at all to send.
-  await queueRebuild(() => buildPublisher(room, null));
-  return true;
+  const generation = pubGeneration;
+  return queueRebuild(() => buildPublisher(room, null, generation));
 }
 
 /**
@@ -548,13 +572,15 @@ export async function publishScreen(room: string): Promise<boolean> {
   // of this one (a stop's camera-only rebuild) can be overtaken by the screen
   // ending, and reading early would hand `buildPublisher` a track that is
   // already stopped — the "share with nothing behind it" case this closes.
+  const generation = pubGeneration;
   return queueRebuild(async () => {
     const track = screenStream?.getVideoTracks()[0];
     // No `localStream` term: a seat whose camera/mic capture was denied still
     // shares its display, and the display is a separate permission.
     if (!track || track.readyState !== "live") return false;
-    await buildPublisher(room, track);
-    return true;
+    // `false` when a teardown/transition invalidated this build or aborted its
+    // exchange: the caller must not announce a share that never went out.
+    return buildPublisher(room, track, generation);
   });
 }
 
@@ -563,21 +589,39 @@ export async function stopScreenPublish(room: string): Promise<void> {
   // The "is there a publisher?" test runs inside the queue: a rebuild queued
   // ahead of this one owns `pubpc`, so reading it now would test a connection
   // that is about to be replaced.
+  const generation = pubGeneration;
   await queueRebuild(async () => {
     // Only "is there a publisher?" matters here; with no camera the rebuild
     // closes the screen publisher and leaves none, which is the point.
     if (!pubpc) return;
-    await buildPublisher(room, null);
+    await buildPublisher(room, null, generation);
   });
 }
 
-async function buildPublisher(room: string, screen: MediaStreamTrack | null): Promise<void> {
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (typeof error === "object" &&
+      error !== null &&
+      (error as { name?: unknown }).name === "AbortError")
+  );
+}
+
+async function buildPublisher(
+  room: string,
+  screen: MediaStreamTrack | null,
+  generation = pubGeneration,
+): Promise<boolean> {
+  // Queued before a teardown/transition: the room is gone, do not negotiate.
+  if (generation !== pubGeneration) return false;
   roomId = room;
   // The tier poll belongs to one publisher: stop it before this rebuild owns
   // `pubpc`/`screenSender`, and restart it below only if a screen is part of the
   // rebuild. A camera-only rebuild therefore leaves no poll pointing at a sender
   // that no longer exists.
   stopScreenTierLoop();
+  pubAbort?.abort();
+  pubAbort = null;
   pubpc?.close();
   pubpc = null;
   screenSender = null;
@@ -637,12 +681,50 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
     if (atrack) await audio.sender.replaceTrack(atrack);
   }
   // Only a screen share needs the tags; the camera-only shape omits the field.
-  await exchange(pc, "pub", screen ? { videoKinds: ["camera", "screen"] } : {});
+  const abort = new AbortController();
+  pubAbort = abort;
+  if (generation !== pubGeneration) {
+    pubAbort = null;
+    pc.close();
+    if (pubpc === pc) pubpc = null;
+    return false;
+  }
+  try {
+    await exchange(pc, "pub", screen ? { videoKinds: ["camera", "screen"] } : {}, abort.signal);
+  } catch (error) {
+    // A teardown/transition aborted this exchange (or bumped the generation):
+    // drop the half-built pc quietly - it must never surface as a 403 toast.
+    if (generation !== pubGeneration || isAbortError(error)) {
+      if (pubAbort === abort) pubAbort = null;
+      pc.close();
+      if (pubpc === pc) pubpc = null;
+      screenSender = null;
+      return false;
+    }
+    if (pubAbort === abort) pubAbort = null;
+    throw error;
+  }
+  if (pubAbort === abort) pubAbort = null;
+  if (generation !== pubGeneration) {
+    // The room went away while the answer was in flight: close without
+    // touching the next room's state.
+    pc.close();
+    if (pubpc === pc) pubpc = null;
+    screenSender = null;
+    return false;
+  }
   if (screenTx) {
     await tuneScreenSender(screenTx.sender, screenTierController.tier);
+    if (generation !== pubGeneration) {
+      // A teardown landed while tuning: never start a poll or claim the sender
+      // of a publisher this build no longer owns.
+      screenSender = null;
+      return false;
+    }
     startScreenTierLoop(screenTx.sender);
   }
   screenSender = screenTx ? screenTx.sender : null;
+  return true;
 }
 
 /**
@@ -960,6 +1042,13 @@ async function buildSubscriber(
       videoKinds,
     });
   } catch (error) {
+    // A teardown/transition bumped the generation while this offer was in
+    // flight (its old room credential may already be gone): drop only the new
+    // pc without surfacing a stale 401 into the new room.
+    if (generation !== subGeneration) {
+      pc.close();
+      return;
+    }
     // The offer was refused or the exchange was closed: abandon only the new
     // pc. `subKey`/`subpc` still name the working subscription, so the next
     // roster change rebuilds instead of the guard suppressing it.
@@ -990,11 +1079,13 @@ async function exchange(
   pc: RTCPeerConnection,
   kind: "pub" | "sub",
   opts: { wanted?: string[]; videoKinds?: VideoKind[] } = {},
+  signal?: AbortSignal,
 ): Promise<void> {
   const local = await pc.createOffer();
   await pc.setLocalDescription(local);
   await gatherIce(pc);
-  const answer = await offer(roomId ?? "", kind, pc.localDescription?.sdp ?? "", opts);
+  if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+  const answer = await offer(roomId ?? "", kind, pc.localDescription?.sdp ?? "", opts, signal);
   await pc.setRemoteDescription(answer);
 }
 
@@ -1126,6 +1217,9 @@ export function stopSpeakingLoop(): void {
 /** Close everything and release the camera/microphone and any display capture. */
 export function teardown(): void {
   stopSpeakingLoop();
+  pubGeneration += 1;
+  pubAbort?.abort();
+  pubAbort = null;
   pubpc?.close();
   pubpc = null;
   screenSender = null;
@@ -1154,6 +1248,9 @@ export function teardown(): void {
  */
 export function teardownForTransition(): void {
   stopSpeakingLoop();
+  pubGeneration += 1;
+  pubAbort?.abort();
+  pubAbort = null;
   pubpc?.close();
   pubpc = null;
   screenSender = null;

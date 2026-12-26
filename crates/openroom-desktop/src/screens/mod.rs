@@ -928,11 +928,12 @@ fn chrome<'a>(tokens: Tokens, app: &App) -> Element<'a, Message> {
     let bar = container(bar)
         .width(Length::Fill)
         .style(move |_| style::bar(tokens));
-    // The redesign's red hairline under the chrome, fading out at both ends
-    // (the prototype's gradient rule at 60% opacity). A canvas because a
-    // container can paint one flat colour only.
+    // The redesign's hairline under the chrome, fading out at both ends (the
+    // prototype's gradient rule at 60% opacity), now in the selection indigo
+    // rather than red. A canvas because a container can paint one flat colour
+    // only.
     let hairline = iced::widget::canvas::Canvas::new(TopHairline {
-        ink: color(tokens.red),
+        ink: color(tokens.indigo),
     })
     .width(Length::Fill)
     .height(Length::Fixed(size::BORDER_HAIRLINE));

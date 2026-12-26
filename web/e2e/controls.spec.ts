@@ -1,12 +1,11 @@
 ﻿// Gate 4 — every enabled control in the room's basic set, driven through the
 // real UI. The room also enables the moderation controls; those live in
-// moderation.spec.ts. Anything the product does not implement ships inert and
-// labelled "not wired yet": those rows are in the overflow (`#more-list`), and
-// the dock carries only controls that act.
+// moderation.spec.ts. The dock carries only controls that act, and the overflow
+// (`#more-list`) holds only the enabled Settings row — no inert shells.
 //
 // One meeting, controls in meeting order: clock, mic, camera, layout, people panel,
-// copy link, settings, the dock's own naming and focus, the overflow's unwired
-// rows, leave. Screen share is an enabled control too, but it needs a captured
+// copy link, settings, the dock's own naming and focus, the overflow's single wired
+// row, leave. Screen share is an enabled control too, but it needs a captured
 // display and a subscriber to prove it, so it lives in screen.spec.ts. Each
 // verdict is a DOM state the server's fan-out confirms (roster flags, pressed
 // states), not "no error".
@@ -222,33 +221,41 @@ test.describe.serial("enabled room controls", () => {
     const ring = await alice.evaluate(() => {
       const el = document.activeElement as HTMLElement | null;
       const cs = el ? getComputedStyle(el) : null;
-      return { id: el?.id ?? "", style: cs?.outlineStyle ?? "", width: cs?.outlineWidth ?? "" };
+      const probe = document.createElement("div");
+      probe.style.color = "var(--focus)";
+      document.body.append(probe);
+      const focus = getComputedStyle(probe).color;
+      probe.remove();
+      return {
+        id: el?.id ?? "",
+        style: cs?.outlineStyle ?? "",
+        width: cs?.outlineWidth ?? "",
+        color: cs?.outlineColor ?? "",
+        focus,
+      };
     });
     expect(ring.id).toBe("b-share");
     expect(ring.style).not.toBe("none");
     expect(Number.parseFloat(ring.width)).toBeGreaterThanOrEqual(2);
+    // The dock face is light chrome in the redesigned light theme: the ring
+    // must use the theme's focus ink, never a white outline on near-white.
+    expect(ring.color, "focus ring uses --focus, not white on light chrome").toBe(ring.focus);
   });
 
-  test("the overflow lists what is not wired, and the wired controls are enabled", async () => {
+  test("the overflow holds only the enabled Settings row, no dead shells", async () => {
     const alice = fixture.pair.alice;
     await alice.click("#b-more");
     await expect(alice.locator("#dlg-more")).toBeVisible();
 
     const rows = alice.locator("#more-list .more-item");
-    const count = await rows.count();
-    expect(count, "the three controls the room does not implement").toBe(3);
-    for (let i = 0; i < count; i += 1) {
-      const row = rows.nth(i);
-      // Inert in the DOM, not merely greyed: a disabled button cannot take focus
-      // or fire, so "not wired" cannot be clicked into something that looks
-      // live.
-      expect(await row.isDisabled(), `row ${i} is disabled`).toBe(true);
-      await expect(row.locator(".badge.notwired")).toHaveText("not wired yet");
-      expect(((await row.getAttribute("title")) ?? "").trim()).not.toBe("");
-    }
+    expect(await rows.count(), "only the real Settings row remains").toBe(1);
+    await expect(alice.locator("#more-list .more-item:disabled")).toHaveCount(0);
+    await expect(alice.locator("#more-list .badge.notwired")).toHaveCount(0);
+    await expect(rows.first()).toBeEnabled();
+    await expect(rows.first()).toContainText("Settings");
 
-    // Chat, Raise hand and now Reactions graduated out of this list: each has
-    // a real dock control, so none is a "not wired" shell any more.
+    // Chat, Raise hand and Reactions graduated out of this list: each has a
+    // real dock control, so none is a "not wired" shell any more.
     for (const label of ["Chat", "Raise hand", "Reactions"]) {
       await expect(
         alice.locator("#more-list .more-item", { hasText: label }),

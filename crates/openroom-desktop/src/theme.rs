@@ -48,12 +48,35 @@ pub struct Tokens {
     pub red: [u8; 3],
     pub red_hi: [u8; 3],
     pub red_lo: [u8; 3],
-    /// The bright signal red for everything that is not Leave: active
-    /// toggles, primary CTAs, selected chips. The deep lacquer above is kept
-    /// for the one irreversible control (Leave Room).
+    /// The bright signal red for everything that is not Leave: off device
+    /// glyphs and live signals. The deep lacquer above is kept for the one
+    /// irreversible control (Leave Room); primary CTAs spend the
+    /// contrast-safe [`Tokens::cta`] family instead of this louder red.
     pub red_bright: [u8; 3],
+    /// Hover/pressed fill of a live signal control (web `--red-bright-hover`).
     pub red_bright_hover: [u8; 3],
+    /// Active/pressed fill of a live signal control (web `--red-bright-active`).
     pub red_bright_active: [u8; 3],
+    /// The contrast-safe primary CTA face, from the web client's `--cta`,
+    /// `--cta-hover` and `--cta-active` tokens: white ink clears 4.5:1 on
+    /// every stop in both modes, where `red_bright` (#ff1e2d) is only 3.83:1.
+    pub cta: [u8; 3],
+    pub cta_hover: [u8; 3],
+    pub cta_active: [u8; 3],
+    pub cta_ink: [u8; 3],
+    /// The semantic selected/active hue: indigo. Active dock toggles, chosen
+    /// segments, focus rings and count badges spend this, never red; red is
+    /// reserved for primary CTAs, danger and the live signal.
+    pub indigo: [u8; 3],
+    /// Hover/pressed fill of an indigo-selected control.
+    pub indigo_hi: [u8; 3],
+    /// Contrast-safe ink on a filled indigo face: white by day (5.96:1 on
+    /// #4655D5), near-black at night (5.21:1 on #6372F1, where white is 4.03).
+    pub on_indigo: [u8; 3],
+    /// The focused text field's selection tint: a soft indigo wash that the
+    /// field's `text` ink clears 4.5:1 against in both modes. A solid `indigo`
+    /// selection left selected glyphs at 3.52:1 (light) and 4.03:1 (dark).
+    pub selection: [u8; 3],
     /// The metal's translucent edge highlight and ambient glow, RGBA because
     /// they are meant to sit over whatever surface is beneath them.
     pub rim: [u8; 4],
@@ -92,6 +115,14 @@ pub const LIGHT: Tokens = Tokens {
     red_bright: [0xff, 0x1e, 0x2d],
     red_bright_hover: [0xff, 0x33, 0x42],
     red_bright_active: [0xe6, 0x10, 0x20],
+    cta: [0xd0, 0x27, 0x37],
+    cta_hover: [0xb8, 0x20, 0x2e],
+    cta_active: [0x9e, 0x19, 0x26],
+    cta_ink: [0xff, 0xff, 0xff],
+    indigo: [0x46, 0x55, 0xd5],
+    indigo_hi: [0x3a, 0x48, 0xc4],
+    on_indigo: [0xff, 0xff, 0xff],
+    selection: [0xb9, 0xc3, 0xff],
     rim: [0xff, 0xff, 0xff, 0xf2],
     glow: [0xff, 0xff, 0xff, 0xff],
 };
@@ -126,6 +157,14 @@ pub const DARK: Tokens = Tokens {
     red_bright: [0xff, 0x1e, 0x2d],
     red_bright_hover: [0xff, 0x33, 0x42],
     red_bright_active: [0xe6, 0x10, 0x20],
+    cta: [0xc4, 0x17, 0x2a],
+    cta_hover: [0xd9, 0x1d, 0x33],
+    cta_active: [0xa8, 0x12, 0x24],
+    cta_ink: [0xff, 0xff, 0xff],
+    indigo: [0x63, 0x72, 0xf1],
+    indigo_hi: [0x78, 0x86, 0xf5],
+    on_indigo: [0x00, 0x00, 0x00],
+    selection: [0x2c, 0x34, 0x80],
     rim: [0xff, 0xff, 0xff, 0x33],
     glow: [0xff, 0xff, 0xff, 0x12],
 };
@@ -273,6 +312,92 @@ mod tests {
         assert_eq!(p.primary, color(LIGHT.accent));
         // Ink on ink: the light mode's filled button is black with white text.
         assert_eq!(p.primary, Color::BLACK);
+    }
+
+    #[test]
+    fn the_indigo_selection_pairs_clear_the_contrast_floors() {
+        // Active/selected surfaces are indigo with a per-mode ink: white on
+        // the light #4655D5, near-black on the dark #6372F1 (white on the
+        // dark fill is only 4.03:1). Text/icon ink and filled faces hold 4.5:1.
+        for t in [LIGHT, DARK] {
+            for fill in [t.indigo, t.indigo_hi] {
+                let lf = relative_luminance(fill);
+                let li = relative_luminance(t.on_indigo);
+                let (hi, lo) = if lf > li { (lf, li) } else { (li, lf) };
+                let ratio = (hi + 0.05) / (lo + 0.05);
+                assert!(
+                    ratio >= 4.5,
+                    "{t:?}: on_indigo on {fill:?} is only {ratio:.2}:1"
+                );
+            }
+            // Indigo used as ink (selected seg, underline, focus ring, badge
+            // numerals in the light mode) on the two quiet surfaces.
+            let ink = relative_luminance(t.indigo);
+            for surface in [t.surface, t.surface_2] {
+                let ls = relative_luminance(surface);
+                let (hi, lo) = if ls > ink { (ls, ink) } else { (ink, ls) };
+                let ratio = (hi + 0.05) / (lo + 0.05);
+                assert!(
+                    ratio >= 4.5,
+                    "{t:?}: indigo ink on {surface:?} is only {ratio:.2}:1"
+                );
+            }
+        }
+        // The two modes really are different indigos, per the table.
+        assert_eq!(LIGHT.indigo, [0x46, 0x55, 0xd5]);
+        assert_eq!(DARK.indigo, [0x63, 0x72, 0xf1]);
+        assert_ne!(LIGHT.on_indigo, DARK.on_indigo);
+    }
+
+    #[test]
+    fn the_cta_face_clears_aa_with_white_ink_in_both_modes() {
+        // The primary CTA used to paint white ink on #ff1e2d (3.83:1), under
+        // AA for small text. The web client moved to the --cta family; these
+        // tokens mirror it and every stop must stay at or above 4.5:1.
+        for t in [LIGHT, DARK] {
+            assert_eq!(t.cta_ink, [0xff, 0xff, 0xff]);
+            let ink = relative_luminance(t.cta_ink);
+            for (name, face) in [
+                ("cta", t.cta),
+                ("cta_hover", t.cta_hover),
+                ("cta_active", t.cta_active),
+            ] {
+                let lf = relative_luminance(face);
+                let (hi, lo) = if lf > ink { (lf, ink) } else { (ink, lf) };
+                let ratio = (hi + 0.05) / (lo + 0.05);
+                assert!(
+                    ratio >= 4.5,
+                    "{t:?}: {name} ({face:?}) with white ink is only {ratio:.2}:1"
+                );
+            }
+            // The brighter signal red keeps its role elsewhere and is not the
+            // CTA face.
+            assert_ne!(t.cta, t.red_bright);
+            assert_eq!(t.red_bright, [0xff, 0x1e, 0x2d]);
+        }
+        assert_eq!(LIGHT.cta, [0xd0, 0x27, 0x37]);
+        assert_eq!(DARK.cta, [0xc4, 0x17, 0x2a]);
+    }
+
+    #[test]
+    fn the_selection_tint_keeps_the_field_text_readable() {
+        // A solid indigo selection left the field's value ink below AA
+        // (3.52:1 light, 4.03:1 dark); the soft indigo wash clears it in both
+        // modes and still reads as a selection against the field surface.
+        for t in [LIGHT, DARK] {
+            let li = relative_luminance(t.text);
+            let ls = relative_luminance(t.selection);
+            let (hi, lo) = if li > ls { (li, ls) } else { (ls, li) };
+            let ratio = (hi + 0.05) / (lo + 0.05);
+            assert!(
+                ratio >= 4.5,
+                "{t:?}: field text on the selection tint is only {ratio:.2}:1"
+            );
+            assert_ne!(t.selection, t.surface);
+            assert_ne!(t.selection, t.indigo);
+            // Still an indigo-family wash rather than a grey.
+            assert!(t.selection[2] > t.selection[0]);
+        }
     }
 
     fn relative_luminance(rgb: [u8; 3]) -> f64 {

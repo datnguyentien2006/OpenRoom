@@ -77,7 +77,12 @@ export type Issued = {
   transition?: TransitionGrant | null;
 };
 
-export async function api<T>(path: string, body?: unknown, token?: string): Promise<T> {
+export async function api<T>(
+  path: string,
+  body?: unknown,
+  token?: string,
+  signal?: AbortSignal,
+): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["content-type"] = "application/json";
   // The participant credential, when the call acts as a participant. It is not
@@ -88,6 +93,7 @@ export async function api<T>(path: string, body?: unknown, token?: string): Prom
     headers: Object.keys(headers).length ? headers : undefined,
     credentials: "same-origin",
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -168,6 +174,7 @@ export async function offer(
   kind: "pub" | "sub",
   sdp: string,
   opts: { wanted?: string[]; videoKinds?: VideoKind[] } = {},
+  signal?: AbortSignal,
 ): Promise<RTCSessionDescriptionInit> {
   const held = credentialFor(room);
   const body: Record<string, unknown> = { kind, sdp: { type: "offer", sdp } };
@@ -175,7 +182,12 @@ export async function offer(
   // offer stays byte-identical to the one older servers accept.
   if (opts.wanted && opts.wanted.length) body.wanted = opts.wanted;
   if (opts.videoKinds && opts.videoKinds.length) body.video_kinds = opts.videoKinds;
-  return api<RTCSessionDescriptionInit>(`/api/rooms/${encodeURIComponent(room)}/offer`, body, held?.token);
+  return api<RTCSessionDescriptionInit>(
+    `/api/rooms/${encodeURIComponent(room)}/offer`,
+    body,
+    held?.token,
+    signal,
+  );
 }
 
 /** One room's screen-share state, as `GET /api/rooms/{id}/state` reports it. */

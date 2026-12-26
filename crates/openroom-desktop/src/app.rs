@@ -143,11 +143,14 @@ const NOTICE_TTL: Duration = Duration::from_secs(6);
 const STAGE_HUD_IDLE: Duration = Duration::from_millis(2500);
 
 /// The fullscreen Stage HUD's auto-hide state: the bar fades out after
-/// STAGE_HUD_IDLE without a pointer move, and any move brings it back.
+/// STAGE_HUD_IDLE without a pointer move, and any move brings it back. While
+/// the pointer rests on the HUD/strip or the user is actively drawing/editing/
+/// dragging it stays up.
 #[derive(Default)]
 pub struct StageHud {
     last_poke: Option<std::time::Instant>,
     pub idle: bool,
+    hovered: bool,
 }
 
 impl StageHud {
@@ -159,8 +162,29 @@ impl StageHud {
     pub fn poke(&mut self) {
         self.poke_at(std::time::Instant::now());
     }
-    /// One clock tick: hide the bar once the idle window has elapsed.
-    pub fn tick_at(&mut self, now: std::time::Instant) {
+    /// The pointer entered (`true`) or left (`false`) the HUD/strip. Entering
+    /// keeps it awake; leaving restarts the full idle window from now.
+    pub fn set_hover(&mut self, hovered: bool) {
+        self.hovered = hovered;
+        self.poke_at(std::time::Instant::now());
+    }
+    /// Forget the HUD the fullscreen Stage owned. Removing the layer (leaving
+    /// fullscreen, the Stage ending, a room teardown) never delivers the
+    /// MouseArea's exit, so a leftover `hovered` would keep the next
+    /// fullscreen HUD awake forever.
+    pub fn reset(&mut self) {
+        self.idle = false;
+        self.hovered = false;
+        self.last_poke = None;
+    }
+    /// One clock tick: hide the bar once the idle window has elapsed unless
+    /// `held` (active drawing/text editing/dragging) or the HUD is hovered.
+    /// A held tick refreshes the clock so the full window starts at release.
+    pub fn tick_at(&mut self, now: std::time::Instant, held: bool) {
+        if held || self.hovered {
+            self.poke_at(now);
+            return;
+        }
         if !self.idle
             && self
                 .last_poke
@@ -169,9 +193,21 @@ impl StageHud {
             self.idle = true;
         }
     }
-    pub fn tick(&mut self) {
-        self.tick_at(std::time::Instant::now());
+    pub fn tick(&mut self, held: bool) {
+        self.tick_at(std::time::Instant::now(), held);
     }
+}
+
+/// Whether a fullscreen HUD tick must hold the HUD awake: a stroke in
+/// progress, an inline text editor open, or a dock/bar drag in flight.
+fn stage_hud_held(app: &App) -> bool {
+    app.pen.stroke.is_some()
+        || app.pen.pointer_down
+        || app.pen.text_edit.is_some()
+        || app.pen.drag.is_some()
+        || app.ann_drag.is_some()
+        || app.ann.text_edit.is_some()
+        || app.wb.text_edit.is_some()
 }
 
 /// A refusal or failure, ready to show. The heading is already localised — a
@@ -522,6 +558,11 @@ pub struct App {
     /// the app (not the grip canvas) so the drag survives the pointer leaving
     /// the grip band, and cleared on release, cancel or focus loss.
     pub ann_drag: Option<crate::pen::DragState>,
+    /// The annotation bar's own placement for the session: the last dragged
+    /// top-left and the Stage size it was laid out in. On the app rather than
+    /// a static so leaving/resetting a room returns the bar to its default
+    /// seat, and the view never mutates a global.
+    pub(crate) ann_bar_place: crate::screens::meeting::AnnBarPlace,
     /// The file-transfer state: the offer catalog the Chat drawer renders,
     /// the worker thread that hashes, serves and writes file bytes, and the
     /// credit state machines of every running upload and download (see
@@ -660,6 +701,7 @@ impl App {
             ann: AnnState::default(),
             pen: PenState::default(),
             ann_drag: None,
+            ann_bar_place: Default::default(),
             files: FilesState::start(),
             breakout: crate::breakout_ui::BreakoutUi::default(),
         };
@@ -1293,9 +1335,10 @@ pub(crate) fn teardown_meeting_state(app: &mut App, close_grid: bool) {
 /// meeting's Stage reads a windowed state while the OS window is still
 /// fullscreen, and its button lies. A no-op when the window is already windowed.
 fn restore_windowed(app: &mut App) -> Task<Message> {
-    // The HUD's idle state belongs to the fullscreen mode: leaving it must not
-    // leave the next fullscreen entry with a hidden bar.
-    app.stage_hud.idle = false;
+    // The HUD's idle and hover state belong to the fullscreen mode: leaving it
+    // must not leave the next fullscreen entry hidden or stuck hovered (the
+    // removed MouseArea never sends its exit).
+    app.stage_hud.reset();
     if std::mem::take(&mut app.window_fullscreen) {
         iced::window::latest()
             .and_then(|id| iced::window::set_mode::<Message>(id, iced::window::Mode::Windowed))
@@ -1736,9 +1779,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // may have missed; a no-op outside a session.
             crate::breakout_ui::on_tick(app);
             // The fullscreen Stage HUD's idle clock: the bar hides itself
-            // after STAGE_HUD_IDLE without a pointer move.
+            // after STAGE_HUD_IDLE without a pointer move, but stays awake
+            // while drawing/text-editing/dragging or while hovered.
             if app.window_fullscreen {
-                app.stage_hud.tick();
+                let held = stage_hud_held(app);
+                app.stage_hud.tick(held);
             }
         }
         Message::Presented(at) => {
@@ -1760,6 +1805,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // annotation bar to the pointer.
             if !focused {
                 end_global_drag(app);
+                // A pen stroke's button-up lands in the other window too:
+                // abandon it and reset the canvas's down flag so refocus hover
+                // does not keep drawing/erasing/lasing without a press.
+                app.pen.cancel_pointer();
                 return on_ptt_release(app);
             }
         }
@@ -1828,6 +1877,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::PrejoinCam(on) => {
+            // A build with no camera source cannot back the toggle: coerce to
+            // off so neither the model nor the preview claims the camera is on.
+            let on = on && crate::camera::backend_available();
             app.prejoin.cam = on;
             if let Some(lobby) = &app.lobby {
                 lobby.send(lobby::Command::SetCam(on));
@@ -2898,12 +2950,6 @@ fn on_whiteboard_msg(app: &mut App, msg: WbMsg) -> Task<Message> {
             }
         }
         WbMsg::TextCancel => app.wb.text_edit = None,
-        WbMsg::ClearMine => {
-            if wb_can_draw(app) {
-                let msg = crate::whiteboard::clear(&mut app.wb, ClearMode::ClearMine);
-                send_canvas_msg(app, &msg);
-            }
-        }
         WbMsg::ClearPage => {
             if wb_can_draw(app) {
                 let msg = crate::whiteboard::clear(&mut app.wb, ClearMode::ClearPage);
@@ -3593,7 +3639,7 @@ fn pen_surface(app: &App) -> PenSurface {
 /// The pen dock's tool as the whiteboard's own: the two palettes are the same
 /// seven tools, so one dock can drive the sheet after its toolbar was reduced
 /// to board actions.
-fn pen_tool_as_wb(tool: PenTool) -> WbTool {
+pub(crate) fn pen_tool_as_wb(tool: PenTool) -> WbTool {
     match tool {
         PenTool::Pen => WbTool::Pen,
         PenTool::Highlighter => WbTool::Highlighter,
@@ -3607,7 +3653,7 @@ fn pen_tool_as_wb(tool: PenTool) -> WbTool {
 
 /// The pen's three thicknesses as the board's wire presets (S/M/L are the
 /// whiteboard's own thin/medium/thick).
-fn pen_size_as_wb(size: PenSize) -> u16 {
+pub(crate) fn pen_size_as_wb(size: PenSize) -> u16 {
     let index = match size {
         PenSize::S => 0,
         PenSize::M => 1,
@@ -3618,7 +3664,7 @@ fn pen_size_as_wb(size: PenSize) -> u16 {
 
 /// The pen's six swatches as whiteboard palette entries: ink is the board's
 /// near-black default, silver its grey, and the rest their hue.
-fn pen_color_as_wb(color: PenColor) -> u32 {
+pub(crate) fn pen_color_as_wb(color: PenColor) -> u32 {
     let index = match color {
         PenColor::Ink => 0,
         PenColor::Red => 1,
@@ -3634,24 +3680,33 @@ fn pen_color_as_wb(color: PenColor) -> u32 {
 /// model and, for the inline text tool, focuses a widget - it never sends on
 /// the wire.
 fn on_pen_msg(app: &mut App, msg: PenMsg) -> Task<Message> {
+    // Any pen interaction (tool/colour/width choice, stroke, text, drag)
+    // restarts the fullscreen HUD's idle window: a tool press must not leave
+    // the HUD about to vanish mid-use. Done first so the early focus return
+    // below still pokes it.
+    app.stage_hud.poke();
     app.pen.set_surface(pen_surface(app));
     match msg {
         // The selected tool's button is a toggle: pressing it again puts the
         // ink layer away so the Stage is clickable without hunting for Esc.
         PenMsg::Tool(tool) => {
-            if app.pen.armed && app.pen.tool == tool {
+            if app.wb.open {
+                // The whiteboard toolbar's tool buttons select directly; the
+                // arm toggle belongs to the floating Stage dock, which is not
+                // drawn while the sheet owns the stage. Keep the pen's own
+                // armed flag as the user left it.
+                let was_armed = app.pen.armed;
+                app.pen.select_tool(tool);
+                app.pen.armed = was_armed;
+                app.wb.tool = pen_tool_as_wb(tool);
+                if app.wb.tool != WbTool::Text {
+                    app.wb.text_edit = None;
+                }
+                crate::whiteboard::cancel_drawing(&mut app.wb);
+            } else if app.pen.armed && app.pen.tool == tool {
                 app.pen.toggle_armed();
             } else {
                 app.pen.select_tool(tool);
-                // The dock is the whiteboard's tool palette too: the sheet's
-                // own toolbar is board actions only (lock/export/close).
-                if app.wb.open {
-                    app.wb.tool = pen_tool_as_wb(tool);
-                    if app.wb.tool != WbTool::Text {
-                        app.wb.text_edit = None;
-                    }
-                    crate::whiteboard::cancel_drawing(&mut app.wb);
-                }
             }
         }
         PenMsg::Size(size) => {
@@ -3704,7 +3759,7 @@ fn on_pen_msg(app: &mut App, msg: PenMsg) -> Task<Message> {
         }
         PenMsg::PointerMoved(at) => app.pen.drag_point(at, reaction_now_ms()),
         PenMsg::PointerReleased(at) => app.pen.release(at),
-        PenMsg::DragStart(anchor) => app.pen.drag_start(anchor),
+        PenMsg::DragStart { anchor, bounds } => app.pen.drag_start(anchor, bounds),
         PenMsg::DragTo(local) => app.pen.drag_to(local),
         PenMsg::DragEnd => app.pen.drag_end(),
         PenMsg::TextInput(value) => app.pen.text_input(value),
@@ -5190,6 +5245,12 @@ fn clear_presence(app: &mut App) {
     // (dock or annotation bar) goes with it.
     app.pen = PenState::default();
     app.ann_drag = None;
+    // The fullscreen Stage HUD is removed with the room; its MouseArea exit
+    // never arrives, so clear any hover before the next fullscreen entry.
+    app.stage_hud.reset();
+    // Leaving the room clears where the annotation bar was dragged, so the
+    // next room opens it at the default seat again.
+    app.ann_bar_place = Default::default();
     // Cancels every running transfer in the worker and forgets the offer
     // catalog with the room it belonged to.
     app.files.reset();
@@ -5209,28 +5270,43 @@ pub(crate) fn close_share_picker(app: &mut App) {
 /// auto-starts the one display a laptop happens to have. A chosen row is what
 /// flips the switch the send thread reads.
 ///
-/// A meeting with no screen m-line gets a `control:false` reply, so there is
-/// nothing to press - the same rule the
-/// microphone and the camera follow. The command names the *new* state from the
-/// last report, so a double press cannot land twice in one direction; the thread
-/// answers with an `Event::Screen` either way, which is what keeps the label and
-/// the capture from disagreeing.
+/// A meeting with no screen m-line gets a `control:false` reply: the control
+/// stays pressable and a press raises the transient `RoomShareUnavailable`
+/// notice (6 s auto-dismiss) instead of a dead button or permanent status line.
+/// The command names the *new* state from the last report, so a double press
+/// cannot land twice in one direction; the thread answers with an
+/// `Event::Screen` either way, which is what keeps the label and the capture
+/// from disagreeing.
 fn toggle_share(app: &mut App) -> Task<Message> {
+    let Some(screen) = app.screen_share.as_ref() else {
+        return Task::none();
+    };
+    let (claiming, control, sharing) = (screen.claiming, screen.control, screen.sharing);
+    // A claim in flight is already the command this press would send; a second
+    // one would queue behind the first and cannot cancel it, so the press is
+    // refused until the thread answers (the dock disables the button too).
+    if claiming {
+        return Task::none();
+    }
+    // A meeting with no screen source: the dock's control stays pressable so a
+    // press answers with the transient "sharing unavailable" notice instead of
+    // a silently dead button or a permanent status line. Done before borrowing
+    // the live session (show_notice takes `&mut App`).
+    if !control {
+        let heading = i18n::t(app.lang, K::RoomShareUnavailable).to_string();
+        app.show_notice(Notice {
+            heading,
+            detail: None,
+            retryable: false,
+        });
+        return Task::none();
+    }
     let Some(meeting) = &app.meeting else {
         return Task::none();
     };
     let Some(live) = &meeting.live else {
         return Task::none();
     };
-    let Some(screen) = app.screen_share.as_ref() else {
-        return Task::none();
-    };
-    // A claim in flight is already the command this press would send; a second
-    // one would queue behind the first and cannot cancel it, so the press is
-    // refused until the thread answers (the dock disables the button too).
-    if !screen.control || screen.claiming {
-        return Task::none();
-    }
     // A share start already in flight (its restore/foreground chain or its
     // affinity reply is outstanding) is the command this press would send
     // again; refuse it the same way until the thread answers.
@@ -5240,7 +5316,7 @@ fn toggle_share(app: &mut App) -> Task<Message> {
     // A live share's press is the stop, exactly as before. The capture
     // intent ends here, so the exclusion sync that follows the reply
     // clears the window's exclusion instead of re-asserting it.
-    if screen.sharing {
+    if sharing {
         live.handle.send(media::Command::SetScreen {
             on: false,
             target: app.share_target.clone(),
@@ -6257,6 +6333,17 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 app.pending_capture_target = None;
                 invalidate_share_start(app);
             }
+            // A local share ending removes the fullscreen Stage (and its HUD
+            // MouseArea) even if the window stays fullscreen over the grid:
+            // drop any stale hover so the next Stage's HUD can still auto-hide.
+            if !reply.sharing
+                && !app
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|meeting| meeting.is_presenting())
+            {
+                app.stage_hud.reset();
+            }
             // The share belongs to this meeting: a report that arrives after the
             // user left has no meeting to land in, and must not leave a control
             // behind for the next one.
@@ -7122,7 +7209,10 @@ fn to_prejoin(app: &mut App) {
         room,
         passcode,
         mic: true,
-        cam: true,
+        // Start the camera toggle off when this build has no camera backend:
+        // the control is disabled and the preview says why, rather than
+        // claiming a camera that cannot open.
+        cam: crate::camera::backend_available(),
     };
     app.screen = Screen::Prejoin;
     app.notice = None;
@@ -7333,6 +7423,7 @@ pub(crate) fn test_model(screen: Screen) -> App {
         ann: crate::whiteboard::AnnState::default(),
         pen: PenState::default(),
         ann_drag: None,
+        ann_bar_place: Default::default(),
         lang: Lang::Vi,
         dark: false,
         server: DEFAULT_SERVER.to_string(),
@@ -7508,6 +7599,7 @@ mod tests {
             ann: AnnState::default(),
             pen: PenState::default(),
             ann_drag: None,
+            ann_bar_place: Default::default(),
             files: FilesState::for_tests(),
             breakout: crate::breakout_ui::BreakoutUi::default(),
         }
@@ -7555,12 +7647,169 @@ mod tests {
         let mut hud = StageHud::default();
         let t0 = Instant::now();
         hud.poke_at(t0);
-        hud.tick_at(t0 + Duration::from_secs(2));
+        hud.tick_at(t0 + Duration::from_secs(2), false);
         assert!(!hud.idle, "the HUD hid before its idle window");
-        hud.tick_at(t0 + Duration::from_millis(2600));
+        hud.tick_at(t0 + Duration::from_millis(2600), false);
         assert!(hud.idle, "the HUD never hid");
         hud.poke_at(t0 + Duration::from_millis(2700));
         assert!(!hud.idle, "a pointer move did not bring the HUD back");
+    }
+
+    #[test]
+    fn a_hovered_or_held_stage_hud_stays_awake() {
+        use std::time::{Duration, Instant};
+        let mut hud = StageHud::default();
+        let t0 = Instant::now();
+        hud.poke_at(t0 - Duration::from_secs(5));
+        hud.set_hover(true);
+        hud.tick_at(t0 + Duration::from_secs(10), false);
+        assert!(!hud.idle, "hovering the HUD let it hide");
+        hud.set_hover(false);
+        // Leaving restarts the full idle window from the moment of exit.
+        let left = Instant::now();
+        hud.tick_at(left + Duration::from_secs(2), false);
+        assert!(!hud.idle, "the HUD hid before the restarted idle window");
+        hud.tick_at(left + Duration::from_millis(2600), false);
+        assert!(hud.idle, "the HUD never hid after the pointer left");
+
+        // Held (actively drawing/editing/dragging) also prevents hiding, and
+        // refreshes the clock so the full window starts after release.
+        let mut held = StageHud::default();
+        let at = Instant::now();
+        held.poke_at(at - Duration::from_secs(5));
+        held.tick_at(at, true);
+        assert!(!held.idle, "a held HUD hid");
+        held.tick_at(at + Duration::from_secs(2), false);
+        assert!(!held.idle, "a held tick did not refresh the idle clock");
+        held.tick_at(at + Duration::from_millis(2600), false);
+        assert!(held.idle, "the HUD never hid after the hold ended");
+    }
+
+    #[test]
+    fn a_fullscreen_tick_holds_the_hud_while_actively_drawing() {
+        use std::time::Duration;
+        let mut app = app_for_tests();
+        app.window_fullscreen = true;
+        app.pen.stroke = Some(crate::pen::PenItem::Freehand {
+            tool: crate::pen::PenTool::Pen,
+            color: crate::pen::PenColor::Ink,
+            width_px: 3.5,
+            points: vec![iced::Point::new(0.1, 0.1)],
+        });
+        app.stage_hud
+            .poke_at(std::time::Instant::now() - Duration::from_secs(3));
+        let _ = update(&mut app, Message::Tick);
+        assert!(
+            !app.stage_hud.idle,
+            "actively drawing let the fullscreen HUD hide"
+        );
+    }
+
+    #[test]
+    fn hud_hover_holds_the_fullscreen_hud_and_leaving_restarts_the_clock() {
+        use std::time::Duration;
+        let mut app = app_for_tests();
+        app.window_fullscreen = true;
+        app.stage_hud
+            .poke_at(std::time::Instant::now() - Duration::from_secs(3));
+        let _ = update(
+            &mut app,
+            Message::Stage(crate::screens::meeting::StageMsg::HudHover(true)),
+        );
+        let _ = update(&mut app, Message::Tick);
+        assert!(!app.stage_hud.idle, "a hovered fullscreen HUD hid on tick");
+        let _ = update(
+            &mut app,
+            Message::Stage(crate::screens::meeting::StageMsg::HudHover(false)),
+        );
+        // The exit restarted the window, so an immediate tick keeps it awake.
+        let _ = update(&mut app, Message::Tick);
+        assert!(
+            !app.stage_hud.idle,
+            "leaving the HUD did not restart its idle window"
+        );
+    }
+
+    #[test]
+    fn clear_presence_resets_the_annotation_bar_place() {
+        let mut app = app_for_tests();
+        app.ann_bar_place = crate::screens::meeting::AnnBarPlace {
+            pos: Some(iced::Point::new(40.0, 80.0)),
+            avail: Some(iced::Size::new(800.0, 600.0)),
+        };
+        app.ann_drag = Some(crate::pen::DragState {
+            anchor: iced::Point::new(0.0, 0.0),
+            origin: iced::Point::new(40.0, 80.0),
+        });
+        clear_presence(&mut app);
+        assert!(
+            app.ann_bar_place.pos.is_none() && app.ann_bar_place.avail.is_none(),
+            "leaving a room kept the dragged annotation-bar placement"
+        );
+        assert!(app.ann_drag.is_none(), "leaving a room kept an ann drag");
+    }
+
+    #[test]
+    fn leaving_fullscreen_with_the_pointer_over_the_hud_clears_the_hover() {
+        use std::time::{Duration, Instant};
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.window_fullscreen = true;
+
+        let _ = update(&mut app, Message::Stage(meeting::StageMsg::HudHover(true)));
+        app.stage_hud
+            .poke_at(Instant::now() - Duration::from_secs(3));
+        let _ = update(&mut app, Message::Tick);
+        assert!(!app.stage_hud.idle, "a hovered fullscreen HUD hid on tick");
+
+        // Leave via the HUD's own Windowed button: the HUD layer is removed
+        // while the pointer rests on it, so its MouseArea exit never arrives.
+        let _ = update(
+            &mut app,
+            Message::Stage(meeting::StageMsg::SetFullscreen(false)),
+        );
+        assert!(!app.window_fullscreen);
+
+        // Re-entering fullscreen pokes the HUD; after the idle window with no
+        // hover it must still auto-hide rather than stay pinned awake.
+        let _ = update(
+            &mut app,
+            Message::Stage(meeting::StageMsg::SetFullscreen(true)),
+        );
+        app.stage_hud
+            .poke_at(Instant::now() - Duration::from_secs(3));
+        let _ = update(&mut app, Message::Tick);
+        assert!(
+            app.stage_hud.idle,
+            "a stale HUD hover kept the next fullscreen HUD awake"
+        );
+    }
+
+    #[test]
+    fn restore_windowed_and_teardown_clear_a_hovered_stage_hud() {
+        use std::time::{Duration, Instant};
+        let mut app = app_for_tests();
+        app.window_fullscreen = true;
+        let _ = update(&mut app, Message::Stage(meeting::StageMsg::HudHover(true)));
+        let _ = restore_windowed(&mut app);
+        assert!(!app.window_fullscreen);
+        app.window_fullscreen = true;
+        app.stage_hud
+            .poke_at(Instant::now() - Duration::from_secs(3));
+        let _ = update(&mut app, Message::Tick);
+        assert!(app.stage_hud.idle, "restore_windowed left the HUD hovered");
+
+        let mut app = app_for_tests();
+        app.window_fullscreen = true;
+        let _ = update(&mut app, Message::Stage(meeting::StageMsg::HudHover(true)));
+        clear_presence(&mut app);
+        app.stage_hud
+            .poke_at(Instant::now() - Duration::from_secs(3));
+        let _ = update(&mut app, Message::Tick);
+        assert!(app.stage_hud.idle, "clear_presence left the HUD hovered");
     }
 
     #[test]
@@ -7659,6 +7908,33 @@ mod tests {
             "the microphone toggle sent no command: {sent:?}"
         );
         assert!(!app.prejoin.cam && !app.prejoin.mic);
+    }
+
+    #[test]
+    fn the_pre_join_camera_toggle_cannot_turn_on_without_a_backend() {
+        if crate::camera::backend_available() {
+            return;
+        }
+        let mut app = to_prejoin_for_test();
+        assert!(
+            !app.prejoin.cam,
+            "to_prejoin started with the camera on in a build with no camera backend"
+        );
+        // Force the model on as if a stale setting asked for it, then press
+        // the toggle: the handler coerces it off and tells the lobby.
+        app.prejoin.cam = true;
+        let handle = app.lobby.clone().expect("a preview");
+        let _ = update(&mut app, Message::PrejoinCam(true));
+        assert!(
+            !app.prejoin.cam,
+            "the pre-join camera toggle claimed On with no backend"
+        );
+        assert!(
+            handle
+                .sent_commands()
+                .contains(&lobby::Command::SetCam(false)),
+            "the coerced toggle did not tell the lobby camera off"
+        );
     }
 
     #[test]
@@ -8324,6 +8600,37 @@ mod tests {
         });
         let _ = update(&mut app, Message::GlobalDragCancel);
         assert!(app.ann_drag.is_none(), "a cancel left the bar dragging");
+    }
+
+    #[test]
+    fn losing_focus_mid_pen_stroke_cancels_it_and_the_hud_is_not_held() {
+        use std::time::{Duration, Instant};
+        let mut app = app_for_tests();
+        app.window_fullscreen = true;
+        app.pen.armed = true;
+        app.pen.press(iced::Point::new(0.2, 0.2), 0);
+        app.pen.drag_point(iced::Point::new(0.3, 0.3), 0);
+        assert!(app.pen.stroke.is_some() && app.pen.pointer_down);
+        assert!(
+            stage_hud_held(&app),
+            "an active stroke did not hold the HUD"
+        );
+
+        let _ = update(&mut app, Message::WindowFocused(false));
+        assert!(
+            app.pen.stroke.is_none(),
+            "focus loss left the stroke in flight"
+        );
+        assert!(!app.pen.pointer_down, "focus loss left the pointer down");
+        assert!(!stage_hud_held(&app), "focus loss left the HUD held");
+        // With the stroke abandoned the fullscreen HUD can idle again.
+        app.stage_hud
+            .poke_at(Instant::now() - Duration::from_secs(3));
+        let _ = update(&mut app, Message::Tick);
+        assert!(
+            app.stage_hud.idle,
+            "a focus-lost stroke kept the fullscreen HUD awake"
+        );
     }
 
     #[test]

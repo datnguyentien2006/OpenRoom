@@ -110,6 +110,20 @@
   --red-bright-hover: #ff3342;
   --red-bright-active: #e61020;
   --red-bright-glow: 0 0 14px rgba(255, 30, 45, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  /* Filled primary/destructive actions: white ink on the --red-hi face
+     measures 5.2:1 (the bright #ff1e2d face is 3.84:1 and stays as the glow
+     and the live/off dot signal). */
+  --cta: #d02737;
+  --cta-hover: #b8202e;
+  --cta-active: #9e1926;
+  --cta-ink: #ffffff;
+  /* Selected/active UI (tabs, toggles, pressed tools, speaker ring): indigo,
+     never red. White on #4655d5 is 5.96:1. */
+  --active: #4655d5;
+  --active-hover: #3a48c4;
+  --active-ink: #ffffff;
+  --active-soft: #eceefb;
+  --active-ring: rgba(70, 85, 213, 0.4);
   --chrome: linear-gradient(180deg, #ffffff 0%, #f3f3f6 45%, #d3d3db 52%, #f5f5f8 100%);
   --chrome-hi: linear-gradient(180deg, #ffffff 0%, #fafafc 45%, #e3e3e9 52%, #ffffff 100%);
   --glass: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(240, 240, 245, 0.88) 50%, rgba(224, 224, 231, 0.92));
@@ -182,6 +196,18 @@
   --red-hi: #f2495b;
   --red-lo: #600711;
   --lacquer: linear-gradient(180deg, var(--red-hi) 0%, var(--red) 46%, var(--red-lo) 53%, var(--red) 100%);
+  /* Dark-theme CTA face: white on #c4172a is 5.99:1. */
+  --cta: #c4172a;
+  --cta-hover: #d91d33;
+  --cta-active: #a81224;
+  --cta-ink: #ffffff;
+  /* Dark indigo: black ink on #6372f1 is 5.21:1. Avoid indigo text on
+     --surface-3; filled chips and rings use --active-ink. */
+  --active: #6372f1;
+  --active-hover: #7382f4;
+  --active-ink: #000000;
+  --active-soft: rgba(99, 114, 241, 0.22);
+  --active-ring: rgba(99, 114, 241, 0.55);
   --chrome: linear-gradient(180deg, #42424b 0%, #1c1c22 46%, #040405 53%, #24242c 100%);
   --chrome-hi: linear-gradient(180deg, #50505a 0%, #25252c 46%, #08080a 53%, #2c2c35 100%);
   --glass: linear-gradient(180deg, rgba(50, 50, 58, 0.92), rgba(16, 16, 20, 0.92) 50%, rgba(28, 28, 34, 0.94));

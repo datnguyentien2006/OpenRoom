@@ -121,6 +121,8 @@ export const vi: Record<string, string> = {
   "room.share": "Chia sẻ",
   "room.chat": "Trò chuyện",
   "room.people": "Người tham gia",
+  "room.peopleTab": "Thành viên",
+  "room.chatTab": "Chat",
   "room.more": "Thêm",
   "room.leave": "Rời",
   "room.leaveTitle": "Rời cuộc họp này?",

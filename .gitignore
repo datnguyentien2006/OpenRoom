@@ -22,10 +22,8 @@ __pycache__/
 # it - it is not part of the product and its licence is unknown.
 /docs/ui/prototype/
 
-# The gate receipt is a local artifact: committing it would dirty the tree on
-# every gate run, and the next receipt would then report DIRTY by its own
-# existence. `scripts/gate.ps1` writes it; reports cite the run.
-/docs/perf/gate-latest.txt
+# The gate receipt is the tracked release checkpoint: scripts/gate.ps1 rewrites
+# it on every gate run and the release report cites its numbers.
 
 # openroomd's local run configuration (advertise IP is machine-specific).
 /openroomd.toml
@@ -64,4 +62,18 @@ __pycache__/
 # table. `-UpdateDocs` (or a deliberate `-Parity -Baseline`) writes the tracked
 # docs/ instead, so a `-Full` receipt's HEAD is the pushed HEAD.
 /.ui-out/
+
+# Build artefacts, local recordings and credentials never enter git. Already
+# tracked historical receipts stay tracked; every new match is ignored.
+*.exe
+*.pdb
+*.log
+*.deb
+*.tar.gz
+.env*
+*.apk
+*.dex
+*.so
+*.pem
+*.key
 

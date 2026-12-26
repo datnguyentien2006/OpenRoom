@@ -41,7 +41,15 @@ pub(crate) fn settings_close_id() -> iced::widget::Id {
 /// The settings overlay panel, centred over the screen beneath it (the
 /// caller Stacks it, exactly as the meeting Stacks the device picker).
 pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
+    // Responsive so the 460 px panel clamps inside narrow windows: at
+    // `avail.width` 390 it becomes 358, at 320 it becomes 288, always centred.
+    iced::widget::Responsive::new(move |avail| panel(app, tokens, avail)).into()
+}
+
+/// The settings panel laid out for the space `avail` the overlay actually got.
+fn panel<'a>(app: &'a App, tokens: Tokens, avail: iced::Size) -> Element<'a, Message> {
     let lang = app.lang;
+    let width = 460.0_f32.min((avail.width - 32.0).max(0.0));
     let header = row![
         text(i18n::t(lang, K::SettingsTitle)).size(14),
         Space::new().width(Length::Fill),
@@ -155,7 +163,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         .spacing(size::S2)
         .width(Length::Fill),
     )
-    .width(Length::Fixed(460.0))
+    .width(Length::Fixed(width))
     .padding(size::S4)
     .style(move |_| style::inset(tokens))
     .id(settings_id());

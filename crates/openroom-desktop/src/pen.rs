@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use iced::mouse;
 use iced::widget::canvas;
-use iced::{Color, Point, Rectangle};
+use iced::{Color, Point, Rectangle, Size};
 
 use openroom_client_core::canvas::ContentRect;
 
@@ -509,12 +509,25 @@ pub struct PenState {
     /// Stage is never turned into a stroke.
     pub armed: bool,
     pub pos: Point,
+    /// The effective Stage size (the area not reserved by an open drawer) the
+    /// dock may occupy; recorded on every drag so overshoot clamps instead of
+    /// accumulating and the persisted position is always valid.
+    pub bounds: Option<Size>,
     pub surface: Surface,
     pub layers: BTreeMap<Surface, PenLayer>,
     pub stroke: Option<PenItem>,
+    /// Whether a pointer press is currently down on the ink surface (covers
+    /// eraser/laser drags that do not keep a `stroke`), so the fullscreen HUD
+    /// holds awake while actively drawing.
+    pub pointer_down: bool,
     /// The drag in progress, if any.
     pub drag: Option<DragState>,
     pub text_edit: Option<PenTextEdit>,
+    /// Bumped whenever an in-flight pointer interaction is abandoned (surface
+    /// change, disarm, focus loss). The canvas program compares this against
+    /// its own copy so its `down` flag is cleared even though the button-up
+    /// landed in another window and never arrived.
+    pointer_epoch: u64,
 }
 
 impl Default for PenState {
@@ -530,11 +543,14 @@ impl Default for PenState {
             // toggle it.
             armed: false,
             pos: DOCK_HOME,
+            bounds: None,
             surface: Surface::Stage,
             layers: BTreeMap::new(),
             stroke: None,
+            pointer_down: false,
             drag: None,
             text_edit: None,
+            pointer_epoch: 0,
         }
     }
 }
@@ -560,9 +576,21 @@ impl PenState {
         if self.surface == surface {
             return;
         }
-        self.stroke = None;
-        self.text_edit = None;
+        self.cancel_pointer();
         self.surface = surface;
+    }
+
+    /// Abandon an in-flight pointer interaction: window focus loss (the
+    /// button-up lands in the other window), a surface change, or disarming.
+    /// The unfinished stroke is discarded rather than committed, the inline
+    /// text field is closed, and the epoch bump resets the canvas program's
+    /// down flag so the next hover move is not published as a drag (which for
+    /// eraser/laser would erase/lase without a button held).
+    pub fn cancel_pointer(&mut self) {
+        self.stroke = None;
+        self.pointer_down = false;
+        self.text_edit = None;
+        self.pointer_epoch = self.pointer_epoch.wrapping_add(1);
     }
 
     pub fn dock_height(&self) -> f32 {
@@ -594,17 +622,37 @@ impl PenState {
 
     pub fn toggle_fold(&mut self) {
         self.folded = !self.folded;
+        // Unfolding grows the dock downward; pull the stored position back
+        // inside the bounds so the taller dock stays on the Stage.
+        self.clamp_to_bounds();
+    }
+
+    /// The furthest top-left the dock may take in `bounds`: `[0, width -
+    /// DOCK_W]` x `[0, height - dock_height()]`, never negative.
+    fn clamp_pos(&self, pos: Point, bounds: Size) -> Point {
+        Point::new(
+            pos.x.clamp(0.0, (bounds.width - DOCK_W).max(0.0)),
+            pos.y
+                .clamp(0.0, (bounds.height - self.dock_height()).max(0.0)),
+        )
+    }
+
+    /// Clamp the stored position to the last known Stage bounds, if any.
+    fn clamp_to_bounds(&mut self) {
+        if let Some(bounds) = self.bounds {
+            self.pos = self.clamp_pos(self.pos, bounds);
+        }
     }
 
     pub fn toggle_armed(&mut self) {
         self.armed = !self.armed;
         if !self.armed {
-            self.stroke = None;
-            self.text_edit = None;
+            self.cancel_pointer();
         }
     }
 
     pub fn press(&mut self, at: Point, now: u64) {
+        self.pointer_down = true;
         match self.tool {
             PenTool::Eraser => {
                 self.layer().erase_at(at);
@@ -623,6 +671,11 @@ impl PenState {
     }
 
     pub fn drag_point(&mut self, at: Point, now: u64) {
+        // Only a held press moves the pointer: a queued move that lands after
+        // focus loss/cancel must not erase or feed a laser with no button down.
+        if !self.pointer_down {
+            return;
+        }
         match self.tool {
             PenTool::Eraser => {
                 self.layer().erase_at(at);
@@ -637,6 +690,7 @@ impl PenState {
     }
 
     pub fn release(&mut self, at: Point) {
+        self.pointer_down = false;
         if let Some(mut stroke) = self.stroke.take() {
             if self.tool.is_shape() {
                 stroke.extend(at);
@@ -699,7 +753,11 @@ impl PenState {
         self.layer().clear();
     }
 
-    pub fn drag_start(&mut self, anchor: Point) {
+    pub fn drag_start(&mut self, anchor: Point, bounds: Size) {
+        self.bounds = Some(bounds);
+        // A stored position from a larger window (or before the drawer opened)
+        // is clamped before the drag anchors on it.
+        self.clamp_to_bounds();
         self.drag = Some(DragState {
             anchor,
             origin: self.pos,
@@ -709,19 +767,27 @@ impl PenState {
     /// Move the dock by the pointer's travel. `at` is the pointer in window
     /// space, the same space as the press anchor, so the travel is
     /// `at - anchor`: deltas are frame-independent and need no translation
-    /// into the Stage's coordinates.
+    /// into the Stage's coordinates. The result is clamped to the Stage
+    /// bounds recorded at drag start, and the raw travel stays absolute from
+    /// the origin so overshoot past an edge never accumulates.
     pub fn drag_to(&mut self, at: Point) {
         let Some(drag) = self.drag else {
             return;
         };
-        // Absolute, from the press: no accumulated overshoot to retrace.
-        self.pos = Point::new(
+        let raw = Point::new(
             drag.origin.x + at.x - drag.anchor.x,
             drag.origin.y + at.y - drag.anchor.y,
         );
+        self.pos = match self.bounds {
+            Some(bounds) => self.clamp_pos(raw, bounds),
+            None => raw,
+        };
     }
 
     pub fn drag_end(&mut self) {
+        // Whatever happened during the drag, the persisted position must lie
+        // inside the Stage the dock is drawn in.
+        self.clamp_to_bounds();
         self.drag = None;
     }
 
@@ -749,7 +815,7 @@ pub enum PenMsg {
     PointerPressed(Point),
     PointerMoved(Point),
     PointerReleased(Point),
-    DragStart(Point),
+    DragStart { anchor: Point, bounds: Size },
     DragTo(Point),
     DragEnd,
     TextInput(String),
@@ -764,6 +830,9 @@ pub enum PenMsg {
 pub struct PenPointerState {
     down: bool,
     last: Option<Point>,
+    /// The controller epoch this state belongs to; a mismatch means the
+    /// interaction was cancelled and `down`/`last` are stale.
+    epoch: u64,
 }
 
 /// A snapshot of what the ink canvas draws. Owning the marks (rather than
@@ -782,6 +851,9 @@ pub struct PenProgram {
     /// stroke stays on the same pixel of the shared content through Fit, 1:1
     /// and every window resize. `None` means the whole surface is the canvas.
     pub content_aspect: Option<f32>,
+    /// The controller's pointer epoch; when it changes the canvas state is
+    /// reset before this event is handled.
+    pub epoch: u64,
 }
 
 impl PenProgram {
@@ -794,6 +866,7 @@ impl PenProgram {
             tokens,
             now,
             content_aspect: None,
+            epoch: pen.pointer_epoch,
         }
     }
 
@@ -826,6 +899,14 @@ impl canvas::Program<Message> for PenProgram {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        // A cancelled interaction (focus loss, surface change, disarm) never
+        // got its ButtonReleased: clear the stale down state before handling
+        // this event so a later hover move cannot draw/erase/lase.
+        if state.epoch != self.epoch {
+            state.epoch = self.epoch;
+            state.down = false;
+            state.last = None;
+        }
         let canvas::Event::Mouse(mouse_event) = event else {
             return None;
         };
@@ -1086,6 +1167,9 @@ pub struct GripState {
 /// draw.
 pub struct GripProgram {
     pub armed: bool,
+    /// The effective Stage size the dock is drawn in, carried with the press
+    /// so the drag model clamps against exactly the space on screen.
+    pub bounds: Size,
 }
 
 impl canvas::Program<Message> for GripProgram {
@@ -1109,7 +1193,13 @@ impl canvas::Program<Message> for GripProgram {
                 let _ = cursor.position_in(bounds)?;
                 state.down = true;
                 let at = cursor.position().unwrap_or_default();
-                Some(canvas::Action::publish(Message::Pen(PenMsg::DragStart(at))).and_capture())
+                Some(
+                    canvas::Action::publish(Message::Pen(PenMsg::DragStart {
+                        anchor: at,
+                        bounds: self.bounds,
+                    }))
+                    .and_capture(),
+                )
             }
             mouse::Event::CursorMoved { .. } if state.down => {
                 // Window space, like the anchor, so the travel is 1:1.
@@ -1329,12 +1419,14 @@ mod tests {
             pos: at(100.0, 100.0),
             ..PenState::default()
         };
-        pen.drag_start(at(10.0, 10.0));
+        pen.drag_start(at(10.0, 10.0), Size::new(2000.0, 2000.0));
         pen.drag_to(at(15.0, 13.0));
         assert_eq!(pen.pos, at(105.0, 103.0));
-        // Well past any edge: the position is the origin plus the travel, not
-        // a clamped integration, so coming back moves the dock immediately.
+        // Well past any edge: the raw travel is origin plus the pointer
+        // travel (clamped for the stored position), so coming back moves the
+        // dock immediately without accumulated overshoot.
         pen.drag_to(at(10_000.0, 10_000.0));
+        assert_eq!(pen.pos, at(2000.0 - DOCK_W, 2000.0 - DOCK_UNFOLDED_H));
         pen.drag_to(at(10.0, 10.0));
         assert_eq!(pen.pos, at(100.0, 100.0));
         pen.drag_end();
@@ -1350,11 +1442,66 @@ mod tests {
         };
         // The press carries the pointer's window position, not a grip-local
         // one: a 420 x 310 pointer jump moves the dock exactly that far.
-        pen.drag_start(at(100.0, 100.0));
+        pen.drag_start(at(100.0, 100.0), Size::new(2000.0, 1000.0));
         pen.drag_to(at(520.0, 410.0));
         assert_eq!(pen.pos, at(430.0, 320.0));
         pen.drag_end();
         assert!(pen.drag.is_none());
+    }
+
+    #[test]
+    fn dragging_clamps_to_the_stage_bounds_and_never_accumulates_overshoot() {
+        let bounds = Size::new(400.0, 500.0);
+        let mut pen = PenState {
+            pos: at(40.0, 40.0),
+            ..PenState::default()
+        };
+        pen.drag_start(at(100.0, 100.0), bounds);
+        // Overshoot right and bottom clamps to width - DOCK_W and height -
+        // dock_height (the dock is 320 px tall unfolded).
+        pen.drag_to(at(10_000.0, 10_000.0));
+        assert_eq!(pen.pos, at(400.0 - DOCK_W, 500.0 - DOCK_UNFOLDED_H));
+        // Overshoot left and top clamps at the origin corner.
+        pen.drag_to(at(-10_000.0, -10_000.0));
+        assert_eq!(pen.pos, at(0.0, 0.0));
+        // Retracing is still absolute from the press, so coming back inside
+        // lands exactly where the pointer says rather than at a stale edge.
+        pen.drag_to(at(200.0, 160.0)); // travel +100,+60 from (40,40)
+        assert_eq!(pen.pos, at(140.0, 100.0));
+        pen.drag_end();
+        assert!(pen.drag.is_none());
+        assert_eq!(pen.bounds, Some(bounds));
+        // A persisted position from a larger window is clamped on the next
+        // drag start and again on drag end.
+        pen.pos = at(9999.0, 9999.0);
+        pen.drag_start(at(0.0, 0.0), Size::new(500.0, 500.0));
+        assert_eq!(pen.pos, at(500.0 - DOCK_W, 500.0 - DOCK_UNFOLDED_H));
+        pen.pos = at(-50.0, 9999.0);
+        pen.drag_end();
+        assert_eq!(pen.pos, at(0.0, 500.0 - DOCK_UNFOLDED_H));
+    }
+
+    #[test]
+    fn folding_clamps_the_dock_to_the_bounds() {
+        let bounds = Size::new(400.0, 350.0);
+        let mut pen = PenState {
+            pos: at(0.0, 30.0), // exactly the unfolded limit in 350 px
+            ..PenState::default()
+        };
+        pen.drag_start(at(0.0, 0.0), bounds);
+        pen.drag_end();
+        assert_eq!(pen.pos.y, 350.0 - DOCK_UNFOLDED_H);
+        // Folded, the dock is shorter: the same y is valid, and the folded
+        // limit is 310 px (height - DOCK_FOLDED_H = 40).
+        pen.toggle_fold();
+        assert_eq!(pen.pos.y, 30.0);
+        pen.drag_start(at(0.0, 0.0), bounds);
+        pen.drag_to(at(0.0, 10_000.0));
+        assert_eq!(pen.pos.y, 350.0 - DOCK_FOLDED_H);
+        pen.drag_end();
+        // Unfolding pulls the stored top back up so the taller dock fits.
+        pen.toggle_fold();
+        assert_eq!(pen.pos.y, 350.0 - DOCK_UNFOLDED_H);
     }
 
     #[test]
@@ -1511,5 +1658,104 @@ mod tests {
         assert_eq!(program.items.len(), 1);
         // items + undo entry + the test's clone + the program's vec.
         assert_eq!(Arc::strong_count(&committed), 4);
+    }
+
+    #[test]
+    fn cancel_pointer_discards_the_stroke_and_resets_the_canvas_down_state() {
+        use iced::widget::canvas::Program;
+
+        let tokens = crate::theme::tokens(false);
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let mut pen = PenState {
+            armed: true,
+            ..PenState::default()
+        };
+
+        let program = PenProgram::from_state(&pen, tokens, 0);
+        let mut state = PenPointerState::default();
+        let press = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let press_here = mouse::Cursor::Available(Point::new(10.0, 10.0));
+        assert!(
+            program
+                .update(&mut state, &press, bounds, press_here)
+                .is_some(),
+            "a press on the canvas did not publish anything"
+        );
+
+        pen.press(at(0.1, 0.1), 0);
+        pen.drag_point(at(0.2, 0.2), 0);
+        assert!(pen.stroke.is_some() && pen.pointer_down);
+        pen.cancel_pointer();
+        assert!(pen.stroke.is_none(), "a cancelled stroke survived");
+        assert!(!pen.pointer_down, "a cancelled pointer stayed down");
+        assert!(
+            pen.layers
+                .get(&Surface::Stage)
+                .is_none_or(|layer| layer.items.is_empty()),
+            "a cancelled stroke was committed"
+        );
+
+        // The new program carries the bumped epoch: the first hover after a
+        // refocus must not be published as a drag, and a fresh press works.
+        let program = PenProgram::from_state(&pen, tokens, 0);
+        let hover = canvas::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(20.0, 20.0),
+        });
+        let hover_here = mouse::Cursor::Available(Point::new(20.0, 20.0));
+        assert!(
+            program
+                .update(&mut state, &hover, bounds, hover_here)
+                .is_none(),
+            "hover after cancel published a pointer move with no button held"
+        );
+        let action = program.update(&mut state, &press, bounds, press_here);
+        let published = action.and_then(|action| action.into_inner().0);
+        assert!(
+            matches!(published, Some(Message::Pen(PenMsg::PointerPressed(_)))),
+            "a fresh press after cancel published {published:?}"
+        );
+    }
+
+    #[test]
+    fn a_pointer_move_without_a_held_press_cannot_erase_or_lase() {
+        let mut pen = PenState {
+            tool: PenTool::Laser,
+            ..PenState::default()
+        };
+        pen.drag_point(at(0.2, 0.2), 0);
+        assert!(
+            pen.layer_ref().is_none_or(|layer| layer.lasers.is_empty()),
+            "a hover move fed the laser with no button down"
+        );
+
+        let mut pen = PenState::default();
+        draw_stroke(&mut pen, &[(0.2, 0.2), (0.25, 0.25)]);
+        pen.tool = PenTool::Eraser;
+        pen.drag_point(at(0.21, 0.21), 0);
+        assert_eq!(
+            pen.layer_ref().expect("layer").items.len(),
+            1,
+            "a hover move erased with no button down"
+        );
+    }
+
+    #[test]
+    fn focus_loss_cancels_the_text_edit_and_pointer_too() {
+        let mut pen = PenState {
+            armed: true,
+            ..PenState::default()
+        };
+        pen.select_tool(PenTool::Text);
+        pen.press(at(0.4, 0.4), 0);
+        pen.text_input("draft".into());
+        assert!(pen.pointer_down && pen.text_edit.is_some());
+        pen.cancel_pointer();
+        assert!(!pen.pointer_down);
+        assert!(pen.text_edit.is_none(), "a cancelled text edit stayed open");
     }
 }

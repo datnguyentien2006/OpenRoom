@@ -30,6 +30,8 @@ test.describe.serial("pen dock", () => {
       const canvas = document.querySelector<HTMLCanvasElement>("#pen-canvas");
       const ctx = canvas?.getContext("2d");
       if (!canvas || !ctx) return false;
+      // A reset/never-armed layer releases its backing store (width/height 0).
+      if (!canvas.width || !canvas.height) return false;
       const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
       for (let i = 3; i < data.length; i += 4) {
         if (data[i] !== 0) return true;
@@ -351,6 +353,7 @@ const inkBox = (
     const canvas = document.querySelector<HTMLCanvasElement>("#pen-canvas");
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return null;
+    if (!canvas.width || !canvas.height) return null;
     const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
     let minX = Infinity;
     let minY = Infinity;

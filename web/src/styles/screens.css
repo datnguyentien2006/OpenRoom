@@ -212,7 +212,12 @@
 
 .room-header {
   position: relative;
-  display: flex;
+  display: grid;
+  /* Left facts | centred clock | copy. Equal side lanes keep the clock on
+     the header's true centre and stop long room ids/the status capsule from
+     painting underneath it. Below 860 px the clock drops out and the left
+     lane takes the whole row (see the media query below). */
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: var(--sp-2);
   height: 46px;
@@ -220,10 +225,16 @@
   padding: 0 var(--sp-3);
   border-bottom: 1px solid var(--border);
   background: var(--surface);
-  /* One row, always: the prototype's header is a 56 px bar, and a wrap would
-     make it taller than the design on a phone instead of letting the room code
-     ellipsise. */
-  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.room-head-left {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
   overflow: hidden;
 }
 
@@ -234,6 +245,10 @@
   min-width: 0;
   flex: 0 1 auto;
   overflow: hidden;
+}
+
+.room-header .title > svg {
+  flex: none;
 }
 
 /* The room ID reads as a copyable code, not as a heading: bare mono text, as
@@ -251,13 +266,13 @@
   text-overflow: ellipsis;
 }
 
-/* The elapsed clock, centred in the header as the prototype's `.topbar-center`
-   is. Mono and muted so it reads as telemetry, not as a control; absent below
-   860 px, where the header runs out of horizontal room. */
+/* The elapsed clock, centred in the header's middle grid lane as the
+   prototype's `.topbar-center` is. Mono and muted so it reads as telemetry,
+   not as a control; absent below 860 px, where the header runs out of
+   horizontal room. */
 .room-clock {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
+  grid-column: 2;
+  grid-row: 1;
   display: flex;
   align-items: center;
   gap: var(--sp-3);
@@ -269,6 +284,7 @@
   /* The prototype's `.timer-badge` inherits normal leading, which is what puts
      its box at 16 px; the shell's body leading would make the clock taller. */
   line-height: normal;
+  white-space: nowrap;
 }
 
 .room-clock[hidden],
@@ -282,14 +298,22 @@
   border-left: 1px solid var(--border);
 }
 
+.room-header > #b-copy {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+}
+
 @media (max-width: 860px) {
+  .room-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
   .room-clock {
     display: none;
   }
-}
-
-.room-header .spacer {
-  flex: 1 1 auto;
+  .room-header > #b-copy {
+    grid-column: 2;
+  }
 }
 
 .room-body {
@@ -401,6 +425,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: opacity 120ms ease;
 }
 
 #tiles > .tile .tile-flags {
@@ -694,11 +719,33 @@
   background: var(--glass);
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.25), inset 0 1px 0 var(--rim);
   backdrop-filter: blur(18px);
-  transition: opacity var(--dur-fast) var(--ease-slow);
+  transition: opacity 120ms ease;
 }
 
 #tiles:fullscreen.hud-idle .fs-hud {
   opacity: 0;
+  pointer-events: none;
+}
+
+/* The annotation toolbar rides the share and fades with the HUD in fullscreen;
+   hovering or dragging it holds it awake (room.ts clears the idle timer). */
+#tiles:fullscreen.hud-idle .ann-bar {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Idle fullscreen is the picture alone: the pen palette (reparented into
+   #tiles by pen.ts), its text host, the ink input layer and the tile name
+   plate fade with the HUD and return on the next pointer move. A first click
+   wakes the chrome instead of drawing through an invisible palette. */
+#tiles:fullscreen.hud-idle #pen-dock,
+#tiles:fullscreen.hud-idle .pen-text-host,
+#tiles:fullscreen.hud-idle .tile-name {
+  opacity: 0;
+  pointer-events: none;
+}
+
+#tiles:fullscreen.hud-idle .pen-canvas {
   pointer-events: none;
 }
 
@@ -754,7 +801,9 @@
 
 .panel-tab {
   height: 30px;
-  padding: 0 var(--sp-3);
+  min-width: 0;
+  flex: 1 1 0;
+  padding: 0 8px;
   border: 0;
   border-radius: 999px;
   background: transparent;
@@ -762,6 +811,9 @@
   font: inherit;
   font-size: 0.8rem;
   font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
 }
 
@@ -1149,7 +1201,7 @@
 
 /* The dock is dark in both themes, so its focus ring has to be light. */
 .controlbar .ctl:focus-visible {
-  outline-color: #ffffff;
+  outline-color: var(--focus);
 }
 
 /* -- settings --------------------------------------------------------------- */
@@ -1428,6 +1480,37 @@
   overflow: hidden;
   text-overflow: ellipsis;
   overflow-wrap: normal;
+}
+
+/* A full invitation URL or a long meeting code wraps inside the credential
+   box instead of spilling out of a fixed 44px line: the box grows by line and
+   the copy button stays aligned. */
+#share-room,
+#share-link,
+#invite-link {
+  display: flex;
+  align-items: center;
+  height: auto;
+  min-height: 44px;
+  padding-block: 6px;
+  line-height: 1.35;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* The meeting id is a code, not a URL: break it at any character so a long
+   hyphenated id fills its first line instead of wrapping early, and keep the
+   box clipping its own box if a caller ever fixes its height. A two-line id
+   at this compact size still fits the original 44px credential box. */
+#share-room {
+  overflow: hidden;
+  word-break: break-all;
+  padding-block: 3px;
+  font-size: 0.9rem;
+  line-height: 1.2;
 }
 
 .info-row .btn {
@@ -1869,6 +1952,7 @@
   color: #ffffff;
   white-space: nowrap;
   box-shadow: none;
+  transition: opacity 120ms ease;
 }
 
 .ann-bar.dragging {
@@ -2233,7 +2317,8 @@
 
 .breakout-inline input[type="number"] {
   width: 76px;
-  min-height: 36px;
+  height: 42px;
+  min-height: 42px;
   padding: 0 8px;
   border: 1.5px solid var(--border);
   border-radius: var(--radius-sm);
@@ -2341,10 +2426,40 @@
   background: var(--chrome-hi);
 }
 
+/* Active/selected dock controls (except mic/cam, whose aria-pressed="true"
+   means OFF) wear the active indigo. `.off` and `.sharing` stay signal red. */
+.controlbar .ctl.on,
+.controlbar .ctl:is(
+    #b-pen,
+    #b-whiteboard,
+    #b-people,
+    #b-chat,
+    #b-reaction,
+    #b-breakout,
+    #b-hand
+  )[aria-pressed="true"] {
+  background: var(--active);
+  color: var(--active-ink);
+  border-color: transparent;
+  box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px var(--active-ring);
+}
+
+.controlbar .ctl.on:hover:not(:disabled),
+.controlbar .ctl:is(
+    #b-pen,
+    #b-whiteboard,
+    #b-people,
+    #b-chat,
+    #b-reaction,
+    #b-breakout,
+    #b-hand
+  )[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--active-hover);
+}
+
 /* A live or off toggle is the flat signal red - bright face, white ink, a red
    ambient glow, no dark horizon. Leave is the exception below: it is the one
    irreversible control, so it keeps the reflective lacquer. */
-.controlbar .ctl.on,
 .controlbar .ctl.sharing,
 .controlbar .ctl.off {
   background: var(--red-bright);
@@ -2353,13 +2468,11 @@
   box-shadow: var(--red-bright-glow), 0 0 0 1px rgba(255, 30, 45, 0.35);
 }
 
-.controlbar .ctl.on:hover:not(:disabled),
 .controlbar .ctl.sharing:hover:not(:disabled),
 .controlbar .ctl.off:hover:not(:disabled) {
   background: var(--red-bright-hover);
 }
 
-.controlbar .ctl.on:active:not(:disabled),
 .controlbar .ctl.sharing:active:not(:disabled),
 .controlbar .ctl.off:active:not(:disabled) {
   background: var(--red-bright-active);
@@ -2378,12 +2491,12 @@
 }
 
 .controlbar .ctl:focus-visible {
-  outline-color: var(--red);
+  outline-color: var(--focus);
 }
 
 .controlbar .ctl .chat-badge {
-  background: var(--red-hi);
-  color: #ffffff;
+  background: #ffffff;
+  color: #000000;
 }
 
 .controlbar .divider {
@@ -2426,31 +2539,33 @@
   pointer-events: none;
 }
 
-/* The active tab/segment wears chrome with the red underline; the Stage's own
-   tools are a live toggle, so they wear the signal red instead. */
+/* Active/selected tabs, tools, toggles and the speaker ring wear indigo
+   --active (never red). The annotation bar (over the share) keeps its white
+   ink / dark wash, handled in the annotation section. */
 .wb-tool[aria-pressed="true"],
 .wb-width[aria-pressed="true"],
 .ann-tool[aria-pressed="true"],
 .ann-width[aria-pressed="true"] {
   background: var(--chrome);
   color: var(--text);
-  border-color: var(--red);
-  box-shadow: inset 0 1px 0 var(--rim), inset 0 -2px 0 var(--red);
+  border-color: var(--active);
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 -2px 0 var(--active);
 }
 
 .stage-tools .btn[aria-pressed="true"],
 .fs-hud .icon-btn[aria-pressed="true"] {
-  background: var(--red-bright);
-  color: #ffffff;
+  background: var(--active);
+  color: var(--active-ink);
   border-color: transparent;
-  box-shadow: var(--red-bright-glow);
+  box-shadow: 0 0 0 1px var(--active-ring);
 }
 
-/* The drawer's segmented tabs: active segment = chrome face + 2 px red base. */
+/* The drawer's segmented tabs: active segment = surface face, indigo ink and
+   a 2 px indigo base. */
 .panel-tab[aria-selected="true"] {
-  background: var(--chrome);
-  color: var(--text);
-  box-shadow: inset 0 1px 0 var(--rim), inset 0 -2px 0 var(--red);
+  background: var(--surface);
+  color: var(--active);
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 -2px 0 var(--active);
 }
 
 .tile {
@@ -2458,18 +2573,18 @@
 }
 
 .tile.speaking {
-  border-color: var(--red-hi);
-  box-shadow: 0 0 0 1.5px var(--red-hi), var(--shadow-1);
+  border-color: var(--active);
+  box-shadow: 0 0 0 1.5px var(--active), var(--shadow-1);
 }
 
 .stage-head .pulse-dot,
 .room-meta .pulse-dot {
-  background: var(--red-hi);
+  background: var(--red-bright);
 }
 
 .wb-swatch[aria-pressed="true"],
 .ann-swatch[aria-pressed="true"] {
-  outline-color: var(--red);
+  outline-color: var(--active);
 }
 
 /* ===== REDESIGN PARITY LAYER (Sprint 2, Track B) =====
@@ -2598,7 +2713,7 @@
 /* Off is not a fill: the pill keeps its chrome and wears a dashed red hairline,
    which is the redesign's "this device is live but muted" face. */
 .controlbar .split-ctl.off {
-  border: 1px dashed color-mix(in srgb, var(--red) 65%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--red-bright) 70%, transparent);
 }
 
 .controlbar .split-ctl .ctl {
@@ -2617,7 +2732,7 @@
 .controlbar .split-ctl.off .ctl,
 .controlbar .split-ctl.off .ctl:hover:not(:disabled) {
   background: transparent;
-  color: var(--red-hi);
+  color: var(--red-bright);
 }
 
 .controlbar .split-ctl .caret-btn {
@@ -2645,7 +2760,10 @@
 /* -- 3. tiles: silver light face, metallic edge, breathing speaker ring ----- */
 
 /* The redesign's stage wrap is the metal surface, not the old black stage; the
-   tiles and the dock float on it in both themes. */
+   room shell behind the member HUD banner uses the same metal so no black
+   band shows between the header and the body, and the tiles and the dock float
+   on it in both themes. */
+.view-room,
 .room-body { background: var(--stage-metal); }
 
 #tiles > .tile {
@@ -2696,8 +2814,8 @@
 #tiles > .tile .avatar[hidden] { display: none !important; }
 
 #tiles > .tile.speaking {
-  border-color: var(--red-hi);
-  box-shadow: 0 0 0 1.5px var(--red-hi), var(--shadow-1);
+  border-color: var(--active);
+  box-shadow: 0 0 0 1.5px var(--active), var(--shadow-1);
 }
 
 /* The ring keeps its static outer glow and breathes with a compositor-only
@@ -2708,7 +2826,7 @@
   position: absolute;
   inset: 0;
   z-index: 2;
-  border: 2px solid var(--red-hi);
+  border: 2px solid var(--active);
   border-radius: inherit;
   pointer-events: none;
   opacity: 0.95;
@@ -2870,14 +2988,14 @@
 .stage-head.share-top .stage-tools .icon-btn:hover:not(:disabled) { background: var(--surface-2); }
 
 .stage-head.share-top .stage-tools .icon-btn[aria-pressed="true"] {
-  background: var(--red-bright);
-  color: #ffffff;
+  background: var(--active);
+  color: var(--active-ink);
   border-color: transparent;
-  box-shadow: var(--red-bright-glow);
+  box-shadow: 0 0 0 1px var(--active-ring);
 }
 
 .stage-head.share-top .stage-tools .icon-btn[aria-pressed="true"]:hover:not(:disabled) {
-  background: var(--red-bright-hover);
+  background: var(--active-hover);
 }
 
 .ann-author {
@@ -2919,7 +3037,7 @@
 
 .breakout-toast.toast-float {
   position: fixed;
-  top: 64px;
+  top: calc(var(--breakout-hud-bottom, 0px) + 8px);
   left: 50%;
   transform: translateX(-50%);
   margin: 0;
@@ -2998,25 +3116,28 @@
   position: absolute;
   left: 50%;
   bottom: 84px;
-  transform: translateX(-195px);
-  width: 310px;
-  max-width: calc(100vw - 32px);
+  transform: translateX(-50%);
+  width: min(310px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
   padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   z-index: 45;
   border-radius: 16px;
-  background: var(--surface-elevated);
+  background: var(--surface);
+  color: var(--text);
   border: 1px solid var(--border-strong);
-  backdrop-filter: blur(22px);
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), inset 0 1px 0 var(--rim);
+  backdrop-filter: none;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.3), 0 0 0 1px var(--border);
   animation: slowPopUpPopover var(--dur-slow) var(--ease-slow);
 }
 
 @keyframes slowPopUpPopover {
-  from { opacity: 0; transform: translateX(-195px) translateY(12px) scale(0.97); }
-  to { opacity: 1; transform: translateX(-195px) translateY(0) scale(1); }
+  from { opacity: 0; transform: translateX(-50%) translateY(12px) scale(0.97); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
 }
 
 .device-popover .field-label { margin: 0; }
@@ -3025,9 +3146,15 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 128px;
+  max-height: min(200px, 26vh);
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }
+
+.dev-list::-webkit-scrollbar { width: 8px; }
+.dev-list::-webkit-scrollbar-track { background: transparent; }
+.dev-list::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
 
 .dev-item {
   display: flex;
@@ -3037,7 +3164,7 @@
   border: 0;
   border-radius: 10px;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text);
   font: inherit;
   font-size: 12.5px;
   text-align: left;
@@ -3046,7 +3173,7 @@
 }
 
 .dev-item:hover { background: var(--surface-2); color: var(--text); }
-.dev-item.on { background: var(--surface-2); color: var(--text); font-weight: 600; }
+.dev-item.on { background: var(--active-soft); color: var(--text); font-weight: 600; }
 .dev-item svg { width: 15px; height: 15px; flex: none; }
 .dev-item .dev-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -3064,7 +3191,7 @@
   justify-content: space-between;
   gap: 8px;
   font-size: 12.5px;
-  color: var(--text-muted);
+  color: var(--text);
 }
 
 .dev-foot {
@@ -3107,20 +3234,20 @@
 }
 
 .switch.on {
-  background: var(--red-bright);
+  background: var(--active);
   border-color: transparent;
-  box-shadow: var(--red-bright-glow);
+  box-shadow: 0 0 0 1px var(--active-ring);
 }
 
 .switch.on:hover {
-  background: var(--red-bright-hover);
+  background: var(--active-hover);
 }
 
 .switch.on:active {
-  background: var(--red-bright-active);
+  background: var(--active-hover);
 }
 
-.switch.on::after { transform: translateX(18px); background: #ffffff; }
+.switch.on::after { transform: translateX(18px); background: var(--active-ink); }
 
 /* -- 8. lobby mercury orb --------------------------------------------------- */
 
@@ -3243,4 +3370,195 @@
 .wb-toolbar .icon-btn svg {
   width: 17px;
   height: 17px;
+}
+
+/* ===== SPRINT 3 (Track B): compact lobby math, solo tile, active swatches === */
+
+/* AU-P2-06: at 1280x800 the Welcome and Share views fit without scrolling:
+   tightened vertical rhythm so the primary actions sit above the fold. The
+   parity/audit viewports (390x844, 820x834, 1440x900) are untouched. */
+@media (max-height: 840px) and (min-width: 1000px) {
+  #view-welcome,
+  #view-share {
+    padding: 20px var(--sp-5);
+  }
+  #view-welcome .welcome-hero,
+  #view-share .welcome-hero {
+    margin-bottom: 16px;
+  }
+  #view-welcome .welcome-hero .hero-mark,
+  #view-share .welcome-hero .hero-mark {
+    width: 48px;
+    height: 48px;
+    margin-bottom: 8px;
+  }
+  #view-welcome .welcome-hero .hero-mark svg,
+  #view-share .welcome-hero .hero-mark svg {
+    width: 48px;
+    height: 48px;
+  }
+  .welcome-hero .eyebrow {
+    margin-bottom: 6px;
+    padding: 2px 10px;
+  }
+  .welcome-hero h1,
+  #view-share .welcome-hero h1 {
+    font-size: 1.9rem;
+    margin-bottom: 8px;
+  }
+  .welcome-hero .muted {
+    margin-bottom: 8px;
+    line-height: 1.45;
+  }
+  .portal-grid {
+    gap: 16px;
+  }
+  .portal-grid > .card {
+    padding: 20px 24px;
+  }
+  .portal-grid > .card > h2:first-child {
+    padding-bottom: 10px;
+    margin-bottom: 14px;
+  }
+  .portal-grid .field,
+  .portal-grid .field-name {
+    margin-bottom: 10px;
+  }
+  .portal-grid .info-block + .info-block {
+    margin-top: 10px;
+  }
+  .portal-grid .field > span,
+  .portal-grid .field-head {
+    margin-bottom: 4px;
+  }
+  .portal-grid .hint {
+    margin-top: 4px;
+  }
+  .portal-grid .info-label {
+    margin-bottom: 4px;
+  }
+  .portal-grid p {
+    margin-bottom: 8px;
+  }
+  #view-share .qr-frame {
+    padding: 10px;
+  }
+  #view-share #share-qr {
+    width: 150px;
+    height: 150px;
+  }
+  /* The Share dashboard carries a QR, credentials and (optional) passcode in
+     the invite URL: trim its own bottom rhythm a little further so even a
+     passcode-bearing link keeps the whole view inside an 800 px viewport. */
+  #view-share {
+    padding-bottom: 6px;
+  }
+  #view-share .portal-grid > .card {
+    padding-top: 18px;
+    padding-bottom: 18px;
+  }
+}
+
+/* AU-P3-11: one solo gallery tile keeps the 16:9 frame instead of stretching
+   to the stage height. (#tiles also holds the fullscreen HUD, so "solo" is
+   "no second .tile sibling", not :only-child.) The viewport-height term keeps
+   the tile, the empty-state prompt below it (shown while alone) and the dock
+   inside an 800 px viewport: 100vh - 330px of height is the room left for
+   the tile at 16:9 (measured overhead is ~321px at 1280x800). */
+#tiles[data-layout="gallery"]:not(:has(> .tile ~ .tile)) > .tile {
+  width: min(100%, 960px, calc((100vh - 330px) * 16 / 9));
+  aspect-ratio: 16 / 9;
+  height: auto;
+  max-height: 640px;
+  justify-self: center;
+  align-self: center;
+}
+
+/* Selected whiteboard swatch carries the active indigo ring. */
+.wb-swatch[aria-pressed="true"] {
+  outline: 2px solid var(--active);
+  outline-offset: 2px;
+}
+
+/* The host's share-policy toggle (only when narrowed to host-only) is a
+   selected state, so it wears the active indigo rather than a red CTA. */
+.panel-share .btn[aria-pressed="true"] {
+  background: var(--active);
+  color: var(--active-ink);
+  border-color: transparent;
+  box-shadow: 0 0 0 1px var(--active-ring);
+}
+
+.panel-share .btn[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--active-hover);
+  color: var(--active-ink);
+}
+
+/* ===== WAVE 1: Breakout guest keeps the meeting dock inside 100vh =====
+ * At desktop widths (>=900px, where the meeting shell is a single viewport
+ * layout and the panel sits in its own column), the guest Breakout view adds
+ * the member HUD pill and a room banner above the stage. Without a fixed shell
+ * those rows plus the solo tile pushed the 64px controlbar-wrap below the
+ * 800px fold. Lock the desktop shell to the viewport and let the flex chain
+ * (.view-room -> .room-body -> grid row -> .stage -> #tiles) absorb the
+ * remaining height, so the dock is pinned to the bottom. Narrow viewports keep
+ * the page's normal overflow/scroll escape hatch, which the stacked panel and
+ * its long lists need. */
+@media (min-width: 900px) {
+  body[data-view="view-room"] #main {
+    height: 100vh;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  body[data-view="view-room"] .view-room {
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  .room-body {
+    flex: 1 1 0;
+  }
+
+  .stage {
+    min-height: 0;
+  }
+
+  #tiles {
+    flex: 1 1 0;
+  }
+}
+
+/* The banner is a flex item inside .stage (which already supplies the 12px
+   gap); the base paragraph margin would add another 12px to the reserved
+   height and make the --solo-banner-overhead budget wrong. */
+#room-banner {
+  margin: 0;
+}
+
+/* The solo gallery tile's 330px budget assumed neither the 40px breakout HUD
+   (+10px top margin = 50px) nor the 39px room banner (+12px stage gap = 51px).
+   Subtract each extra row while it is visible so the tile shrinks with the
+   reserved space instead of overflowing the stage and pushing the dock out. */
+.view-room {
+  --solo-hud-overhead: 0px;
+  --solo-banner-overhead: 0px;
+}
+
+.view-room:has(#breakout-hud:not([hidden])) {
+  --solo-hud-overhead: 50px;
+}
+
+.view-room:has(#room-banner:not([hidden])) {
+  --solo-banner-overhead: 51px;
+}
+
+.view-room:has(#breakout-hud:not([hidden]), #room-banner:not([hidden]))
+  #tiles[data-layout="gallery"]:not(:has(> .tile ~ .tile))
+  > .tile {
+  width: min(
+    100%,
+    960px,
+    calc((100vh - 330px - var(--solo-hud-overhead) - var(--solo-banner-overhead)) * 16 / 9)
+  );
 }

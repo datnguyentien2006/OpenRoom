@@ -33,7 +33,7 @@ export const STATE_DESCRIPTIONS: Array<[string, string]> = [
   ["meeting-speaker", "Two participants, speaker layout"],
   ["meeting-people", "Participants panel open over the stage"],
   ["meeting-invite", "In-meeting invite: the link and its QR code"],
-  ["meeting-more", "Overflow menu of controls that are not wired yet"],
+  ["meeting-more", "Overflow menu with the enabled Settings row"],
   ["meeting-leave", "Leave confirmation"],
   ["meeting-capture-failed", "In a meeting without a local camera: the reason is shown"],
   ["settings", "Settings screen"],

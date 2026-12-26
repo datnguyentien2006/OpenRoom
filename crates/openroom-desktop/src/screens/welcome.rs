@@ -95,10 +95,18 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         .push(crate::ui::mercury::mercury_layer(tokens))
         .push(
             iced::widget::scrollable(
-                container(body)
-                    .id(welcome_content_id())
-                    .max_width(880.0)
-                    .padding([size::S4, size::S6]),
+                // The 880 px column stays centred at every window width; the
+                // full-width wrapper is what carries the centring so the narrow
+                // screen never pins the content to the left edge.
+                container(
+                    container(body)
+                        .id(welcome_content_id())
+                        .max_width(880.0)
+                        .width(Length::Fill)
+                        .padding([size::S4, size::S6]),
+                )
+                .width(Length::Fill)
+                .center_x(Length::Fill),
             )
             .id(welcome_body_id())
             .width(Length::Fill)

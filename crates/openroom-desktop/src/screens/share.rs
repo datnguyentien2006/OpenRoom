@@ -121,9 +121,16 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     frame(
         tokens,
         app,
-        container(body)
-            .max_width(880.0)
-            .padding([size::S4, size::S6]),
+        // The 880 px content column is centred in the full window width.
+        container(
+            container(body)
+                .max_width(880.0)
+                .width(Length::Fill)
+                .padding([size::S4, size::S6]),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill),
     )
 }
 

@@ -366,7 +366,12 @@ mod imp {
             // pump acts on, this only makes sure it stops blocking to see it.
             unsafe { PostThreadMessageW(self.thread_id, WAKE_MESSAGE, 0, 0) };
             if let Some(join) = self.join.take() {
-                let _ = join.join();
+                // The Shutdown command is queued and the thread woken above;
+                // do not block the UI thread joining the overlay thread's
+                // window teardown. Detaching lets that thread run its own
+                // cleanup and exit. The start-failure path in `start` still
+                // joins because there is no running overlay there.
+                drop(join);
             }
         }
     }

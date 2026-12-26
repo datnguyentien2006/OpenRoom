@@ -130,6 +130,7 @@
 input[type="text"],
 input[type="password"],
 input[type="url"],
+input[type="number"],
 select {
   width: 100%;
   min-height: var(--control-h);
@@ -148,6 +149,13 @@ select {
   min-height: 42px;
   padding: 0 var(--sp-3);
   font-size: 0.9rem;
+}
+
+/* Numeric fields (breakout room count, close countdown) share the select's
+   42 px control height so dialogs never mix 36/42/44 px rows. */
+input[type="number"] {
+  height: 42px;
+  min-height: 42px;
 }
 
 /* Room IDs and passcodes are copied by eye as often as by clipboard: they get
@@ -522,17 +530,18 @@ dialog.overlay::backdrop {
   overflow-y: auto;
 }
 
-/* The quick-device popover surface from the redesign (310 px): a glass card a
-   screen can float above the dock. No markup hosts one in the web shell yet;
-   the surface is defined so a popover lands on the design when it arrives. */
+/* The quick-device popover surface (310 px, centred and clamped to the
+   viewport by screens.css): an opaque high-contrast card a screen floats above
+   the dock, with no blur reliance. */
 .device-popover {
-  width: 310px;
+  width: min(310px, calc(100vw - 24px));
   padding: 14px;
   border: 1px solid var(--border-strong);
   border-radius: 16px;
-  background: var(--glass);
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.1), inset 0 1px 0 var(--rim);
-  backdrop-filter: blur(22px);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28), inset 0 1px 0 var(--rim);
+  backdrop-filter: none;
 }
 
 .dialog-card h2 {
@@ -560,11 +569,11 @@ dialog.overlay::backdrop {
   height: 20px;
 }
 
-/* Pressed is inverted, not tinted: the palette has no tint to give it. */
+/* Pressed is filled with the active indigo, never red. */
 .icon-btn[aria-pressed="true"] {
-  background: var(--text);
-  border-color: var(--text);
-  color: var(--bg);
+  background: var(--active);
+  border-color: var(--active);
+  color: var(--active-ink);
 }
 
 /* -- spinner ---------------------------------------------------------------- */
@@ -593,19 +602,19 @@ dialog.overlay::backdrop {
    red ambient glow - no reflective horizon. The only lacquer left in the app
    is Leave (#b-leave, #b-leave-confirm). */
 .btn {
-  background: var(--red-bright);
-  color: #ffffff;
+  background: var(--cta);
+  color: var(--cta-ink);
   border-color: transparent;
   box-shadow: var(--red-bright-glow), 0 4px 14px rgba(255, 30, 45, 0.28);
 }
 
 .btn:hover:not(:disabled) {
-  background: var(--red-bright-hover);
+  background: var(--cta-hover);
   filter: none;
 }
 
 .btn:active:not(:disabled):not(.btn-secondary):not(.btn-ghost) {
-  background: var(--red-bright-active);
+  background: var(--cta-active);
 }
 
 .btn-secondary {
@@ -633,7 +642,8 @@ dialog.overlay::backdrop {
 }
 
 .btn-danger {
-  background: var(--red-bright);
+  background: var(--cta);
+  color: var(--cta-ink);
 }
 
 /* Leaving is the one irreversible click: it keeps the reflective lacquer. */

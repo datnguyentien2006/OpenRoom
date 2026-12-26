@@ -167,18 +167,66 @@ pub fn lacquer_hi(t: Tokens) -> Background {
     ])
 }
 
-/// The bright signal red: the face of every red control that is *not* Leave.
-/// One clean vivid red with no dark horizon stripe.
-pub fn bright(t: Tokens) -> Background {
+/// The contrast-safe primary CTA face (web `--cta`): a vivid signal red
+/// deep enough that white ink clears 4.5:1 in both modes. The brighter
+/// `red_bright` stays for the off device glyphs and live signals, which do
+/// not carry small text.
+pub fn cta(t: Tokens) -> Background {
     vertical(&[
-        (0.0, color(t.red_bright_hover)),
-        (0.5, color(t.red_bright)),
-        (1.0, color(t.red_bright_active)),
+        (0.0, color(t.cta_hover)),
+        (0.5, color(t.cta)),
+        (1.0, color(t.cta_active)),
     ])
 }
 
-pub fn bright_hi(t: Tokens) -> Background {
-    vertical(&[(0.0, color(t.red_bright_hover)), (1.0, color(t.red_bright))])
+/// The CTA under the pointer: the hover face over the base fill.
+pub fn cta_hi(t: Tokens) -> Background {
+    vertical(&[(0.0, color(t.cta_hover)), (1.0, color(t.cta))])
+}
+
+/// The flat indigo selected/active face (light `#4655D5`, dark `#6372F1`).
+pub fn indigo(t: Tokens) -> Background {
+    Background::Color(color(t.indigo))
+}
+
+/// An indigo-selected control face: indigo fill, the mode's contrast-safe ink
+/// ([`Tokens::on_indigo`]), hover on `indigo_hi`. Disabled keeps the greyed
+/// surface the other buttons use so a dead control never reads as active.
+fn indigo_select(t: Tokens, status: button::Status, radius: f32) -> button::Style {
+    match status {
+        button::Status::Disabled => button_style(
+            Background::Color(color(t.surface_2)),
+            color(t.text_muted),
+            Border::default().rounded(radius),
+            Shadow::default(),
+        ),
+        button::Status::Hovered | button::Status::Pressed => button_style(
+            Background::Color(color(t.indigo_hi)),
+            color(t.on_indigo),
+            Border {
+                color: color(t.indigo_hi),
+                width: size::BORDER_HAIRLINE,
+                radius: Radius::from(radius),
+            },
+            Shadow::default(),
+        ),
+        button::Status::Active => button_style(
+            Background::Color(color(t.indigo)),
+            color(t.on_indigo),
+            Border {
+                color: color(t.indigo),
+                width: size::BORDER_HAIRLINE,
+                radius: Radius::from(radius),
+            },
+            Shadow::default(),
+        ),
+    }
+}
+
+/// The indigo selected face for a shape control (breakout chips, pen tools):
+/// the same fill and ink as a selected segment, at the input/control radius.
+pub fn selected(t: Tokens, status: button::Status) -> button::Style {
+    indigo_select(t, status, size::RADIUS_XS)
 }
 
 // -- surfaces ----------------------------------------------------------------
@@ -404,7 +452,7 @@ pub fn speaking_card(t: Tokens) -> container::Style {
         background: Some(tile_video(t)),
         text_color: Some(tile_ink(t)),
         border: Border {
-            color: color(t.red_hi),
+            color: color(t.indigo),
             width: 2.5,
             radius: Radius::from(size::RADIUS_XL),
         },
@@ -553,12 +601,12 @@ pub fn pulse_dot(t: Tokens) -> container::Style {
     }
 }
 
-/// The 2 px red accent under the active segmented tab (the prototype's
+/// The 2 px indigo accent under the active segmented tab (the prototype's
 /// `.seg-tab.on` inset shadow, drawn as its own rule because iced borders are
 /// one colour on all four edges).
 pub fn tab_accent(t: Tokens) -> container::Style {
     container::Style {
-        background: Some(Background::Color(color(t.red))),
+        background: Some(Background::Color(color(t.indigo))),
         ..container::Style::default()
     }
 }
@@ -624,32 +672,32 @@ fn lacquer_shadow(t: Tokens) -> Shadow {
     }
 }
 
-/// The bright red's edge and glow: no dark horizon, just a clean rim and a
+/// The CTA's edge and glow: a clean rim in the active CTA tone and a matching
 /// red ambient shadow.
-fn bright_style(t: Tokens, hovered: bool) -> (Background, Color, Border, Shadow) {
-    let bg = if hovered { bright_hi(t) } else { bright(t) };
+fn cta_style(t: Tokens, hovered: bool) -> (Background, Color, Border, Shadow) {
+    let bg = if hovered { cta_hi(t) } else { cta(t) };
     let border = Border {
-        color: color(t.red_bright_active),
+        color: color(t.cta_active),
         width: size::BORDER_HAIRLINE,
         radius: Radius::from(size::RADIUS_XS),
     };
     let shadow = Shadow {
         color: Color {
             a: 0.45,
-            ..color(t.red_bright)
+            ..color(t.cta)
         },
         offset: Vector::new(0.0, 4.0),
         blur_radius: 14.0,
     };
-    (bg, Color::WHITE, border, shadow)
+    (bg, color(t.cta_ink), border, shadow)
 }
 
-/// The one filled button in a view: the bright signal red, white ink.
+/// The one filled button in a view: the contrast-safe CTA face, white ink.
 ///
-/// Hover and press brighten the lacquer ([`lacquer_hi`]); iced has no CSS
-/// `filter`, so the highlight stop moves instead. Disabled greys the fill and
-/// keeps the ink, so a disabled button still reads as a button rather than as a
-/// hole in the layout.
+/// Hover and press move to the CTA hover stops ([`cta_hi`]); iced has no CSS
+/// `filter`, so the stops move instead. Disabled greys the fill and keeps the
+/// ink, so a disabled button still reads as a button rather than as a hole in
+/// the layout.
 pub fn filled(t: Tokens, status: button::Status) -> button::Style {
     match status {
         button::Status::Disabled => button_style(
@@ -659,11 +707,11 @@ pub fn filled(t: Tokens, status: button::Status) -> button::Style {
             Shadow::default(),
         ),
         button::Status::Hovered | button::Status::Pressed => {
-            let (bg, ink, border, shadow) = bright_style(t, true);
+            let (bg, ink, border, shadow) = cta_style(t, true);
             button_style(bg, ink, border, shadow)
         }
         button::Status::Active => {
-            let (bg, ink, border, shadow) = bright_style(t, false);
+            let (bg, ink, border, shadow) = cta_style(t, false);
             button_style(bg, ink, border, shadow)
         }
     }
@@ -709,6 +757,11 @@ pub fn quiet(t: Tokens, status: button::Status) -> button::Style {
 }
 
 /// A 40 px circular control over the meeting dock, on the glass bar.
+///
+/// `on` is the neutral face; `on == false` is the pressed/active toggle (hand
+/// raised, a picker open, the pen armed, the whiteboard up) and spends the
+/// semantic indigo with its contrast-safe ink — never red. Only Leave's
+/// lacquer and the bright-red primary/danger faces are red.
 pub fn dock_button(t: Tokens, status: button::Status, on: bool) -> button::Style {
     // A disabled dock control is the strict "muted by host" state: the mic is the
     // host's until they release it, so it must not read as a red button that would
@@ -719,6 +772,24 @@ pub fn dock_button(t: Tokens, status: button::Status, on: bool) -> button::Style
             Background::Color(color(t.surface_2)),
             color(t.text_muted),
             Border::default().rounded(999.0),
+        ),
+        (button::Status::Hovered | button::Status::Pressed, false) => (
+            Background::Color(color(t.indigo_hi)),
+            color(t.on_indigo),
+            Border {
+                color: color(t.indigo_hi),
+                width: size::BORDER_HAIRLINE,
+                radius: Radius::from(999.0),
+            },
+        ),
+        (_, false) => (
+            Background::Color(color(t.indigo)),
+            color(t.on_indigo),
+            Border {
+                color: color(t.indigo),
+                width: size::BORDER_HAIRLINE,
+                radius: Radius::from(999.0),
+            },
         ),
         (button::Status::Hovered | button::Status::Pressed, true) => (
             chrome_hi(t),
@@ -734,12 +805,61 @@ pub fn dock_button(t: Tokens, status: button::Status, on: bool) -> button::Style
                 radius: Radius::from(999.0),
             },
         ),
-        (button::Status::Hovered | button::Status::Pressed, false) => {
-            (bright_hi(t), Color::WHITE, Border::default().rounded(999.0))
-        }
-        (_, false) => (bright(t), Color::WHITE, Border::default().rounded(999.0)),
     };
     button_style(bg, ink, border, Shadow::default())
+}
+
+/// A dock control that is a live signal (this seat is sharing its screen):
+/// the bright signal red face with white ink, matching the web dock's
+/// `.ctl.sharing`, never the indigo selected face used by ordinary toggles.
+pub fn dock_live(t: Tokens, status: button::Status) -> button::Style {
+    let (bg, ink, border) = match status {
+        button::Status::Disabled => (
+            Background::Color(color(t.surface_2)),
+            color(t.text_muted),
+            Border::default().rounded(999.0),
+        ),
+        button::Status::Hovered => (
+            Background::Color(color(t.red_bright_hover)),
+            Color::WHITE,
+            Border {
+                color: color(t.red_bright_hover),
+                width: size::BORDER_HAIRLINE,
+                radius: Radius::from(999.0),
+            },
+        ),
+        button::Status::Pressed => (
+            Background::Color(color(t.red_bright_active)),
+            Color::WHITE,
+            Border {
+                color: color(t.red_bright_active),
+                width: size::BORDER_HAIRLINE,
+                radius: Radius::from(999.0),
+            },
+        ),
+        button::Status::Active => (
+            Background::Color(color(t.red_bright)),
+            Color::WHITE,
+            Border {
+                color: color(t.red_bright),
+                width: size::BORDER_HAIRLINE,
+                radius: Radius::from(999.0),
+            },
+        ),
+    };
+    let shadow = if matches!(status, button::Status::Disabled) {
+        Shadow::default()
+    } else {
+        Shadow {
+            color: Color {
+                a: 0.45,
+                ..color(t.red_bright)
+            },
+            offset: Vector::new(0.0, 0.0),
+            blur_radius: 14.0,
+        }
+    };
+    button_style(bg, ink, border, shadow)
 }
 
 /// The Leave control: the one red button that keeps the deep reflective
@@ -754,27 +874,13 @@ pub fn dock_leave(t: Tokens, status: button::Status) -> button::Style {
 }
 
 /// A segmented control: the Stage's fit buttons, its fullscreen toggle, and the
-/// stats toggle. The mode in force is chrome with the red underline the
-/// prototype draws under an active tab; the other options are a quiet neutral.
-/// Unlike [`dock_button`], an unselected segment is **not** red-filled — red is
-/// reserved for a control that is *doing* something (a muted mic, Leave), never
-/// for the option that is merely not in force.
+/// stats toggle. The mode in force is the semantic indigo chip with its
+/// contrast-safe ink; the other options are a quiet neutral. An unselected
+/// segment is **never** red-filled — red is reserved for the primary CTA, danger
+/// and Leave (which keeps the lacquer), never for an inactive option.
 pub fn segment(t: Tokens, status: button::Status, active: bool) -> button::Style {
     if active {
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => chrome_hi(t),
-            _ => chrome(t),
-        };
-        let border = Border {
-            color: color(t.red),
-            width: size::BORDER_HAIRLINE,
-            radius: Radius::from(999.0),
-        };
-        let ink = match status {
-            button::Status::Disabled => color(t.text_muted),
-            _ => color(t.text),
-        };
-        button_style(bg, ink, border, Shadow::default())
+        indigo_select(t, status, 999.0)
     } else {
         let (bg, ink) = match status {
             button::Status::Hovered | button::Status::Pressed => {
@@ -833,7 +939,9 @@ pub fn split_main(t: Tokens, status: button::Status, off: bool) -> button::Style
     };
     let ink = match status {
         button::Status::Disabled => color(t.text_muted),
-        _ if off => color(t.red_hi),
+        // The off glyph is the bright signal red (critical: mic muted, camera
+        // stopped), never the dark lacquer that belongs to Leave alone.
+        _ if off => color(t.red_bright),
         _ => color(t.text),
     };
     button::Style {
@@ -872,11 +980,11 @@ pub fn split_hairline(t: Tokens) -> container::Style {
 }
 
 /// The count badge pinned to an icon-only control (the prototype's
-/// `.badge-num`): the lacquer pill, white numerals.
+/// `.badge-num`): the semantic indigo pill with the mode's contrast-safe ink.
 pub fn count_badge(t: Tokens) -> container::Style {
     container::Style {
-        background: Some(Background::Color(color(t.red))),
-        text_color: Some(Color::WHITE),
+        background: Some(Background::Color(color(t.indigo))),
+        text_color: Some(color(t.on_indigo)),
         border: Border::default().rounded(999.0),
         ..container::Style::default()
     }
@@ -894,11 +1002,12 @@ pub fn meter_track(t: Tokens) -> container::Style {
     }
 }
 
-/// The meter's filled portion, in the Deep Red signal colour: the level reads
-/// as the same live red the active controls use, not as another grey.
+/// The meter's filled portion, in the semantic indigo selection colour: the
+/// level reads as the same active hue the selected controls use, not as a
+/// danger/recording red.
 pub fn meter_fill(t: Tokens) -> container::Style {
     container::Style {
-        background: Some(Background::Color(color(t.red_hi))),
+        background: Some(Background::Color(color(t.indigo))),
         border: Border::default().rounded(999.0),
         ..container::Style::default()
     }
@@ -906,10 +1015,11 @@ pub fn meter_fill(t: Tokens) -> container::Style {
 
 // -- inputs ------------------------------------------------------------------
 
-/// A text field: `--surface-subtle` fill, hairline, focus darkens the border.
+/// A text field: `--surface-subtle` fill, hairline, focus takes the indigo
+/// border and selection tint.
 pub fn field(t: Tokens, status: text_input::Status) -> text_input::Style {
     let (border_color, width) = match status {
-        text_input::Status::Focused { .. } => (color(t.red), size::BORDER_STRONG),
+        text_input::Status::Focused { .. } => (color(t.indigo), size::BORDER_STRONG),
         text_input::Status::Hovered => (color(t.border_strong), size::BORDER_HAIRLINE),
         text_input::Status::Disabled => (color(t.border), size::BORDER_HAIRLINE),
         text_input::Status::Active => (color(t.border), size::BORDER_HAIRLINE),
@@ -924,7 +1034,7 @@ pub fn field(t: Tokens, status: text_input::Status) -> text_input::Style {
         icon: color(t.text_muted),
         placeholder: color(t.text_muted),
         value: color(t.text),
-        selection: color(t.red),
+        selection: color(t.selection),
     }
 }
 
@@ -937,12 +1047,16 @@ pub fn toggle(t: Tokens, status: checkbox::Status) -> checkbox::Style {
     };
     checkbox::Style {
         background: if checked {
-            // A checked switch is "on", not "Leave": bright signal red.
-            bright(t)
+            // A checked switch is "on"/selected: semantic indigo, never red.
+            indigo(t)
         } else {
             Background::Color(color(t.surface))
         },
-        icon_color: Color::WHITE,
+        icon_color: if checked {
+            color(t.on_indigo)
+        } else {
+            color(t.text_muted)
+        },
         border: Border {
             color: match status {
                 checkbox::Status::Hovered { .. } => color(t.border_dark),
@@ -1056,17 +1170,50 @@ mod tests {
     }
 
     #[test]
-    fn the_filled_button_hover_brightens_the_red_in_both_modes() {
+    fn the_filled_button_hover_moves_to_the_cta_hover_face_in_both_modes() {
         for t in [LIGHT, DARK] {
             let active = filled(t, button::Status::Active);
             let hovered = filled(t, button::Status::Hovered);
-            assert_eq!(active.background, Some(bright(t)));
-            assert_eq!(hovered.background, Some(bright_hi(t)));
+            assert_eq!(active.background, Some(cta(t)));
+            assert_eq!(hovered.background, Some(cta_hi(t)));
             assert_ne!(active.background, hovered.background);
-            // White ink on the lacquer in both rest and hover, so contrast
+            // White CTA ink on the CTA face in both rest and hover, so contrast
             // cannot regress on the change.
-            assert_eq!(active.text_color, Color::WHITE);
+            assert_eq!(active.text_color, color(t.cta_ink));
             assert_eq!(active.text_color, hovered.text_color);
+        }
+    }
+
+    #[test]
+    fn the_filled_cta_and_its_hover_states_clear_aa() {
+        for t in [LIGHT, DARK] {
+            for status in [
+                button::Status::Active,
+                button::Status::Hovered,
+                button::Status::Pressed,
+            ] {
+                let style = filled(t, status);
+                let ink = style.text_color;
+                assert_eq!(ink, color(t.cta_ink));
+                let Some(Background::Gradient(Gradient::Linear(linear))) = style.background else {
+                    panic!("the CTA face is not a gradient: {t:?}");
+                };
+                for stop in linear.stops.iter().flatten() {
+                    let ratio = contrast(stop.color, ink);
+                    assert!(
+                        ratio >= 4.5,
+                        "{t:?} {status:?}: CTA stop {:?} with ink is only {ratio:.2}:1",
+                        stop.color
+                    );
+                }
+            }
+            for face in [t.cta, t.cta_hover, t.cta_active] {
+                let ratio = contrast(color(face), color(t.cta_ink));
+                assert!(
+                    ratio >= 4.5,
+                    "{t:?}: CTA face {face:?} is only {ratio:.2}:1 with its ink"
+                );
+            }
         }
     }
 
@@ -1117,17 +1264,17 @@ mod tests {
             );
             assert_eq!(
                 tab_accent(t).background,
-                Some(Background::Color(color(t.red)))
+                Some(Background::Color(color(t.indigo)))
             );
         }
     }
 
     #[test]
-    fn the_meter_fill_is_the_signal_red_on_a_quieter_track() {
+    fn the_meter_fill_is_indigo_on_a_quieter_track() {
         for t in [LIGHT, DARK] {
             assert_eq!(
                 meter_fill(t).background,
-                Some(Background::Color(color(t.red_hi)))
+                Some(Background::Color(color(t.indigo)))
             );
             assert_eq!(
                 meter_track(t).background,
@@ -1188,17 +1335,98 @@ mod tests {
     #[test]
     fn only_leave_keeps_the_lacquer() {
         // The operator's rule: Leave is the one reflective dark-red control;
-        // every other red control is the bright signal red.
+        // primary CTAs and danger use the bright signal red, active toggles
+        // use the semantic indigo, and never the reverse.
         let leave = dock_leave(LIGHT, button::Status::Active);
         let toggle = dock_button(LIGHT, button::Status::Active, false);
         assert_eq!(leave.background, Some(lacquer(LIGHT)));
-        assert_eq!(toggle.background, Some(bright(LIGHT)));
+        assert_ne!(leave.background, Some(cta(LIGHT)));
+        // An active dock toggle is indigo, not red at all.
+        assert_eq!(
+            toggle.background,
+            Some(Background::Color(color(LIGHT.indigo)))
+        );
+        assert_eq!(toggle.text_color, color(LIGHT.on_indigo));
+        assert_ne!(toggle.background, Some(cta(LIGHT)));
         assert_ne!(leave.background, toggle.background);
-        // And the bright red has no dark horizon: its stops are all vivid.
+        // The primary CTA face is the contrast-safe CTA red with white ink.
         for t in [LIGHT, DARK] {
-            for stop in [t.red_bright, t.red_bright_hover, t.red_bright_active] {
-                assert!(stop[0] > 0xd0, "a bright-red stop is too dark: {stop:?}");
-            }
+            let cta_face = filled(t, button::Status::Active);
+            assert_eq!(cta_face.background, Some(cta(t)));
+            assert_eq!(cta_face.text_color, color(t.cta_ink));
+            // The signal red keeps its loud, text-free role (off glyphs/live).
+            assert!(
+                t.red_bright[0] > 0xd0,
+                "the signal red is too dark: {:?}",
+                t.red_bright
+            );
+            // Off device glyphs are the bright signal red, not the lacquer.
+            let off = split_main(t, button::Status::Active, true);
+            assert_eq!(off.text_color, color(t.red_bright));
+            assert_ne!(off.text_color, color(t.red));
+        }
+    }
+
+    #[test]
+    fn the_live_share_dock_spends_the_signal_red_not_indigo() {
+        for t in [LIGHT, DARK] {
+            let live = dock_live(t, button::Status::Active);
+            assert_eq!(
+                live.background,
+                Some(Background::Color(color(t.red_bright)))
+            );
+            assert_eq!(live.text_color, Color::WHITE);
+            assert_ne!(
+                live.background,
+                Some(Background::Color(color(t.indigo))),
+                "{t:?}: a live share must not wear the selected-indigo face"
+            );
+            assert_eq!(
+                dock_live(t, button::Status::Hovered).background,
+                Some(Background::Color(color(t.red_bright_hover)))
+            );
+            assert_eq!(
+                dock_live(t, button::Status::Pressed).background,
+                Some(Background::Color(color(t.red_bright_active)))
+            );
+            // The plain (not-sharing) Share face stays neutral chrome.
+            let idle = dock_button(t, button::Status::Active, true);
+            assert_ne!(idle.background, live.background);
+        }
+    }
+
+    #[test]
+    fn active_and_selected_controls_use_indigo_not_the_signal_red() {
+        for t in [LIGHT, DARK] {
+            let seg = segment(t, button::Status::Active, true);
+            assert_eq!(seg.background, Some(Background::Color(color(t.indigo))));
+            assert_eq!(seg.text_color, color(t.on_indigo));
+            assert_ne!(seg.background, Some(cta(t)));
+            let hovered_seg = segment(t, button::Status::Hovered, true);
+            assert_eq!(
+                hovered_seg.background,
+                Some(Background::Color(color(t.indigo_hi)))
+            );
+            let chip = selected(t, button::Status::Active);
+            assert_eq!(chip.background, Some(Background::Color(color(t.indigo))));
+            assert_eq!(chip.text_color, color(t.on_indigo));
+            assert_eq!(speaking_card(t).border.color, color(t.indigo));
+            assert_eq!(
+                tab_accent(t).background,
+                Some(Background::Color(color(t.indigo)))
+            );
+            let badge = count_badge(t);
+            assert_eq!(badge.background, Some(Background::Color(color(t.indigo))));
+            assert_eq!(badge.text_color, Some(color(t.on_indigo)));
+            // Checked toggle uses the same indigo fill and its contrast-safe tick.
+            let checked = toggle(t, checkbox::Status::Active { is_checked: true });
+            assert_eq!(checked.background, indigo(t));
+            assert_eq!(checked.icon_color, color(t.on_indigo));
+            // A focused field's border is indigo; its selection is the soft
+            // indigo tint that keeps the value ink at or above 4.5:1.
+            let focused = field(t, text_input::Status::Focused { is_hovered: false });
+            assert_eq!(focused.border.color, color(t.indigo));
+            assert_eq!(focused.selection, color(t.selection));
         }
     }
 
@@ -1334,7 +1562,7 @@ mod tests {
 
             let main_off = split_main(t, button::Status::Active, true);
             let main_on = split_main(t, button::Status::Active, false);
-            assert_eq!(main_off.text_color, color(t.red_hi));
+            assert_eq!(main_off.text_color, color(t.red_bright));
             assert_eq!(main_on.text_color, color(t.text));
             assert_eq!(
                 split_caret(t, button::Status::Active).text_color,

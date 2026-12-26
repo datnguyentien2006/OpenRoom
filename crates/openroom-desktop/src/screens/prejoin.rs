@@ -107,11 +107,19 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         // returns `None` for every one), so nothing above it can be blocked.
         .push(crate::ui::mercury::mercury_layer(tokens))
         .push(
-            container(scrolled)
-                .max_width(980.0)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding([size::S4, size::S6]),
+            // The 980 px column stays centred at every window width: the
+            // full-width wrapper carries the centring so narrow windows do not
+            // pin the content to the left edge.
+            container(
+                container(scrolled)
+                    .max_width(980.0)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding([size::S4, size::S6]),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill),
         )
         .push(
             container(
@@ -125,7 +133,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             )
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Left)
+            .align_x(iced::alignment::Horizontal::Center)
             .align_y(iced::alignment::Vertical::Bottom),
         )
         .into();
@@ -280,25 +288,28 @@ pub(crate) fn actions<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> 
 /// draws, and the floating control pill over its bottom edge.
 fn preview_well<'a>(app: &App, tokens: Tokens) -> Element<'a, Message> {
     let lang = app.lang;
+    // Whether this build has a camera source at all. A build without one (and
+    // without a synthetic/fault override) never claims the camera is on: the
+    // well says so in the current language and the toggle is disabled.
+    let cam_available = crate::camera::backend_available();
+    let cam_on = app.prejoin.cam && cam_available;
+    let initials_text = initials(&app.form.name);
     let content: Element<'a, Message> = match app.lobby.as_ref().and_then(preview_tile) {
         Some(tile) => shader(tile).width(Length::Fill).height(Length::Fill).into(),
-        // No picture: with the camera off (or a build with no backend) the well
-        // says so, over the prototype's 96 px avatar disc; with the camera on it
-        // is about to open, so the well is empty.
-        None if !app.prejoin.cam => column![
-            container(text(initials(&app.form.name)).size(30))
-                .width(Length::Fixed(96.0))
-                .height(Length::Fixed(96.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(move |_| style::tile_avatar(tokens)),
-            text(i18n::t(lang, K::PrejoinCameraOff))
-                .size(13)
-                .color(color(tokens.text_muted)),
-        ]
-        .spacing(size::S2)
-        .align_x(Alignment::Center)
-        .into(),
+        // No picture: a build with no camera backend says so over the avatar
+        // disc rather than showing a blank white well; with a backend but the
+        // camera off it says camera off; with the camera on it is about to
+        // open, so the well stays empty.
+        None if !cam_available => avatar_placeholder(
+            tokens,
+            &initials_text,
+            i18n::t(lang, K::PrejoinCamUnavailable).to_string(),
+        ),
+        None if !app.prejoin.cam => avatar_placeholder(
+            tokens,
+            &initials_text,
+            i18n::t(lang, K::PrejoinCameraOff).to_string(),
+        ),
         None => Space::new().width(Length::Fill).height(Length::Fill).into(),
     };
 
@@ -311,13 +322,15 @@ fn preview_well<'a>(app: &App, tokens: Tokens) -> Element<'a, Message> {
                 lang,
                 K::PrejoinMic,
                 app.prejoin.mic,
+                true,
                 Message::PrejoinMic
             ),
             device(
                 tokens,
                 lang,
                 K::PrejoinCamera,
-                app.prejoin.cam,
+                cam_on,
+                cam_available,
                 Message::PrejoinCam
             ),
         ]
@@ -364,6 +377,28 @@ fn preview_well<'a>(app: &App, tokens: Tokens) -> Element<'a, Message> {
         );
     }
     column.into()
+}
+
+/// The preview well's no-picture face: the avatar disc with a one-line reason
+/// beneath it (camera off, or no camera backend in this build). Owns its text
+/// so the returned element does not borrow the caller's app.
+fn avatar_placeholder<'a>(tokens: Tokens, initials: &str, label: String) -> Element<'a, Message> {
+    column![
+        container(
+            text(initials.to_string())
+                .size(30)
+                .color(color(tokens.text)),
+        )
+        .width(Length::Fixed(96.0))
+        .height(Length::Fixed(96.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| style::tile_avatar(tokens)),
+        text(label).size(13).color(color(tokens.text_muted)),
+    ]
+    .spacing(size::S2)
+    .align_x(Alignment::Center)
+    .into()
 }
 
 /// The first letters of the display name's first two words, for the avatar
@@ -518,20 +553,25 @@ fn speaker_status<'a>(app: &App, tokens: Tokens) -> Element<'a, Message> {
 }
 
 /// A device toggle: the switch plus the word for its current state, so the
-/// state is readable without a colour legend.
+/// state is readable without a colour legend. `enabled` false draws it inert:
+/// a build with no camera backend must not offer a switch that cannot work or
+/// claim the camera is on.
 fn device<'a>(
     tokens: Tokens,
     lang: Lang,
     key: K,
     on: bool,
+    enabled: bool,
     make: fn(bool) -> Message,
 ) -> Element<'a, Message> {
     let state = i18n::t(lang, if on { K::CommonOn } else { K::CommonOff });
-    checkbox(on)
+    let mut control = checkbox(on)
         .label(format!("{}: {state}", i18n::t(lang, key)))
-        .on_toggle(make)
-        .style(move |_, status| style::toggle(tokens, status))
-        .into()
+        .style(move |_, status| style::toggle(tokens, status));
+    if enabled {
+        control = control.on_toggle(make);
+    }
+    control.into()
 }
 
 #[cfg(test)]
